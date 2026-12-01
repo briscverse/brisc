@@ -2,6 +2,7 @@ from __future__ import annotations
 
 # Python utility functions
 
+import ctypes
 import h5py
 import importlib
 import numpy as np
@@ -11,8 +12,10 @@ import polars as pl
 import re
 import signal
 import sys
+import threading
 import warnings
 from collections.abc import Iterable
+from contextlib import contextmanager
 from functools import reduce
 from typing import Any, Literal, NamedTuple, Sequence, Union
 from .type_aliases import Color
@@ -42,7 +45,7 @@ def import_cython(imports: dict[str, Union[str, Sequence[str]]]) -> None:
     machine = platform.machine().lower()
     if machine in ('x86_64', 'amd64'):
         from numpy._core._multiarray_umath import __cpu_features__ as cpu
-        variant_name = 'x86_64_v4' if cpu.get('AVX512F') else \
+        variant_name = 'x86_64_v4' if cpu.get('AVX512_SKX') else \
             'x86_64_v3' if cpu.get('AVX2') else 'x86_64_v2'
     elif machine == 'aarch64':
         from numpy._core._multiarray_umath import __cpu_features__ as cpu
@@ -62,10 +65,66 @@ def import_cython(imports: dict[str, Union[str, Sequence[str]]]) -> None:
 import_cython({'cyutils': (
     'bin_count', 'concatenate_dense', 'concatenate_indptrs_int32',
     'concatenate_indptrs_int64', 'csr_hstack',
-    'get_count_at_least_threshold_csr', 'getnnz_csr',
+    'get_count_at_least_threshold_csr', 'get_omp_thread_limit', 'getnnz_csr',
     'getnnz_at_least_threshold_csr', 'greater_than_or_equal',
     'NumaBuffer', 'parallel_subset_1d_cython', 'parallel_subset_2d_cython',
     'weighted_bin_count')})
+
+
+def max_threads() -> int:
+    """
+    Return the maximum number of OpenMP threads available, equal to
+    `min(os.cpu_count(), omp_get_thread_limit())`.
+    """
+    cpu_count = os.cpu_count() or 1
+    omp_limit = get_omp_thread_limit()
+    return min(cpu_count, omp_limit) if omp_limit > 0 else cpu_count
+
+
+def process_num_threads(num_threads: int | np.integer | None,
+                        *,
+                        default: int | None = None,
+                        allow_none: bool = False) -> int:
+    """
+    Validate `num_threads` against `os.cpu_count()` and OpenMP's thread limit
+    (`omp_get_thread_limit()`), returning the number of threads to use.
+
+    Args:
+        num_threads: a positive integer, -1 (use all available threads), or
+                     `None` (use `default`, when `default` is not `None`)
+        default: value to return when `num_threads is None`
+        allow_none: whether to include `None` in error messages even if
+                    `default` is `None`
+
+    Returns:
+        The validated number of threads.
+    """
+    if num_threads is None and default is not None:
+        return default
+    expected = 'a positive integer, -1, or None' \
+        if (default is not None or allow_none) else 'a positive integer or -1'
+    check_type(num_threads, 'num_threads', int, expected)
+    if num_threads == -1:
+        return max_threads()
+    cpu_count = os.cpu_count() or 1
+    omp_limit = get_omp_thread_limit()
+    num_threads = int(num_threads)
+    if num_threads <= 0:
+        error_message = \
+            f'num_threads is {num_threads:,}, but must be {expected}'
+        raise ValueError(error_message)
+    if num_threads > cpu_count:
+        error_message = (
+            f'num_threads is {num_threads:,}, but must be at most '
+            f'os.cpu_count() ({cpu_count:,})')
+        raise ValueError(error_message)
+    if omp_limit > 0 and num_threads > omp_limit:
+        error_message = (
+            f'num_threads is {num_threads:,}, but OpenMP is limited to '
+            f'{omp_limit:,} {plural("thread", omp_limit)} (e.g. via the '
+            f'OMP_THREAD_LIMIT environment variable)')
+        raise ValueError(error_message)
+    return num_threads
 
 
 def array_equal(a1: np.ndarray, a2: np.ndarray) -> bool:
@@ -79,8 +138,8 @@ def array_equal(a1: np.ndarray, a2: np.ndarray) -> bool:
     Returns:
         Whether the two arrays are equal.
     """
-    return np.array_equal(a1, a2,
-                          equal_nan=a1.dtype != object and a2.dtype != object)
+    return np.array_equal(
+        a1, a2, equal_nan=a1.dtype.kind in 'fc' and a2.dtype.kind in 'fc')
 
 
 def bincount(x: np.ndarray[np.dtype[np.uint32]],
@@ -204,6 +263,15 @@ def check_bounds(variable: Any,
                     upper_bound, rather than <= upper_bound; has no effect if
                     upper_bound is None
     """
+    if variable != variable:
+        error_message = f'{variable_name} cannot be NaN'
+        raise ValueError(error_message)
+    if upper_bound is None and isinstance(variable, (int, np.integer)) and \
+            variable > 4_294_967_295:
+        error_message = (
+            f'{variable_name} is {variable:,}, but must be ≤ 4,294,967,295 '
+            f'(UINT32_MAX)')
+        raise ValueError(error_message)
     if lower_bound is not None and (variable <= lower_bound if left_open
                                     else variable < lower_bound) or \
             upper_bound is not None and (variable >= upper_bound if right_open
@@ -282,15 +350,16 @@ def check_R_variable_name(
                 f'{variable_name} {R_variable_name!r} starts with a period '
                 f'followed by a digit, which is not a valid R variable name')
             raise ValueError(error_message)
-    elif not R_variable_name[0].isidentifier():
+    elif not (R_variable_name[0].isascii() and R_variable_name[0].isalpha()):
         error_message = (
-            f'{variable_name} {R_variable_name!r} must start with a letter, '
-            f'number, period or underscore')
+            f'{variable_name} {R_variable_name!r} must start with a letter or '
+            f'period')
         raise ValueError(error_message)
-    if not re.fullmatch(r'[\w.]*', R_variable_name[1:]):
+    if not re.fullmatch(r'[\w.]*', R_variable_name[1:], re.ASCII):
         invalid_characters = \
             sorted(set(re.findall(r'[^\w.]',
-                                  ''.join(dict.fromkeys(R_variable_name)))))
+                                  ''.join(dict.fromkeys(R_variable_name)),
+                                  re.ASCII)))
         if len(invalid_characters) == 1:
             description = f"the character '{invalid_characters[0]}'"
         else:
@@ -307,6 +376,24 @@ def check_R_variable_name(
             f'{variable_name} {R_variable_name!r} is a reserved keyword in R, '
             f'and cannot be used as a variable name')
         raise ValueError(error_message)
+
+
+def check_seed(seed: Any,
+               variable_name: str = 'seed',
+               *,
+               allow_negative: bool = True) -> None:
+    """
+    Check that `seed` is an integer within `[-2**63, 2**63 - 1]` (or
+    `[0, 2**63 - 1]` when `allow_negative=False`).
+
+    Args:
+        seed: the seed to be checked
+        variable_name: the name of the variable, used in the error message
+        allow_negative: whether negative seeds are allowed
+    """
+    check_type(seed, variable_name, int, 'an integer')
+    lower_bound = -9_223_372_036_854_775_808 if allow_negative else 0
+    check_bounds(seed, variable_name, lower_bound, 9_223_372_036_854_775_807)
 
 
 def check_type(variable: Any, variable_name: str,
@@ -398,6 +485,24 @@ def concatenate(arrays: Sequence[np.ndarray] | Sequence[np.ndarray],
     Returns:
         The concatenated array.
     """
+    if len(arrays) == 0:
+        raise ValueError('need at least one array to concatenate')
+    ndim = arrays[0].ndim
+    if ndim not in (1, 2):
+        error_message = f'arrays must be 1D or 2D, but got {ndim:,}D'
+        raise ValueError(error_message)
+    trailing_shape = arrays[0].shape[1:]
+    for array in arrays[1:]:
+        if array.ndim != ndim:
+            error_message = (
+                f'all arrays must have the same number of dimensions, but got '
+                f'{ndim:,}D and {array.ndim:,}D')
+            raise ValueError(error_message)
+        if array.shape[1:] != trailing_shape:
+            error_message = (
+                f'all 2D arrays must have the same number of columns, but got '
+                f'{trailing_shape[0]:,} and {array.shape[1]:,}')
+            raise ValueError(error_message)
     if output_dtype is None:
         output_dtype = np.result_type(*(array.dtype for array in arrays))
     return concatenate_dense([array.astype(output_dtype, copy=False)
@@ -496,8 +601,8 @@ def generate_palette(num_colors: int | np.integer,
         first_color: the first color of the palette. Can be any valid
                      Matplotlib color, like a hex string (e.g. `'#FF0000'`), a
                      named color (e.g. 'red'), a 3- or 4-element RGB/RGBA tuple
-                     of integers 0-255 or floats 0-1, or a single float 0-1 for
-                     grayscale. Transparency will be ignored!
+                     of floats 0-1, or a single float 0-1 for grayscale.
+                     Transparency will be ignored!
         stride: as an optimization, consider only RGB colors where R, G, and B
                 are all multiples of this value. Must be a small divisor of
                 255: 1, 3, 5, 15, or 17. Set to 1 for the best possible
@@ -619,7 +724,7 @@ def generate_palette(num_colors: int | np.integer,
         # Update palette-colors distances to account for the color just added
         distance_to_newest_color = \
             np.linalg.norm((colors - palette[-1]), axis=1)
-        np.minimum(distances, distance_to_newest_color, distances)
+        np.minimum(distances, distance_to_newest_color, out=distances)
 
         # Add the color with the new maximum distance
         palette.append(colors[distances.argmax()])
@@ -651,7 +756,7 @@ def get_count_at_least_threshold(
 
     Args:
         sparse_matrix: a CSR or CSC sparse array or matrix
-        threshold: the threshold explicitly testing for `>=`
+        threshold: the non-negative threshold explicitly testing for `>=`
         axis: whether to sum the values within each column (`axis=0`), or
               within each row (`axis=1`)
         num_threads: the number of threads to use when counting; only used for
@@ -669,14 +774,16 @@ def get_count_at_least_threshold(
         data = sparse_matrix.data
         if output is None:
             output = np.empty(len(indptr) - 1, dtype=bool)
-        get_count_at_least_threshold_csr(data=data, indptr=indptr,
-                                         threshold=threshold, output=output,
-                                         num_threads=num_threads)
+        get_count_at_least_threshold_csr(
+            data=data, indptr=indptr, threshold=threshold, output=output,
+            num_threads=num_threads)
     else:
-        # Sum 16-bit counts in a 32-bit accumulator to avoid overflow
-        counts = np.zeros(sparse_matrix.shape[is_csr],
-                          dtype=np.uint32 if sparse_matrix.dtype.itemsize == 2
-                          else sparse_matrix.dtype)
+        # Sum integer counts in a 64-bit accumulator to avoid overflow and
+        # signed-to-unsigned wrap-around
+        dtype = sparse_matrix.dtype
+        accumulator_dtype = np.int64 if dtype.kind == 'i' else \
+            np.uint64 if dtype.kind == 'u' else dtype
+        counts = np.zeros(sparse_matrix.shape[is_csr], dtype=accumulator_dtype)
         weighted_bin_count(arr=sparse_matrix.indices,
                            weights=sparse_matrix.data, counts=counts,
                            num_threads=num_threads)
@@ -774,6 +881,23 @@ def getnnz_at_least_threshold(
         greater_than_or_equal(values=nnz, threshold=threshold, output=output,
                               num_threads=num_threads)
     return output
+
+
+@contextmanager
+def ignore_sigint(handler=signal.SIG_IGN):
+    """
+    Context manager that temporarily replaces the `SIGINT` handler (ignoring it
+    by default) when called from the main thread, and is a no-op in worker
+    threads.
+    """
+    if threading.current_thread() is threading.main_thread():
+        original_sigint_handler = signal.signal(signal.SIGINT, handler)
+        try:
+            yield
+        finally:
+            signal.signal(signal.SIGINT, original_sigint_handler)
+    else:
+        yield
 
 
 def is_in(series: pl.Series, other: pl.Series) -> pl.Series:
@@ -958,7 +1082,10 @@ def read_dataset_worker(filename: str,
         with h5py.File(filename, 'r') as hdf5_file:
             for dataset_name, row_slice, buffer in tasks:
                 dataset = hdf5_file[dataset_name]
-                dest = np.frombuffer(buffer, dtype=dataset.dtype)\
+                if dataset.size == 0:
+                    continue
+                dest = np.frombuffer(
+                    buffer, dtype=dataset.dtype, count=dataset.size)\
                     .reshape(dataset.shape)
                 dataset.read_direct(dest, source_sel=row_slice,
                                     dest_sel=row_slice)
@@ -1037,7 +1164,7 @@ def read_parallel_multiprocessing(
     try:
         for name, shape, dtype, _ in fixed_datasets:
             buffers[name] = _new_value(
-                int(np.prod(shape)) * np.ctypeslib.as_ctypes_type(dtype))
+                ctypes.c_char * max(1, int(np.prod(shape)) * dtype.itemsize))
 
         # Assign (chunks of) datasets for each worker process to read, using a
         # best-fit decreasing (BFD) bin-packing algorithm
@@ -1122,8 +1249,7 @@ def read_parallel_multiprocessing(
         # buffers once all processes exit. The `process.pid is not None` check
         # avoids joining processes that haven't started yet, which is not
         # allowed.
-        original_sigint_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
-        try:
+        with ignore_sigint():
             if processes is not None:
                 for process in processes:
                     if process.is_alive():
@@ -1134,13 +1260,12 @@ def read_parallel_multiprocessing(
                 processes.clear()
             buffers.clear()
             tasks_by_worker.clear()
-        finally:
-            signal.signal(signal.SIGINT, original_sigint_handler)
         raise
 
     # Wrap the shared memory in NumPy arrays
     arrays.update({
-        name: np.frombuffer(buffer, dtype=dtype).reshape(shape)
+        name: np.frombuffer(
+            buffer, dtype=dtype, count=int(np.prod(shape))).reshape(shape)
         for (name, shape, dtype, _), buffer
         in zip(fixed_datasets, buffers.values())})
     return arrays
@@ -1188,9 +1313,11 @@ def sparse_major_stack(arrays: Sequence['csr_array'] | Sequence['csc_array'],
     # Determine whether the output sparse array can get away with using int32
     # instead of int64 `indices` and `indptr`
     total_nnz = sum(int(array.indptr[-1]) for array in arrays)
+    total_major = sum(array.shape[not is_csr] for array in arrays)
     num_minor = first_array.shape[is_csr]
     index_dtype = np.int64 \
-        if num_minor > 2_147_483_647 or total_nnz > 2_147_483_647 else np.int32
+        if (num_minor > 2_147_483_647 or total_major > 2_147_483_647 or
+            total_nnz > 2_147_483_647) else np.int32
 
     # Concatenate `data`, `indices` and `indptr`
     data = concatenate([array.data for array in arrays],
@@ -1303,7 +1430,9 @@ def to_tuple(variable: Any) -> tuple[Any, ...]:
 def to_tuple_checked(variable: Any,
                      variable_name: str,
                      expected_types: type | tuple[type, ...],
-                     expected_type_name: str) -> tuple[Any, ...]:
+                     expected_type_name: str,
+                     *,
+                     unique: bool = False) -> tuple[Any, ...]:
     """
     Like `to_tuple`, but check that `variable` or its elements are of the
     expected type(s) and that it is non-empty.
@@ -1314,6 +1443,8 @@ def to_tuple_checked(variable: Any,
         expected_types: the expected type or types
         expected_type_name: the name of the expected type, used in error
                             messages (e.g. `'polars DataFrames'`)
+        unique: if True, raise a `ValueError` if `variable` contains duplicate
+                values
 
     Returns:
         `variable` as a tuple.
@@ -1325,6 +1456,14 @@ def to_tuple_checked(variable: Any,
             raise ValueError(error_message)
         check_types(variable, variable_name, expected_types,
                     expected_type_name)
+        if unique:
+            seen = set()
+            for element in variable:
+                if element in seen:
+                    error_message = \
+                        f'{variable_name} contains duplicate value {element!r}'
+                    raise ValueError(error_message)
+                seen.add(element)
     else:
         check_type(variable, variable_name, expected_types,
                    f'{expected_type_name} (or a sequence thereof)')

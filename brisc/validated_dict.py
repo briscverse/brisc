@@ -32,14 +32,17 @@ class ValidatedDict(dict):
     def copy(self: Self) -> Self:
         return type(self)(self)
 
+    def __reduce__(self):
+        return type(self), (dict(self),)
+
     def setdefault(self, key: str, default: Any = None, /) -> Any:
         if key in self:
             return self[key]
         self[key] = default
-        return default
+        return self[key]
 
     def update(self,
-               other: dict[str, Any] | Iterable[tuple[str, Any]],
+               other: dict[str, Any] | Iterable[tuple[str, Any]] = (),
                /,
                **kwargs: Any) -> None:
         temp = {}
@@ -84,6 +87,10 @@ class ValidatedDict(dict):
                 for key, value in self.items())
 
 
+def _rebuild_length_validated_dict(cls, dictionary, length):
+    return cls(dictionary, length=length)
+
+
 class LengthValidatedDict(ValidatedDict):
     """
     A subclass of ValidatedDict that stores a `_length` (the number of cells
@@ -96,6 +103,10 @@ class LengthValidatedDict(ValidatedDict):
 
     def copy(self: Self) -> Self:
         return type(self)(self, length=self._length)
+
+    def __reduce__(self):
+        return _rebuild_length_validated_dict, \
+            (type(self), dict(self), self._length)
 
 
 class FixedKeyValidatedDict(ValidatedDict):
@@ -152,6 +163,12 @@ class Obsm(LengthValidatedDict):
                     f'polars DataFrames, but obsm[{key!r}] is a '
                     f'{value.ndim:,}D NumPy array')
                 raise ValueError(error_message)
+            if not value.flags['C_CONTIGUOUS']:
+                error_message = (
+                    f'all NumPy arrays in obsm must be C-contiguous, but '
+                    f'obsm[{key!r}] is not; make it C-contiguous with '
+                    f'np.ascontiguousarray()')
+                raise ValueError(error_message)
         elif not isinstance(value, pl.DataFrame):
             error_message = (
                 f'all values of obsm must be NumPy arrays or polars '
@@ -182,6 +199,12 @@ class Varm(LengthValidatedDict):
                     f'all values of varm must be 2D NumPy arrays or '
                     f'polars DataFrames, but varm[{key!r}] is a '
                     f'{value.ndim:,}D NumPy array')
+                raise ValueError(error_message)
+            if not value.flags['C_CONTIGUOUS']:
+                error_message = (
+                    f'all NumPy arrays in varm must be C-contiguous, but '
+                    f'varm[{key!r}] is not; make it C-contiguous with '
+                    f'np.ascontiguousarray()')
                 raise ValueError(error_message)
         elif not isinstance(value, pl.DataFrame):
             error_message = (
@@ -263,7 +286,7 @@ class Varp(LengthValidatedDict):
 
 class Uns(ValidatedDict):
     _valid_uns_types = str, int, np.integer, float, np.floating, bool, \
-        np.bool_, np.ndarray
+        np.bool_, np.ndarray, type(None)
 
     def __setitem__(self, key: str, value: UnsItem | UnsDict) -> None:
         if isinstance(value, dict):
@@ -291,20 +314,15 @@ class Uns(ValidatedDict):
     @staticmethod
     def _copy_uns(uns: UnsDict, *, deep: bool = False) -> UnsDict:
         copied_uns = {}
-        if deep:
-            for key, value in uns.items():
-                if isinstance(value, dict):
-                    copied_uns[key] = Uns._copy_uns(value, deep=deep)
-                elif isinstance(value, np.ndarray):
-                    copied_uns[key] = value.copy()
-                else:
-                    copied_uns[key] = value
-        else:
-            for key, value in uns.items():
-                if isinstance(value, dict):
-                    copied_uns[key] = Uns._copy_uns(value, deep=deep)
-                else:
-                    copied_uns[key] = value
+        for key, value in uns.items():
+            if isinstance(value, dict):
+                copied_uns[key] = Uns._copy_uns(value, deep=deep)
+            elif deep and isinstance(value, np.ndarray):
+                copied_uns[key] = value.copy()
+            elif isinstance(value, np.bool_):
+                copied_uns[key] = bool(value)
+            else:
+                copied_uns[key] = value
         return copied_uns
 
     @staticmethod
@@ -335,15 +353,27 @@ class Uns(ValidatedDict):
         return Uns._equals_recursive(self, other)
 
     @staticmethod
-    def _equals_recursive(uns: UnsDict, other_uns: UnsDict) -> bool:
-        return uns.keys() == other_uns.keys() and all(
+    def _equals_recursive(uns: UnsDict,
+                          other_uns: UnsDict,
+                          *,
+                          different_order_ok: bool = True) -> bool:
+        keys_match = (uns.keys() == other_uns.keys()) if different_order_ok \
+            else (tuple(uns) == tuple(other_uns))
+        return keys_match and all(
             isinstance(value, dict) and isinstance(other_value, dict) and
-            Uns._equals_recursive(value, other_value) or
+            Uns._equals_recursive(
+                value, other_value, different_order_ok=different_order_ok) or
             isinstance(value, np.ndarray) and
             isinstance(other_value, np.ndarray) and
             array_equal(value, other_value) or
+            not isinstance(value, (dict, np.ndarray)) and
             not isinstance(other_value, (dict, np.ndarray)) and
-            value == other_value
+            (value is None and other_value is None or
+             value is not None and other_value is not None and
+             isinstance(value, (bool, np.bool_)) ==
+             isinstance(other_value, (bool, np.bool_)) and
+             (value == other_value or
+              value != value and other_value != other_value))
             for key, value, other_value in
             ((key, value, other_uns[key]) for key, value in uns.items()))
 
@@ -369,7 +399,7 @@ class Uns(ValidatedDict):
             elif not isinstance(value, Uns._valid_uns_types):
                 error_message = (
                     f'all values of uns must be scalars (strings, '
-                    f'numbers or Booleans) or NumPy arrays, or nested '
+                    f'numbers, Booleans, or None) or NumPy arrays, or nested '
                     f'dictionaries thereof, but {current_prefix} has '
                     f'type {type(value).__name__!r}')
                 raise TypeError(error_message)
@@ -385,11 +415,13 @@ class Uns(ValidatedDict):
             Uns._validate_recursive(value, prefix=f'uns[{key!r}]')
         elif not isinstance(value, Uns._valid_uns_types):
             error_message = (
-                f'all values of uns must be scalars (strings, numbers '
-                f'or Booleans) or NumPy arrays, or nested dictionaries '
+                f'all values of uns must be scalars (strings, numbers, '
+                f'Booleans, or None) or NumPy arrays, or nested dictionaries '
                 f'thereof, but uns[{key!r}] has type '
                 f'{type(value).__name__!r}')
             raise TypeError(error_message)
+        elif isinstance(value, np.bool_):
+            return bool(value)
         return value
 
 

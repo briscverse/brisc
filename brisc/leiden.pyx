@@ -6,8 +6,8 @@ from cython.parallel cimport prange
 from libcpp.algorithm cimport fill
 from signal import set_wakeup_fd
 from socket import socketpair
-from .cyutils cimport atomic_or, numa_vector, randint, recv, signed_integer, \
-    srand, PREFETCH
+from .cyutils cimport atomic_or, check_sigint, numa_vector, randint, \
+    signed_integer, srand, PREFETCH
 
 
 cdef inline unsigned next_pow2_minus_1(unsigned x) noexcept nogil:
@@ -26,7 +26,7 @@ def leiden(float[::1] data,
            unsigned[::1] final_communities,
            const float resolution,
            const unsigned min_cluster_size,
-           const unsigned long long seed,
+           const long long seed,
            const bint verbose):
 
     # Note: this code extensively exploits the fact that the number of nodes,
@@ -47,7 +47,7 @@ def leiden(float[::1] data,
         edges_written, num_cells = indptr.shape[0] - 1, \
         queue_size_minus_1 = next_pow2_minus_1(num_cells), \
         queue_size = queue_size_minus_1 + 1, state = srand(seed)
-    cdef signed_integer start_index, end_index, j
+    cdef signed_integer start_index, end_index, j, nnz
     cdef double weighted_degree, total_weighted_degree, scaled_resolution, \
         community_weight, node_to_community_weight, best_delta_objective, \
         scaled_resolution_times_weighted_degree, base_delta, \
@@ -86,10 +86,9 @@ def leiden(float[::1] data,
     # `original_to_contiguous` only in the refinement phase and at the
     # very end, `contiguous_to_original` only in the refinement phase,
     # `community_nodes` and `touched_communities` only in the aggregation
-    # phase, and `community_sizes` only at the very end. Another sharing
-    # happens below between `refined_communities_buffer` and
-    # `contiguous_community_sizes`.
-    cdef unsigned[::1] contiguous_community_sizes, community_node_indptr, \
+    # phase, and `community_sizes` only at the very end. `refined_communities`
+    # also holds each cell's pre-merge community during small-cluster merging.
+    cdef unsigned[::1] community_node_indptr, \
         refined_communities = final_communities, \
         communities = <unsigned[:num_cells]> communities_buffer.data(), \
         node_order = <unsigned[:num_cells]> node_order_buffer.data(), \
@@ -171,6 +170,7 @@ def leiden(float[::1] data,
 
         queue_head = queue_tail = 0
         any_moved = False
+        nnz = indptr[num_nodes]
         for k in range(num_nodes):
             # Nodes are visited in random order (`node_order`), so hardware
             # prefetchers may not predict it. Instead, manually request
@@ -187,7 +187,10 @@ def leiden(float[::1] data,
                 PREFETCH(&data[indptr[node_order[k + 16]]])
                 PREFETCH(&communities[node_order[k + 16]])
             if k + 8 < num_nodes:
-                PREFETCH(&communities[indices[indptr[node_order[k + 8]]]])
+                # Guard against reading `indices[nnz]` (out of bounds) if the
+                # last node(s) have no edges
+                if indptr[node_order[k + 8]] < nnz:
+                    PREFETCH(&communities[indices[indptr[node_order[k + 8]]]])
                 PREFETCH(&weighted_degrees[node_order[k + 8]])
                 PREFETCH(&community_weights[communities[node_order[k + 8]]])
 
@@ -310,30 +313,26 @@ def leiden(float[::1] data,
                 raise ValueError(error_message)
 
             # Map each cell's refined community through `communities` (the
-            # move-phase labels of the nodes in the supergraph) to get its
-            # final cluster
-            for i in range(num_cells):
-                final_communities[i] = communities[final_communities[i]]
-
-            # Merge cells in communities of size less than `min_cluster_size`
-            # (which are often disconnected from the rest of the shared nearest
-            # neighbor graph) into the communities of their nearest neighbor
-            # that is in a cluster of size ≥ `min_cluster_size`. Relabel the
-            # final communities so that they will be contiguous after excluding
-            # the too-small communities.
+            # move-phase labels of the nodes in the supergraph) into
+            # `refined_communities` (already allocated and no longer needed)
+            # and count cluster sizes in the same pass. Keeping the pre-merge
+            # labels in `refined_communities` while writing merged, contiguous
+            # labels to `final_communities` avoids both an extra pass and
+            # cell-order dependence when merging clusters smaller than
+            # `min_cluster_size`.
             community_sizes[:num_cells] = 0
             for i in range(num_cells):
-                community_sizes[final_communities[i]] += 1
+                community = communities[final_communities[i]]
+                refined_communities[i] = community
+                community_sizes[community] += 1
             num_final_communities = 0
             for community in range(num_cells):
                 community_size = community_sizes[community]
                 if community_size >= min_cluster_size:
                     original_to_contiguous[community] = num_final_communities
-                    contiguous_community_sizes[num_final_communities] = \
-                        community_size
                     num_final_communities += 1
             for i in range(num_cells):
-                community = final_communities[i]
+                community = refined_communities[i]
                 if community_sizes[community] < min_cluster_size:
                     # Cell's community is too small, reassign to one of its
                     # neighbors' communities
@@ -344,23 +343,12 @@ def leiden(float[::1] data,
                         elif neighbor == i:
                             # Self-neighbors
                             return num_final_communities, False, True
-                        other_community = final_communities[neighbor]
-                        if neighbor < i:
-                            # `other_community` has been mapped through
-                            # `original_to_contiguous` to a contiguous
-                            # community label already
-                            if contiguous_community_sizes[other_community] >= \
-                                    min_cluster_size:
-                                final_communities[i] = other_community
-                                break
-                        else:
-                            # `other_community` has not been mapped to a
-                            # contiguous community label yet
-                            if community_sizes[other_community] >= \
-                                    min_cluster_size:
-                                final_communities[i] = \
-                                    original_to_contiguous[other_community]
-                                break
+                        other_community = refined_communities[neighbor]
+                        if community_sizes[other_community] >= \
+                                min_cluster_size:
+                            final_communities[i] = \
+                                original_to_contiguous[other_community]
+                            break
                     else:
                         error_message = (
                             f'cell {i} and all of its {neighbors.shape[1]:,} '
@@ -886,13 +874,11 @@ def leiden(float[::1] data,
 
         # If this is the first iteration, allocate a buffer for the new refined
         # communities to avoid overwriting the original (which we need to
-        # determine the final clusters), and point `contiguous_community_sizes`
-        # to this new buffer
+        # determine the final clusters)
         if leiden_iteration == 0:
             refined_communities_buffer.resize(num_cells)
             refined_communities = \
                 <unsigned[:num_cells]> refined_communities_buffer.data()
-            contiguous_community_sizes = refined_communities
 
         # Swap memoryviews so the next iteration uses the new graph
         data = <float[:edges_written]> next_data
@@ -915,7 +901,7 @@ cdef inline unsigned leiden_nogil(
         unsigned[::1] final_communities,
         const float resolution,
         const unsigned min_cluster_size,
-        const unsigned long long seed,
+        const long long seed,
         bint& too_large,
         bint& self_neighbors,
         const int read_fd,
@@ -943,14 +929,13 @@ cdef inline unsigned leiden_nogil(
         edges_written, num_cells = indptr_original.shape[0] - 1, \
         queue_size_minus_1 = next_pow2_minus_1(num_cells), \
         queue_size = queue_size_minus_1 + 1, state = srand(seed)
-    cdef signed_integer start_index, end_index, j
+    cdef signed_integer start_index, end_index, j, nnz
     cdef double weighted_degree, total_weighted_degree, scaled_resolution, \
         community_weight, node_to_community_weight, best_delta_objective, \
         scaled_resolution_times_weighted_degree, base_delta, \
         other_node_to_community_weight, other_community_weight, \
         delta_objective, edge_weight
     cdef bint any_moved
-    cdef char signal_byte
     cdef numa_vector[unsigned] communities, node_order, queue, \
         refined_communities_buffer, community_node_indptr
     cdef numa_vector[double] weighted_degrees, community_weights, \
@@ -981,10 +966,8 @@ cdef inline unsigned leiden_nogil(
     # `original_to_contiguous` only in the refinement phase and at the
     # very end, `contiguous_to_original` only in the refinement phase,
     # `community_nodes` and `touched_communities` only in the aggregation
-    # phase, and `community_sizes` only at the very end. Another sharing
-    # happens below between `refined_communities_buffer` and
-    # `contiguous_community_sizes`.
-    cdef unsigned* contiguous_community_sizes
+    # phase, and `community_sizes` only at the very end. `refined_communities`
+    # also holds each cell's pre-merge community during small-cluster merging.
     cdef unsigned* refined_communities = &final_communities[0]
     cdef unsigned* original_to_contiguous = queue.data()
     cdef unsigned* contiguous_to_original = node_order.data()
@@ -1053,6 +1036,7 @@ cdef inline unsigned leiden_nogil(
 
         queue_head = queue_tail = 0
         any_moved = False
+        nnz = indptr[num_nodes]
         for k in range(num_nodes):
             # Nodes are visited in random order (`node_order`), so hardware
             # prefetchers may not predict it. Instead, manually request
@@ -1069,7 +1053,10 @@ cdef inline unsigned leiden_nogil(
                 PREFETCH(&data[indptr[node_order[k + 16]]])
                 PREFETCH(&communities[node_order[k + 16]])
             if k + 8 < num_nodes:
-                PREFETCH(&communities[indices[indptr[node_order[k + 8]]]])
+                # Guard against reading `indices[nnz]` (out of bounds) if the
+                # last node(s) have no edges
+                if indptr[node_order[k + 8]] < nnz:
+                    PREFETCH(&communities[indices[indptr[node_order[k + 8]]]])
                 PREFETCH(&weighted_degrees[node_order[k + 8]])
                 PREFETCH(&community_weights[communities[node_order[k + 8]]])
 
@@ -1178,11 +1165,9 @@ cdef inline unsigned leiden_nogil(
 
             # Check for KeyboardInterrupts
             if k % 131072 == 131071:
-                if recv(read_fd, &signal_byte, 1, 0) > 0:
-                    atomic_or(interrupted, True)
+                check_sigint(read_fd, interrupted)
                 if interrupted:
-                    with gil:
-                        raise KeyboardInterrupt
+                    return 0
 
         # If no nodes moved during this Leiden iteration's move phase, we have
         # globally converged
@@ -1199,30 +1184,26 @@ cdef inline unsigned leiden_nogil(
                     raise ValueError(error_message)
 
             # Map each cell's refined community through `communities` (the
-            # move-phase labels of the nodes in the supergraph) to get its
-            # final cluster
-            for i in range(num_cells):
-                final_communities[i] = communities[final_communities[i]]
-
-            # Merge cells in communities of size less than `min_cluster_size`
-            # (which are often disconnected from the rest of the shared nearest
-            # neighbor graph) into the communities of their nearest neighbor
-            # that is in a cluster of size ≥ `min_cluster_size`. Relabel the
-            # final communities so that they will be contiguous after excluding
-            # the too-small communities.
+            # move-phase labels of the nodes in the supergraph) into
+            # `refined_communities` (already allocated and no longer needed)
+            # and count cluster sizes in the same pass. Keeping the pre-merge
+            # labels in `refined_communities` while writing merged, contiguous
+            # labels to `final_communities` avoids both an extra pass and
+            # cell-order dependence when merging clusters smaller than
+            # `min_cluster_size`.
             fill(community_sizes, community_sizes + num_cells, 0)
             for i in range(num_cells):
-                community_sizes[final_communities[i]] += 1
+                community = communities[final_communities[i]]
+                refined_communities[i] = community
+                community_sizes[community] += 1
             num_final_communities = 0
             for community in range(num_cells):
                 community_size = community_sizes[community]
                 if community_size >= min_cluster_size:
                     original_to_contiguous[community] = num_final_communities
-                    contiguous_community_sizes[num_final_communities] = \
-                        community_size
                     num_final_communities += 1
             for i in range(num_cells):
-                community = final_communities[i]
+                community = refined_communities[i]
                 if community_sizes[community] < min_cluster_size:
                     # Cell's community is too small, reassign to one of its
                     # neighbors' communities
@@ -1233,23 +1214,12 @@ cdef inline unsigned leiden_nogil(
                         elif neighbor == i:
                             atomic_or(self_neighbors, True)
                             return num_final_communities
-                        other_community = final_communities[neighbor]
-                        if neighbor < i:
-                            # `other_community` has been mapped through
-                            # `original_to_contiguous` to a contiguous
-                            # community label already
-                            if contiguous_community_sizes[other_community] >= \
-                                    min_cluster_size:
-                                final_communities[i] = other_community
-                                break
-                        else:
-                            # `other_community` has not been mapped to a
-                            # contiguous community label yet
-                            if community_sizes[other_community] >= \
-                                    min_cluster_size:
-                                final_communities[i] = \
-                                    original_to_contiguous[other_community]
-                                break
+                        other_community = refined_communities[neighbor]
+                        if community_sizes[other_community] >= \
+                                min_cluster_size:
+                            final_communities[i] = \
+                                original_to_contiguous[other_community]
+                            break
                     else:
                         with gil:
                             error_message = (
@@ -1397,11 +1367,9 @@ cdef inline unsigned leiden_nogil(
 
             # Check for KeyboardInterrupts
             if queue_head % 131072 == 131071:
-                if recv(read_fd, &signal_byte, 1, 0) > 0:
-                    atomic_or(interrupted, True)
+                check_sigint(read_fd, interrupted)
                 if interrupted:
-                    with gil:
-                        raise KeyboardInterrupt
+                    return 0
 
         # 2) Refinement phase:
         #    Refine the communities found in the move phase by allowing them to
@@ -1554,11 +1522,9 @@ cdef inline unsigned leiden_nogil(
 
             # Check for KeyboardInterrupts
             if i % 131072 == 131071:
-                if recv(read_fd, &signal_byte, 1, 0) > 0:
-                    atomic_or(interrupted, True)
+                check_sigint(read_fd, interrupted)
                 if interrupted:
-                    with gil:
-                        raise KeyboardInterrupt
+                    return 0
 
         # If this is the first Leiden iteration, allocate
         # `community_node_indptr`. Zero it here so the relabeling pass below
@@ -1765,12 +1731,10 @@ cdef inline unsigned leiden_nogil(
 
         # If this is the first iteration, allocate a buffer for the new refined
         # communities to avoid overwriting the original (which we need to
-        # determine the final clusters), and point `contiguous_community_sizes`
-        # to this new buffer
+        # determine the final clusters)
         if leiden_iteration == 0:
             refined_communities_buffer.resize(num_cells)
             refined_communities = refined_communities_buffer.data()
-            contiguous_community_sizes = refined_communities
 
         # Swap pointers so the next iteration uses the new graph
         data = next_data
@@ -1793,7 +1757,7 @@ def leiden_multiresolution(float[::1] data,
                            unsigned[::1] num_final_communities,
                            const float[::1] resolutions,
                            const unsigned min_cluster_size,
-                           const unsigned long long seed,
+                           const long long seed,
                            const unsigned num_threads):
     cdef unsigned i, num_resolutions = resolutions.shape[0]
     cdef bint too_large = False, self_neighbors = False, interrupted = False, \
@@ -1811,11 +1775,15 @@ def leiden_multiresolution(float[::1] data,
         old_fd = set_wakeup_fd(w.fileno())
 
     try:
-        for i in prange(num_resolutions, nogil=True, num_threads=num_threads):
+        for i in prange(num_resolutions, nogil=True, num_threads=num_threads,
+                        schedule='static', chunksize=1):
             num_final_communities[i] = leiden_nogil(
                 data, indices, indptr, neighbors, final_communities[i],
                 resolutions[i], min_cluster_size, seed,
                 too_large, self_neighbors, read_fd, interrupted)
+        if interrupted:
+            PyErr_CheckSignals()
+            raise KeyboardInterrupt
     finally:
         if main_thread:
             set_wakeup_fd(old_fd)

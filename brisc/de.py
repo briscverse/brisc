@@ -2,13 +2,39 @@ from __future__ import annotations
 import numpy as np
 import os
 import polars as pl
-import signal
 import warnings
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
-from .utils import bonferroni, check_bounds, check_dtype, check_type, \
-    import_cython, fdr, plural, to_tuple_checked
+from .utils import check_bounds, check_dtype, check_type, ignore_sigint, \
+    import_cython, plural, to_tuple_checked
+
+
+def _check_cell_types_for_save(cell_types: Iterable[str]) -> None:
+    """
+    Validate that cell type names contain no OS-illegal filename characters and
+    do not collide case-insensitively.
+    """
+    seen = {}
+    for cell_type in cell_types:
+        if not cell_type:
+            error_message = (
+                "cannot save cell type '' because it is an empty string")
+            raise ValueError(error_message)
+        for char in cell_type:
+            if char in '/\\:*?"<>|' or ord(char) < 32:
+                error_message = (
+                    f'cannot save cell type {cell_type!r} because it contains '
+                    f'the illegal filename character {char!r}')
+                raise ValueError(error_message)
+        lower = cell_type.lower()
+        if lower in seen:
+            error_message = (
+                f'cannot save cell types {seen[lower]!r} and {cell_type!r} '
+                f'because their names differ only in capitalization, which '
+                f'collides on case-insensitive filesystems')
+            raise ValueError(error_message)
+        seen[lower] = cell_type
 
 
 class DE:
@@ -86,17 +112,16 @@ class DE:
                     error_message = \
                         f'DE results directory {source!r} does not exist'
                     raise FileNotFoundError(error_message)
-            cell_types_file = f'{source}/cell_types.txt'
+            cell_types_file = os.path.join(source, 'cell_types.txt')
             if os.path.exists(cell_types_file):
-                cell_types = [line.rstrip('\n') for line in
-                              open(cell_types_file)]
+                with open(cell_types_file, encoding='utf-8') as f:
+                    cell_types = f.read().splitlines()
                 voom_weights = {cell_type: pl.read_parquet(
-                    os.path.join(source, f'{cell_type.replace("/", "-")}.'
-                                         f'voom_weights.parquet'))
+                    os.path.join(source, f'{cell_type}.voom_weights.parquet'))
                     for cell_type in cell_types}
                 voom_plot_data = {cell_type: pl.read_parquet(
-                    os.path.join(source, f'{cell_type.replace("/", "-")}.'
-                                         f'voom_plot_data.parquet'))
+                    os.path.join(source,
+                                 f'{cell_type}.voom_plot_data.parquet'))
                     for cell_type in cell_types}
             else:
                 voom_weights = None
@@ -111,6 +136,8 @@ class DE:
                         'is specified')
                     raise ValueError(error_message)
                 check_type(voom_weights, 'voom_weights', dict, 'a dictionary')
+                check_type(voom_plot_data, 'voom_plot_data', dict,
+                           'a dictionary')
                 if voom_weights.keys() != voom_plot_data.keys():
                     error_message = (
                         'voom_weights and voom_plot_data must have matching '
@@ -123,14 +150,11 @@ class DE:
                             f'must be strings (cell types), but they contain '
                             f'a key of type {type(key).__name__!r}')
                         raise TypeError(error_message)
-            if voom_plot_data is not None:
-                if voom_weights is None:
-                    error_message = (
-                        'voom_weights must be specified when voom_plot_data '
-                        'is specified')
-                    raise ValueError(error_message)
-                check_type(voom_plot_data, 'voom_plot_data', dict,
-                           'a dictionary')
+            elif voom_plot_data is not None:
+                error_message = (
+                    'voom_weights must be specified when voom_plot_data '
+                    'is specified')
+                raise ValueError(error_message)
         else:
             error_message = 'either source or table must be specified'
             raise ValueError(error_message)
@@ -227,18 +251,29 @@ class DE:
                     f'directory {directory!r} already exists; set '
                     f'overwrite=True to overwrite')
                 raise FileExistsError(error_message)
+        if self.voom_weights is not None:
+            _check_cell_types_for_save(self.voom_weights)
         os.makedirs(directory, exist_ok=overwrite)
+        if overwrite:
+            cell_types_file = os.path.join(directory, 'cell_types.txt')
+            if os.path.exists(cell_types_file):
+                os.remove(cell_types_file)
+            for entry in os.listdir(directory):
+                if entry.endswith(('.voom_weights.parquet',
+                                   '.voom_plot_data.parquet')):
+                    os.remove(os.path.join(directory, entry))
         self.table.write_parquet(os.path.join(directory, 'table.parquet'))
         if self.voom_weights is not None:
-            with open(os.path.join(directory, 'cell_types.txt'), 'w') as f:
-                print('\n'.join(self.voom_weights), file=f)
-            for cell_type in self.voom_weights:
-                escaped_cell_type = cell_type.replace('/', '-')
+            cell_types = list(self.voom_weights)
+            with open(os.path.join(directory, 'cell_types.txt'), 'w',
+                      encoding='utf-8') as f:
+                f.write(''.join(f'{cell_type}\n' for cell_type in cell_types))
+            for cell_type in cell_types:
                 self.voom_weights[cell_type].write_parquet(
-                    os.path.join(directory, f'{escaped_cell_type}.'
+                    os.path.join(directory, f'{cell_type}.'
                                             f'voom_weights.parquet'))
                 self.voom_plot_data[cell_type].write_parquet(
-                    os.path.join(directory, f'{escaped_cell_type}.'
+                    os.path.join(directory, f'{cell_type}.'
                                             f'voom_plot_data.parquet'))
 
     def get_hits(self,
@@ -254,11 +289,14 @@ class DE:
                                  to determine significance from
             threshold: the significance threshold corresponding to
                        `significance_column`
-            num_top_hits: the number of top hits to report for each cell type;
-                          if `None`, report all hits
+            num_top_hits: the number of top hits to report for each cell type
+                          (per coefficient, if multiple were tested); if
+                          `None`, report all hits
 
         Returns:
-            The `table` attribute of this DE object, subset to (top) DE hits.
+            The `table` attribute of this DE object, subset to (top) DE hits
+            (with the `'coefficient'` column omitted if only one coefficient
+            was tested).
         """
         check_type(significance_column, 'significance_column', str, 'a string')
         if significance_column not in self.table:
@@ -275,11 +313,16 @@ class DE:
             check_type(num_top_hits, 'num_top_hits', int, 'a positive integer')
             check_bounds(num_top_hits, 'num_top_hits', 1)
         hits = self.table.filter(pl.col(significance_column) < threshold)
+        multiple_coefficients = self.table['coefficient'].n_unique() > 1
         if num_top_hits is not None:
+            group_columns = ('cell_type', 'coefficient') \
+                if multiple_coefficients else ('cell_type',)
             hits = hits\
-                .group_by('cell_type', maintain_order=True)\
+                .group_by(group_columns, maintain_order=True)\
                 .agg(pl.all().bottom_k_by(significance_column, num_top_hits))\
-                .explode(pl.exclude('cell_type'))
+                .explode(pl.exclude(group_columns))
+        if not multiple_coefficients:
+            hits = hits.drop('coefficient')
         return hits.sort(significance_column)
 
     def get_num_hits(self,
@@ -288,7 +331,8 @@ class DE:
                      threshold: int | float | np.integer |
                                 np.floating = 0.05) -> pl.DataFrame:
         """
-        Get the number of differentially expressed genes in each cell type.
+        Get the number of differentially expressed genes in each cell type (per
+        coefficient, if multiple were tested).
 
         Args:
             significance_column: the name of a numeric column of `self.table`
@@ -297,8 +341,10 @@ class DE:
                        `significance_column`
 
         Returns:
-            A DataFrame with one row per cell type and two columns:
-            'cell_type' and 'num_hits'.
+            A DataFrame with one row per cell type (and per coefficient, if
+            multiple were tested) with at least one hit, with columns
+            `'cell_type'`, `'coefficient'` if multiple were tested, and
+            `'num_hits'`.
         """
         check_type(significance_column, 'significance_column', str, 'a string')
         if significance_column not in self.table:
@@ -311,12 +357,14 @@ class DE:
         check_type(threshold, 'threshold', (int, float),
                    'a number > 0 and ≤ 1')
         check_bounds(threshold, 'threshold', 0, 1, left_open=True)
+        group_columns = ('cell_type', 'coefficient') \
+            if self.table['coefficient'].n_unique() > 1 else ('cell_type',)
         return self.table\
             .lazy()\
             .filter(pl.col(significance_column) < threshold)\
-            .group_by('cell_type')\
+            .group_by(group_columns)\
             .agg(num_hits=pl.len())\
-            .sort('cell_type')\
+            .sort(group_columns)\
             .collect()
 
     def plot_voom(self,
@@ -407,8 +455,8 @@ class DE:
                          groups, must be specified manually. Can be any valid
                          Matplotlib color, like a hex string (e.g.
                          `'#FF0000'`), a named color (e.g. 'red'), a 3- or
-                         4-element RGB/RGBA tuple of integers 0-255 or floats
-                         0-1, or a single float 0-1 for grayscale.
+                         4-element RGB/RGBA tuple of floats 0-1, or a single
+                         float 0-1 for grayscale.
             point_size: the size of each gene's point, as in Matplotlib's
                         `ax.scatter()`: the square of its diameter in points.
                         Can be a single number or a dictionary mapping each of
@@ -424,8 +472,8 @@ class DE:
                         two groups, must be specified manually. Can be any
                         valid Matplotlib color, like a hex string (e.g.
                         `'#FF0000'`), a named color (e.g. 'red'), a 3- or
-                        4-element RGB/RGBA tuple of integers 0-255 or floats
-                        0-1, or a single float 0-1 for grayscale.
+                        4-element RGB/RGBA tuple of floats 0-1, or a single
+                        float 0-1 for grayscale.
             line_width: the width of the LOESS trendline. Can be a single
                         number or a dictionary mapping each of the group names
                         in `self.groups[cell_type]` to numbers.
@@ -531,11 +579,8 @@ class DE:
                             Can only be specified when `filename` is specified.
         """
         # Import matplotlib
-        original_sigint_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
-        try:
+        with ignore_sigint():
             import matplotlib.pyplot as plt
-        finally:
-            signal.signal(signal.SIGINT, original_sigint_handler)
 
         # Check that this DE object contains `voom_plot_data`, the data
         # necessary to generate the voom plot from (scatter-plot points and
@@ -644,8 +689,8 @@ class DE:
         else:
             if not plt.matplotlib.colors.is_color_like(point_color):
                 error_message = (
-                    f'point_color is not a valid Matplotlib color or '
-                    f'sequence of valid colors')
+                    'point_color is not a valid Matplotlib color or sequence '
+                    'of valid colors')
                 raise ValueError(error_message)
             point_color = plt.matplotlib.colors.to_hex(point_color)
         line_color_is_dict = isinstance(line_color, dict)
@@ -673,8 +718,8 @@ class DE:
         else:
             if not plt.matplotlib.colors.is_color_like(line_color):
                 error_message = (
-                    f'line_color is not a valid Matplotlib color or '
-                    f'sequence of valid colors')
+                    'line_color is not a valid Matplotlib color or sequence '
+                    'of valid colors')
                 raise ValueError(error_message)
             line_color = plt.matplotlib.colors.to_hex(line_color)
 
@@ -985,6 +1030,7 @@ class DE:
                      filename: str | Path | None = None,
                      /,
                      *,
+                     coefficient: str | None = None,
                      ax: 'Axes' | None = None,
                      figure_kwargs: dict[str, Any] | None = None,
                      x_column: str = 'logFC',
@@ -1040,6 +1086,9 @@ class DE:
                       not save it, which allows it to be shown interactively or
                       modified further before saving. Mutually exclusive with
                       `ax`.
+            coefficient: the coefficient to plot. Must be specified if
+                         `cell_type` has multiple coefficients, and cannot be
+                         specified otherwise.
             ax: the Matplotlib axes to plot onto; if `None`, create a new
                 figure with Matplotlib's constrained layout and plot onto it.
                 Mutually exclusive with `filename`.
@@ -1102,8 +1151,8 @@ class DE:
             linecolor: the color of the connecting lines. Can be any valid
                        Matplotlib color, like a hex string (e.g. `'#FF0000'`),
                        a named color (e.g. 'red'), a 3- or 4-element RGB/RGBA
-                       tuple of integers 0-255 or floats 0-1, or a single float
-                       0-1 for grayscale.
+                       tuple of floats 0-1, or a single float 0-1 for
+                       grayscale.
             upregulated_size: the size of each upregulated gene's point, as in
                               Matplotlib's `ax.scatter()`: the square of its
                               diameter in points
@@ -1116,21 +1165,20 @@ class DE:
             upregulated_color: the color of each upregulated gene's point. Can
                                be any valid Matplotlib color, like a hex string
                                (e.g. `'#FF0000'`), a named color (e.g. 'red'),
-                               a 3- or 4-element RGB/RGBA tuple of integers
-                               0-255 or floats 0-1, or a single float 0-1 for
-                               grayscale.
+                               a 3- or 4-element RGB/RGBA tuple of floats 0-1,
+                               or a single float 0-1 for grayscale.
             downregulated_color: the color of each downregulated gene's point.
                                  Can be any valid Matplotlib color, like a hex
                                  string (e.g. `'#FF0000'`), a named color (e.g.
                                  'red'), a 3- or 4-element RGB/RGBA tuple of
-                                 integers 0-255 or floats 0-1, or a single
-                                 float 0-1 for grayscale.
+                                 floats 0-1, or a single float 0-1 for
+                                 grayscale.
             non_significant_color: the color of each non-significant gene's
                                    point. Can be any valid Matplotlib color,
                                    like a hex string (e.g. `'#FF0000'`), a
                                    named color (e.g. 'red'), a 3- or 4-element
-                                   RGB/RGBA tuple of integers 0-255 or floats
-                                   0-1, or a single float 0-1 for grayscale.
+                                   RGB/RGBA tuple of floats 0-1, or a single
+                                   float 0-1 for grayscale.
             upregulated_scatter_kwargs: a dictionary of keyword arguments to be
                                         passed to
                                         [`ax.scatter()`](https://matplotlib.org/stable/api/_as_gen/matplotlib.axes.Axes.scatter.html)
@@ -1242,11 +1290,8 @@ class DE:
                             Can only be specified when `filename` is specified.
         """
         # Import matplotlib
-        original_sigint_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
-        try:
+        with ignore_sigint():
             import matplotlib.pyplot as plt
-        finally:
-            signal.signal(signal.SIGINT, original_sigint_handler)
 
         # Check that `cell_type` is a cell type in this DE object
         check_type(cell_type, 'cell_type', str, 'a string')
@@ -1312,25 +1357,47 @@ class DE:
                    'a number > 0 and ≤ 1')
         check_bounds(threshold, 'threshold', 0, 1, left_open=True)
 
-        # Subset `self.table` to the selected cell type, and log-transform
-        # `y_column`. (This cannot be done in-place, since `y_column` may be
-        # the same column as `significance_column`.) Replace values of exactly
-        # 0 with the smallest positive float64 so Matplotlib doesn't silently
-        # drop them.
+        # Subset `self.table` to the selected cell type and coefficient, and
+        # log-transform `y_column`. (This cannot be done in-place, since
+        # `y_column` may be the same column as `significance_column`.) Replace
+        # values of exactly 0 with the smallest positive float64 so Matplotlib
+        # doesn't silently drop them.
+        table = self.table.filter(cell_type=cell_type)
+        coefficients = table['coefficient'].unique(
+            maintain_order=True).to_list()
+        if len(coefficients) > 1:
+            if coefficient is None:
+                error_message = (
+                    f'cell type {cell_type!r} has multiple coefficients '
+                    f'({", ".join(map(repr, coefficients))}); specify the '
+                    f'coefficient argument')
+                raise ValueError(error_message)
+            check_type(coefficient, 'coefficient', str, 'a string')
+            if coefficient not in coefficients:
+                error_message = (
+                    f'coefficient {coefficient!r} is not a coefficient for '
+                    f'cell type {cell_type!r} in this DE object')
+                raise ValueError(error_message)
+            table = table.filter(coefficient=coefficient)
+        elif coefficient is not None:
+            error_message = (
+                f'coefficient cannot be specified when cell type '
+                f'{cell_type!r} has only one coefficient')
+            raise ValueError(error_message)
         y = pl.col(y_column).cast(pl.Float64)
-        table = self.table\
-            .filter(cell_type=cell_type)\
-            .with_columns(_DE_log10_y_column=-pl.when(y == 0)
-                          .then(5e-324)
-                          .otherwise(y)
-                          .log10())
+        table = table.with_columns(
+            _DE_log10_y_column=-pl.when(y == 0)
+            .then(5e-324)
+            .otherwise(y)
+            .log10())
         y_column = '_DE_log10_y_column'
 
         # Check that `genes_to_label` is a non-negative integer, a sequence of
         # strings, or `None`. If an integer, take that many gene names (up to
         # the number of significant DE genes) with the highest (in log space)
         # `y_column` values.
-        if isinstance(genes_to_label, (int, np.integer)):
+        if isinstance(genes_to_label, (int, np.integer)) and \
+                not isinstance(genes_to_label, bool):
             check_bounds(genes_to_label, 'genes_to_label', 0)
             label_genes = genes_to_label > 0
             if label_genes:
@@ -1379,19 +1446,15 @@ class DE:
         # Check that `upregulated_color`, `downregulated_color`, and
         # `non_significant_color` are valid Matplotlib colors, and convert them
         # to hex
-        if not plt.matplotlib.colors.is_color_like(upregulated_color):
-            error_message = 'upregulated_color is not a valid Matplotlib color'
-            raise ValueError(error_message)
+        for color, color_name in (
+                (upregulated_color, 'upregulated_color'),
+                (downregulated_color, 'downregulated_color'),
+                (non_significant_color, 'non_significant_color')):
+            if not plt.matplotlib.colors.is_color_like(color):
+                error_message = f'{color_name} is not a valid Matplotlib color'
+                raise ValueError(error_message)
         upregulated_color = plt.matplotlib.colors.to_hex(upregulated_color)
-        if not plt.matplotlib.colors.is_color_like(downregulated_color):
-            error_message = \
-                'downregulated_color is not a valid Matplotlib color'
-            raise ValueError(error_message)
         downregulated_color = plt.matplotlib.colors.to_hex(downregulated_color)
-        if not plt.matplotlib.colors.is_color_like(non_significant_color):
-            error_message = \
-                'non_significant_color is not a valid Matplotlib color'
-            raise ValueError(error_message)
         non_significant_color = \
             plt.matplotlib.colors.to_hex(non_significant_color)
 

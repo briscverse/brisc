@@ -8,7 +8,6 @@ import polars as pl
 import pyarrow as pa
 import re
 import shutil
-import signal
 import sys
 import warnings
 from collections.abc import Iterable
@@ -23,13 +22,14 @@ from .threadpoolctl import brisc_blas, threadpool_limits
 from .type_aliases import Color, Indexer, Scalar, UnsDict, UnsItem, \
     SingleCellColumn
 from .utils import array_equal, cast_to_Enum, check_bounds, check_dtype, \
-    check_R_variable_name, check_type, check_types, concatenate, \
-    filter_columns, generate_palette, get_count_at_least_threshold, getnnz, \
-    getnnz_at_least_threshold, import_cython, is_in, ix_symmetric, \
+    check_R_variable_name, check_seed, check_type, check_types, concatenate, \
+    filter_columns, generate_palette, \
+    get_count_at_least_threshold, getnnz, getnnz_at_least_threshold, \
+    ignore_sigint, import_cython, is_in, ix_symmetric, max_threads, \
     numa_zeros, parallel_subset_1d, parallel_subset_2d, plural, \
-    read_parallel_multiprocessing, sparse_equal, sparse_major_stack, \
-    sparse_minor_stack, to_tuple, to_tuple_checked, INTEGER_DTYPES, \
-    NUMERIC_DTYPES, X_DTYPES
+    process_num_threads, read_parallel_multiprocessing, sparse_equal, \
+    sparse_major_stack, sparse_minor_stack, to_tuple, to_tuple_checked, \
+    INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
 from .validated_dict import Obsm, Obsp, Uns, Varm, Varp
 import_cython({
     'doublets': ('call_doublets', 'compute_cxds', 'compute_obs', 'compute_S',
@@ -140,11 +140,11 @@ class SingleCell:
                matrix to use as `X`. By default, `X` will be loaded from
                `source.layers['UMIs']` or `source.raw.X` if present and
                `source.X` otherwise.
-               If `X` is `False` when `source` is a filename (or `None` when
-               `source` is `None`) do not store any data in `X` and set it to
-               `None`. This helps save memory, but the resulting dataset cannot
-               be saved, converted to another format, or used to run analyses
-               that require `X`.
+               If `X` is `False` when `source` is a filename other than `.rds`
+               (or `None` when `source` is `None`), do not store any data in
+               `X` and set it to `None`. This helps save memory, but the
+               resulting dataset cannot be saved, converted to another format,
+               or used to run analyses that require `X`.
             obs: a polars DataFrame of metadata for each cell (row of `X`), or
                  `None` if specifying `source` instead. Or, if `source` is a
                  10x `.mtx`/`.mtx.gz` filename, an optional filename for
@@ -311,7 +311,7 @@ class SingleCell:
             implicitly converts the counts to a sparse matrix by default.
         """
         # Initialize this SingleCell dataset's `num_threads`
-        num_threads = SingleCell._process_num_threads_static(num_threads)
+        num_threads = process_num_threads(num_threads)
         self._num_threads = num_threads
 
         # Initialize the SingleCell dataset depending on which arguments were
@@ -349,27 +349,36 @@ class SingleCell:
             self.uns = uns if uns is not None else {}
         elif str(type(source)).startswith("<class 'anndata"):
             # AnnData object
-            original_sigint_handler = \
-                signal.signal(signal.SIGINT, signal.SIG_IGN)
-            try:
+            with ignore_sigint():
                 from anndata import AnnData
-            finally:
-                signal.signal(signal.SIGINT, original_sigint_handler)
+            import pandas as pd
             check_type(source, 'source', AnnData,
                        'a filename, Path, or Anndata object')
+            if getattr(source, 'isbacked', False):
+                error_message = (
+                    'backed AnnData objects are not supported; load it into '
+                    'memory first with source.to_memory() or pass the .h5ad '
+                    'filename directly to SingleCell()')
+                raise ValueError(error_message)
             for prop, prop_name in (
                     (obs, 'obs'), (var, 'var'), (obsm, 'obsm'),
-                    (varm, 'varm'), (obsp, 'obsp'), (varp, 'varp'),
-                    (uns, 'uns'), (X_key, 'X_key'), (assay, 'assay'),
-                    (obs_columns, 'obs_columns'),
+                    (obsp, 'obsp'), (uns, 'uns'), (X_key, 'X_key'),
+                    (assay, 'assay'), (obs_columns, 'obs_columns'),
                     (var_columns, 'var_columns')):
                 if prop is not None:
                     error_message = (
                         f'when initializing a SingleCell dataset from an '
                         f'AnnData object, {prop_name} must be None')
                     raise ValueError(error_message)
+            for prop, prop_name in (varm, 'varm'), (varp, 'varp'):
+                if prop is not None and prop is not False:
+                    error_message = (
+                        f'when initializing a SingleCell dataset from an '
+                        f'AnnData object, {prop_name} must be None or False')
+                    raise ValueError(error_message)
 
             # Get `X`
+            using_raw = False
             if X is False:
                 self._X = None
             else:
@@ -382,9 +391,13 @@ class SingleCell:
                             "this AnnData object; this should never "
                             "happen in well-formed AnnData objects")
                         raise ValueError(error_message)
-                    X = source._layers['UMIs'] if has_layers_UMIs else \
-                        source._raw._X if has_raw_X else \
-                        getattr(source, '_X', None)
+                    if has_layers_UMIs:
+                        X = source._layers['UMIs']
+                    elif has_raw_X:
+                        X = source._raw._X
+                        using_raw = True
+                    else:
+                        X = getattr(source, '_X', None)
                 if isinstance(X, np.ndarray):
                     X_string = f"layers['UMIs']" if has_layers_UMIs else \
                         f'raw.X' if has_raw_X else 'X'
@@ -398,38 +411,69 @@ class SingleCell:
                 else:
                     self.X = X
 
-            # Get `obs` and `var`
+            # Get `obs` and `var` (using `raw.var` when `X` came from `raw.X`)
+            raw_var_matches = True
             for attr in '_obs', '_var':
-                df = getattr(source, attr)
+                if attr == '_var' and using_raw and \
+                        hasattr(source._raw, '_var'):
+                    df = source._raw._var
+                    raw_var_matches = df.index.equals(source._var.index)
+                else:
+                    df = getattr(source, attr)
                 if df.index.name is None:
                     # Make the index name consistent with what you'd get if
                     # you had loaded the same AnnData object directly from
                     # an `.h5ad` file
                     df = df.rename_axis('_index')
+                setattr(self, attr,
+                        SingleCell._pandas_to_polars(df, include_index=True))
 
-                # Convert Categoricals with string categories to polars Enums,
-                # and Categoricals with other types of categories (e.g.
-                # integers) to non-categorical columns of the corresponding
-                # polars dtype (e.g. pl.Int64) since polars only supports
-                # string categories
-                schema_overrides = {}
-                cast_dict = {}
-                for column, dtype in \
-                        df.dtypes[df.dtypes == 'category'].items():
-                    categories_dtype = dtype.categories.dtype
-                    if categories_dtype == object:
-                        schema_overrides[column] = pl.Enum(dtype.categories)
-                    else:
-                        cast_dict[column] = categories_dtype
-                setattr(self, attr, pl.from_pandas(
-                    df.astype(cast_dict),
-                    schema_overrides=schema_overrides, include_index=True))
-
-            # Get the other fields
-            self.obsm = source._obsm
-            self.varm = source._varm
+            # Get the other fields, converting pandas DataFrames in obsm/varm.
+            # When `raw.var` differs from `var`, top-level `varm` and `varp`
+            # correspond to `var` rather than `raw.var`, so skip them (loading
+            # `raw.varm` if present) and warn if any non-empty entries were
+            # skipped.
+            self.obsm = {
+                key: SingleCell._pandas_to_polars(value, include_index=False)
+                     if isinstance(value, pd.DataFrame) else
+                     np.ascontiguousarray(value)
+                     if isinstance(value, np.ndarray) else value
+                for key, value in source._obsm.items()}
+            if raw_var_matches:
+                self.varm = {
+                    key: SingleCell._pandas_to_polars(
+                             value, include_index=False)
+                         if isinstance(value, pd.DataFrame) else
+                         np.ascontiguousarray(value)
+                         if isinstance(value, np.ndarray) else value
+                    for key, value in source._varm.items()} \
+                    if varm is None else {}
+                self.varp = source._varp if varp is None else {}
+            else:
+                skipped = []
+                if varm is None and len(source._varm) > 0:
+                    skipped.append('varm')
+                if varp is None and len(source._varp) > 0:
+                    skipped.append('varp')
+                if skipped:
+                    names = ' and '.join(skipped)
+                    flags = ' / '.join(f'{name}=False' for name in skipped)
+                    warning_message = (
+                        f'raw.var does not match var, so top-level {names} '
+                        f'cannot be loaded with raw.X and will be skipped '
+                        f'(pass {flags} to silence this warning)')
+                    warnings.warn(warning_message)
+                raw_varm = getattr(source._raw, '_varm', None)
+                self.varm = {
+                    key: SingleCell._pandas_to_polars(
+                             value, include_index=False)
+                         if isinstance(value, pd.DataFrame) else
+                         np.ascontiguousarray(value)
+                         if isinstance(value, np.ndarray) else value
+                    for key, value in raw_varm.items()} \
+                    if varm is None and raw_varm is not None else {}
+                self.varp = {}
             self.obsp = source._obsp
-            self.varp = source._varp
             self.uns = source._uns
         else:
             # Filename
@@ -451,8 +495,8 @@ class SingleCell:
                             f'must be None')
                         raise ValueError(error_message)
                 for prop, prop_name in (
-                        (obsm, 'obsm'), (varm, 'varm'), (obsp, 'obsp'),
-                        (varp, 'varp'), (uns, 'uns')):
+                        (X, 'X'), (obsm, 'obsm'), (varm, 'varm'),
+                        (obsp, 'obsp'), (varp, 'varp'), (uns, 'uns')):
                     if prop is not None and prop is not False:
                         error_message = (
                             f'when loading an .h5ad file, {prop_name} '
@@ -460,10 +504,12 @@ class SingleCell:
                         raise ValueError(error_message)
                 if obs_columns is not None:
                     obs_columns = to_tuple_checked(
-                        obs_columns, 'obs_columns', str, 'strings')
+                        obs_columns, 'obs_columns', str, 'strings',
+                        unique=True)
                 if var_columns is not None:
                     var_columns = to_tuple_checked(
-                        var_columns, 'var_columns', str, 'strings')
+                        var_columns, 'var_columns', str, 'strings',
+                        unique=True)
 
                 # Loading happens in three stages:
                 # 1. Tabulate which HDF5 datasets we need to load (except uns)
@@ -481,38 +527,90 @@ class SingleCell:
 
                 h5ad_file = h5py.File(source)
                 try:
+                    # Determine which `X` and `var` keys to load
+                    var_key = 'var'
+                    if X is False:
+                        if X_key is not None:
+                            error_message = (
+                                'when loading an .h5ad file with X=False, '
+                                'X_key must be None')
+                            raise ValueError(error_message)
+                        load_X = False
+                    else:
+                        if X_key is None:
+                            has_layers_UMIs = 'layers/UMIs' in h5ad_file
+                            has_raw_X = 'raw/X' in h5ad_file
+                            if has_layers_UMIs and has_raw_X:
+                                error_message = (
+                                    "both layers['UMIs'] and raw.X are "
+                                    "present; this should never happen in "
+                                    "well-formed .h5ad files")
+                                raise ValueError(error_message)
+                            if has_layers_UMIs:
+                                X_key = 'layers/UMIs'
+                                load_X = True
+                            elif has_raw_X:
+                                X_key = 'raw/X'
+                                if 'raw/var' in h5ad_file:
+                                    var_key = 'raw/var'
+                                load_X = True
+                            elif 'X' in h5ad_file:
+                                X_key = 'X'
+                                load_X = True
+                            else:
+                                load_X = False
+                        else:
+                            check_type(X_key, 'X_key', str, 'a string')
+                            if X_key not in h5ad_file:
+                                error_message = (
+                                    f'X_key {X_key!r} is not present in '
+                                    f'the .h5ad file')
+                                raise ValueError(error_message)
+                            if X_key == 'raw/X' and 'raw/var' in h5ad_file:
+                                var_key = 'raw/var'
+                            load_X = True
+
+                    # When loading from `raw/var`, check whether `raw/var` has
+                    # the exact same genes in the same order as top-level
+                    # `var`. If not, top-level `varm` and `varp` do not match
+                    # `raw/var`, so skip them (loading `raw/varm` if present)
+                    # and warn if any non-empty entries were skipped.
+                    varm_key = 'varm'
+                    load_varp = varp is None and 'varp' in h5ad_file
+                    if var_key == 'raw/var' and 'var' in h5ad_file and \
+                            (varm is None or varp is None):
+                        raw_var_index = SingleCell._read_h5ad_dataframe(
+                            h5ad_file, 'raw/var', {}, columns=()).to_series()
+                        top_var_index = SingleCell._read_h5ad_dataframe(
+                            h5ad_file, 'var', {}, columns=()).to_series()
+                        if not raw_var_index.equals(top_var_index):
+                            skipped = []
+                            if varm is None and 'varm' in h5ad_file and \
+                                    len(h5ad_file['varm']) > 0:
+                                skipped.append('varm')
+                            if varp is None and 'varp' in h5ad_file and \
+                                    len(h5ad_file['varp']) > 0:
+                                skipped.append('varp')
+                            if skipped:
+                                names = ' and '.join(skipped)
+                                flags = ' / '.join(
+                                    f'{name}=False' for name in skipped)
+                                warning_message = (
+                                    f'raw/var does not match var, so '
+                                    f'top-level {names} cannot be loaded with '
+                                    f'raw/X and will be skipped (pass {flags} '
+                                    f'to silence this warning)')
+                                warnings.warn(warning_message)
+                            varm_key = 'raw/varm'
+                            load_varp = False
+
                     if num_threads == 1:
                         preloaded_datasets = {}
                     else:
                         # 1. Tabulate which HDF5 datasets need to be loaded
                         datasets_to_load = set()
                         # `X`
-                        if X is False:
-                            if X_key is not None:
-                                error_message = (
-                                    'when loading an .h5ad file with X=False, '
-                                    'X_key must be None')
-                                raise ValueError(error_message)
-                            self._X = None
-                        else:
-                            if X_key is None:
-                                has_layers_UMIs = 'layers/UMIs' in h5ad_file
-                                has_raw_X = 'raw/X' in h5ad_file
-                                if has_layers_UMIs and has_raw_X:
-                                    error_message = (
-                                        "both layers['UMIs'] and raw.X are "
-                                        "present; this should never happen in "
-                                        "well-formed .h5ad files")
-                                    raise ValueError(error_message)
-                                X_key = 'layers/UMIs' if has_layers_UMIs \
-                                    else 'raw/X' if has_raw_X else 'X'
-                            else:
-                                check_type(X_key, 'X_key', str, 'a string')
-                                if X_key not in h5ad_file:
-                                    error_message = (
-                                        f'X_key {X_key!r} is not present in '
-                                        f'the .h5ad file')
-                                    raise ValueError(error_message)
+                        if load_X:
                             X = h5ad_file[X_key]
                             if isinstance(X, h5py.Dataset):
                                 datasets_to_load.add(X.name)
@@ -528,7 +626,7 @@ class SingleCell:
 
                         # `var`
                         SingleCell._tabulate_h5ad_dataframe(
-                            h5ad_file, 'var', datasets_to_load,
+                            h5ad_file, var_key, datasets_to_load,
                             columns=var_columns)
 
                         # `obsm`
@@ -542,13 +640,13 @@ class SingleCell:
                                         datasets_to_load)
 
                         # `varm`
-                        if varm is None and 'varm' in h5ad_file:
-                            for key, value in h5ad_file['varm'].items():
+                        if varm is None and varm_key in h5ad_file:
+                            for key, value in h5ad_file[varm_key].items():
                                 if isinstance(value, h5py.Dataset):
-                                    datasets_to_load.add(f'varm/{key}')
+                                    datasets_to_load.add(f'{varm_key}/{key}')
                                 else:
                                     SingleCell._tabulate_h5ad_dataframe(
-                                        h5ad_file, f'varm/{key}',
+                                        h5ad_file, f'{varm_key}/{key}',
                                         datasets_to_load)
 
                         # `obsp`
@@ -559,7 +657,7 @@ class SingleCell:
                                 datasets_to_load.add(value['indptr'].name)
 
                         # `varp`
-                        if varp is None and 'varp' in h5ad_file:
+                        if load_varp:
                             for value in h5ad_file['varp'].values():
                                 datasets_to_load.add(value['data'].name)
                                 datasets_to_load.add(value['indices'].name)
@@ -598,33 +696,9 @@ class SingleCell:
                     #    for simplicity, since it's rarely that large.
 
                     # Load `X`
-                    if X is False:
-                        if X_key is not None:
-                            error_message = (
-                                'when loading an .h5ad file with X=False, '
-                                'X_key must be None')
-                            raise ValueError(error_message)
+                    if not load_X:
                         self._X = None
                     else:
-                        if X_key is None:
-                            has_layers_UMIs = \
-                                'layers/UMIs' in h5ad_file
-                            has_raw_X = 'raw/X' in h5ad_file
-                            if has_layers_UMIs and has_raw_X:
-                                error_message = (
-                                    "both layers['UMIs'] and raw.X are "
-                                    "present; this should never happen in "
-                                    "well-formed .h5ad files")
-                                raise ValueError(error_message)
-                            X_key = 'layers/UMIs' if has_layers_UMIs \
-                                else 'raw/X' if has_raw_X else 'X'
-                        else:
-                            check_type(X_key, 'X_key', str, 'a string')
-                            if X_key not in h5ad_file:
-                                error_message = (
-                                    f'X_key {X_key!r} is not present in '
-                                    f'the .h5ad file')
-                                raise ValueError(error_message)
                         X = h5ad_file[X_key]
                         if isinstance(X, h5py.Dataset):
                             warning_message = (
@@ -655,16 +729,16 @@ class SingleCell:
                                     X['indices'], preloaded_datasets),
                                 SingleCell._read_dataset(
                                     X['indptr'], preloaded_datasets)),
-                                shape=X.attrs['shape']
-                                      if 'shape' in X.attrs
-                                      else X.attrs['h5sparse_shape'])
+                                shape=tuple(
+                                    X.attrs['shape'] if 'shape' in X.attrs else
+                                    X.attrs['h5sparse_shape']))
 
                     # Load `obs` and `var`
                     self.obs = SingleCell._read_h5ad_dataframe(
                         h5ad_file, 'obs', preloaded_datasets,
                         columns=obs_columns)
                     self.var = SingleCell._read_h5ad_dataframe(
-                        h5ad_file, 'var', preloaded_datasets,
+                        h5ad_file, var_key, preloaded_datasets,
                         columns=var_columns)
 
                     # Load `obsm`
@@ -681,15 +755,15 @@ class SingleCell:
                         self.obsm = {}
 
                     # Load `varm`
-                    if varm is None and 'varm' in h5ad_file:
+                    if varm is None and varm_key in h5ad_file:
                         self.varm = {
                             key: SingleCell._read_dataset(
                                      value, preloaded_datasets)
                                  if isinstance(value, h5py.Dataset)
                                  else SingleCell._read_h5ad_dataframe(
-                                     h5ad_file, f'varm/{key}',
+                                     h5ad_file, f'{varm_key}/{key}',
                                      preloaded_datasets)
-                            for key, value in h5ad_file['varm'].items()}
+                            for key, value in h5ad_file[varm_key].items()}
                     else:
                         self.varm = {}
 
@@ -711,7 +785,7 @@ class SingleCell:
                         self.obsp = {}
 
                     # Load `varp`
-                    if varp is None and 'varp' in h5ad_file:
+                    if load_varp:
                         self.varp = {
                             key: (csr_array
                                   if value.attrs['encoding-type'] ==
@@ -749,8 +823,9 @@ class SingleCell:
                             f'when loading an .h5Seurat file, {prop_name} '
                             f'must be None')
                         raise ValueError(error_message)
-                for prop, prop_name in \
-                        (obsm, 'obsm'), (obsp, 'obsp'), (uns, 'uns'):
+                for prop, prop_name in (
+                        (X, 'X'), (obsm, 'obsm'), (obsp, 'obsp'),
+                        (uns, 'uns')):
                     if prop is not None and prop is not False:
                         error_message = (
                             f'when loading an .h5Seurat file, {prop_name} '
@@ -758,10 +833,12 @@ class SingleCell:
                         raise ValueError(error_message)
                 if obs_columns is not None:
                     obs_columns = to_tuple_checked(
-                        obs_columns, 'obs_columns', str, 'strings')
+                        obs_columns, 'obs_columns', str, 'strings',
+                        unique=True)
                 if var_columns is not None:
                     var_columns = to_tuple_checked(
-                        var_columns, 'var_columns', str, 'strings')
+                        var_columns, 'var_columns', str, 'strings',
+                        unique=True)
 
                 # The logic here is similar to `.h5ad` files: preload in
                 # parallel where we can
@@ -870,11 +947,14 @@ class SingleCell:
                                     num_threads=num_threads)
                             h5Seurat_file = h5py.File(source)
                         else:
+                            meta_data = h5Seurat_file['meta.data']
+                            index_name = meta_data.attrs['_index']
+                            if isinstance(index_name, np.ndarray):
+                                index_name = index_name[0]
                             preloaded_datasets = \
                                 SingleCell._read_parallel(
                                     datasets_to_preload, source,
-                                    num_cells=h5Seurat_file[
-                                        'meta.data/_index'].shape[0],
+                                    num_cells=meta_data[index_name].shape[0],
                                     num_threads=num_threads)
 
                     # 3. Assemble the SingleCell dataset
@@ -938,7 +1018,7 @@ class SingleCell:
                                     X['indices'], preloaded_datasets),
                                 SingleCell._read_dataset(
                                     X['indptr'], preloaded_datasets)),
-                                shape=X.attrs['dims'][::-1])
+                                shape=tuple(X.attrs['dims'][::-1]))
 
                     # Load `obs`
                     self.obs = SingleCell._read_h5Seurat_dataframe(
@@ -958,12 +1038,13 @@ class SingleCell:
                     # Load `obsm`
                     if obsm is None:
                         self.obsm = {
-                            key: value['cell.embeddings'][:].T
+                            key: np.ascontiguousarray(
+                                value['cell.embeddings'][:].T)
                             for key, value in
                                 h5Seurat_file['reductions'].items()
                             if value.attrs['active.assay'] == assay}
                     else:
-                        self._obsm = {}
+                        self.obsm = {}
 
                     # Load `obsp`
                     if obsp is None:
@@ -979,14 +1060,14 @@ class SingleCell:
                             for key, value in h5Seurat_file['graphs'].items()
                             if value.attrs['assay.used'] == assay}
                     else:
-                        self._obsp = {}
+                        self.obsp = {}
 
                     # Load `uns`
                     if uns is None:
                         self.uns = SingleCell._read_h5Seurat_uns(
                             h5Seurat_file['misc'])
                     else:
-                        self._uns = {}
+                        self.uns = {}
 
                     self.varm = {}
                     self.varp = {}
@@ -1009,7 +1090,8 @@ class SingleCell:
                         raise ValueError(error_message)
                 if var_columns is not None:
                     var_columns = to_tuple_checked(
-                        var_columns, 'var_columns', str, 'strings')
+                        var_columns, 'var_columns', str, 'strings',
+                        unique=True)
 
                 # The logic here is similar to `.h5ad` files: preload in
                 # parallel where we can
@@ -1090,7 +1172,7 @@ class SingleCell:
                                 matrix['indices'], preloaded_datasets),
                             SingleCell._read_dataset(
                                 matrix['indptr'], preloaded_datasets)),
-                            shape=matrix['shape'][:][::-1])
+                            shape=tuple(matrix['shape'][:][::-1]))
                     elif X is False:
                         self._X = None
                     else:
@@ -1136,13 +1218,14 @@ class SingleCell:
                     error_message = f'10x file {source} does not exist'
                     raise FileNotFoundError(error_message)
                 if obs is None:
+                    source_dir = os.path.dirname(source)
                     ungzipped_barcode_file = \
-                        f'{os.path.dirname(source)}/barcodes.tsv'
+                        os.path.join(source_dir, 'barcodes.tsv')
                     if os.path.exists(ungzipped_barcode_file):
                         barcode_file = ungzipped_barcode_file
                     else:
                         gzipped_barcode_file = \
-                            f'{os.path.dirname(source)}/barcodes.tsv.gz'
+                            os.path.join(source_dir, 'barcodes.tsv.gz')
                         if os.path.exists(gzipped_barcode_file):
                             barcode_file = gzipped_barcode_file
                         else:
@@ -1169,13 +1252,14 @@ class SingleCell:
                             f'does not exist')
                         raise FileNotFoundError(error_message)
                 if var is None:
+                    source_dir = os.path.dirname(source)
                     ungzipped_feature_file = \
-                        f'{os.path.dirname(source)}/features.tsv'
+                        os.path.join(source_dir, 'features.tsv')
                     if os.path.exists(ungzipped_feature_file):
                         feature_file = ungzipped_feature_file
                     else:
                         gzipped_feature_file = \
-                            f'{os.path.dirname(source)}/features.tsv.gz'
+                            os.path.join(source_dir, 'features.tsv.gz')
                         if os.path.exists(gzipped_feature_file):
                             feature_file = gzipped_feature_file
                         else:
@@ -1214,10 +1298,25 @@ class SingleCell:
                 from scipy.io import mmread
 
                 # Load `obs` and `var`
-                self.obs = pl.read_csv(barcode_file, has_header=False,
-                                       new_columns=['cell'])
-                self.var = pl.read_csv(feature_file, has_header=False,
-                                       new_columns=['gene'])
+                obs_df = pl.read_csv(barcode_file, has_header=False,
+                                     separator='\t')
+                self.obs = obs_df.rename({obs_df.columns[0]: 'cell'})
+                var_df = pl.read_csv(feature_file, has_header=False,
+                                     separator='\t')
+                if var_df.width == 1:
+                    self.var = var_df.rename({var_df.columns[0]: 'gene'})
+                elif var_df.width == 2:
+                    self.var = var_df.rename({
+                        var_df.columns[0]: 'id',
+                        var_df.columns[1]: 'name'}).select('name', 'id')
+                elif var_df.width == 3:
+                    self.var = var_df.rename({
+                        var_df.columns[0]: 'id',
+                        var_df.columns[1]: 'name',
+                        var_df.columns[2]: 'feature_type'}).select(
+                            'name', 'id', 'feature_type')
+                else:
+                    self.var = var_df.rename({var_df.columns[0]: 'gene'})
 
                 # Load `X`
                 if X is None:
@@ -1318,9 +1417,21 @@ class SingleCell:
         if self._X is not None:
             self._X._num_threads = num_threads
 
-        # Check that each dimension is non-zero and ≤INT32_MAX
+        # Check that each dimension is non-zero and ≤INT32_MAX, and that X's
+        # shape matches obs and var
         num_cells = len(self._obs)
         num_genes = len(self._var)
+        if self._X is not None:
+            if self._X.shape[0] != num_cells:
+                error_message = (
+                    f'len(obs) is {num_cells:,}, but X.shape[0] is '
+                    f'{self._X.shape[0]:,}')
+                raise ValueError(error_message)
+            if self._X.shape[1] != num_genes:
+                error_message = (
+                    f'len(var) is {num_genes:,}, but X.shape[1] is '
+                    f'{self._X.shape[1]:,}')
+                raise ValueError(error_message)
         if num_cells == 0:
             error_message = 'len(obs) is 0: no cells remain'
             raise ValueError(error_message)
@@ -1566,11 +1677,36 @@ class SingleCell:
         return {key: SingleCell._read_uns(value)
                      if isinstance(value, h5py.Group) else
                      None if value.shape is None else
-                     (pl.Series(value[:]).cast(pl.String).to_numpy()
+                     ((pl.Series(value[:]).cast(pl.String).to_numpy()
+                       if value.ndim == 1 else
+                       pl.Series(value[:].ravel()).cast(pl.String)
+                         .to_numpy().reshape(value.shape))
                       if value.shape else value[()].decode('utf-8'))
                      if value.dtype == object else
                      (value[:] if value.shape else value[()].item())
                 for key, value in uns_group.items()}
+
+    @staticmethod
+    def _read_h5Seurat_uns_value(value: h5py.Dataset) -> UnsItem:
+        if value.shape is None:
+            return None
+        if value.dtype == object:
+            if not value.shape:
+                raw = value[()]
+                return raw.decode('utf-8') if isinstance(raw, bytes) else raw
+            if value.ndim == 1:
+                if value.shape[0] == 1:
+                    raw = value[0]
+                    return raw.decode('utf-8') if isinstance(raw, bytes) \
+                        else raw
+                return pl.Series(value[:]).cast(pl.String).to_numpy()
+            return pl.Series(value[:].ravel()).cast(pl.String)\
+                .to_numpy().reshape(value.shape)
+        if not value.shape:
+            return value[()].item()
+        if value.ndim == 1 and value.shape[0] == 1:
+            return value[0].item()
+        return value[:]
 
     @staticmethod
     def _read_h5Seurat_uns(uns_group: h5py.Group) -> UnsDict:
@@ -1585,11 +1721,7 @@ class SingleCell:
         """
         return {key: SingleCell._read_h5Seurat_uns(value)
                      if isinstance(value, h5py.Group) else
-                     None if value.shape is None else
-                     (pl.Series(value[:]).cast(pl.String).to_numpy()
-                      if len(value) > 1 else value[:].item().decode('utf-8'))
-                     if value.dtype == object else
-                     (value[:] if len(value) > 1 else value[:].item())
+                     SingleCell._read_h5Seurat_uns_value(value)
                 for key, value in uns_group.items()}
 
     @staticmethod
@@ -1610,12 +1742,29 @@ class SingleCell:
             if isinstance(value, dict):
                 SingleCell._save_uns(value, uns_group.create_group(key),
                                      h5ad_file)
+            elif value is None:
+                dataset = uns_group.create_dataset(key, data=h5py.Empty('f'))
+                dataset.attrs['encoding-type'] = 'null'
+                dataset.attrs['encoding-version'] = '0.1.0'
+            elif isinstance(value, np.ndarray):
+                if value.dtype.kind == 'U':
+                    dataset = uns_group.create_dataset(
+                        key, data=value.astype(object),
+                        dtype=h5py.string_dtype())
+                    encoding_type = 'string-array'
+                else:
+                    dataset = uns_group.create_dataset(key, data=value)
+                    encoding_type = 'string-array' if value.dtype == object \
+                        else 'array'
+                dataset.attrs['encoding-type'] = encoding_type
+                dataset.attrs['encoding-version'] = '0.2.0'
+            elif isinstance(value, (str, np.str_)):
+                dataset = uns_group.create_dataset(key, data=str(value))
+                dataset.attrs['encoding-type'] = 'string'
+                dataset.attrs['encoding-version'] = '0.2.0'
             else:
                 dataset = uns_group.create_dataset(key, data=value)
-                dataset.attrs['encoding-type'] = \
-                    ('string-array' if value.dtype == object else 'array') \
-                    if isinstance(value, np.ndarray) else \
-                    'string' if isinstance(value, str) else 'numeric-scalar'
+                dataset.attrs['encoding-type'] = 'numeric-scalar'
                 dataset.attrs['encoding-version'] = '0.2.0'
 
     @staticmethod
@@ -1635,8 +1784,8 @@ class SingleCell:
             if isinstance(value, dict):
                 SingleCell._save_h5Seurat_uns(
                     value, misc_group.create_group(key), h5Seurat_file)
-            elif isinstance(value, str):
-                misc_group.create_dataset(key, data=value)
+            elif isinstance(value, (str, np.str_)):
+                misc_group.create_dataset(key, data=str(value))
 
     @property
     def obs_names(self) -> pl.Series:
@@ -1731,22 +1880,7 @@ class SingleCell:
                          determined by
                          [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
         """
-        check_type(num_threads, 'num_threads', int, 'a positive integer or -1')
-        cpu_count = os.cpu_count()
-        if num_threads == -1:
-            num_threads = cpu_count
-        else:
-            num_threads = int(num_threads)
-            if num_threads <= 0:
-                error_message = (
-                    f'num_threads is {num_threads:,}, but must be a positive '
-                    f'integer or -1')
-                raise ValueError(error_message)
-            if num_threads > cpu_count:
-                error_message = (
-                    f'num_threads is {num_threads:,}, but must be at most '
-                    f'os.cpu_count() ({cpu_count})')
-                raise ValueError(error_message)
+        num_threads = process_num_threads(num_threads)
         self._num_threads = num_threads
         if self._X is not None:
             self._X.num_threads = num_threads
@@ -1782,66 +1916,6 @@ class SingleCell:
                           varp=self._varp, uns=self._uns,
                           num_threads=num_threads)
 
-    def _process_num_threads(self,
-                             num_threads: int | np.integer | None) -> int:
-        """
-        Process a `num_threads` value specified by the user as an argument to a
-        SingleCell function.
-
-        Check that `num_threads` is a positive integer, -1 or `None`; if
-        `None`, set to `self.num_threads`, and if -1, set to
-        [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
-
-        Args:
-            num_threads: the number of threads specified by the user
-
-        Returns:
-            The actual number of threads to use.
-        """
-        if num_threads is None:
-            return self._num_threads
-        check_type(num_threads, 'num_threads', int,
-                   'a positive integer, -1, or None')
-        if num_threads == -1:
-            return os.cpu_count()
-        else:
-            num_threads = int(num_threads)
-            if num_threads <= 0:
-                error_message = (
-                    f'num_threads is {num_threads:,}, but must be a positive '
-                    f'integer, -1, or None')
-                raise ValueError(error_message)
-            return num_threads
-
-    @staticmethod
-    def _process_num_threads_static(num_threads: int | np.integer) -> int:
-        """
-        Process a `num_threads` value specified by the user as an argument to a
-        SingleCell function.
-
-        Check that `num_threads` is a positive integer or -1; if -1, set to
-        [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
-        Unlike `_process_num_threads()`, there is no SingleCell object, so
-        `num_threads` cannot be `None`.
-
-        Args:
-            num_threads: the number of threads specified by the user
-
-        Returns:
-            The actual number of threads to use.
-        """
-        check_type(num_threads, 'num_threads', int, 'a positive integer or -1')
-        if num_threads == -1:
-            return os.cpu_count()
-        else:
-            num_threads = int(num_threads)
-            if num_threads <= 0:
-                error_message = (
-                    f'num_threads is {num_threads:,}, but must be a positive '
-                    f'integer or -1')
-                raise ValueError(error_message)
-            return num_threads
-
     @staticmethod
     def _get_datasets_to_preload(hdf5_file: h5py.File,
                                  datasets_to_load: set[str]) -> \
@@ -1871,6 +1945,12 @@ class SingleCell:
         vlen_datasets = []
         for key in datasets_to_load:
             dataset = hdf5_file[key]
+            # Fixed-length SPACEPAD strings require HDF5's padding conversion,
+            # so let `_read_dataset()` read them via h5py instead of raw pread
+            if dataset.dtype.kind == 'S' and \
+                    dataset.id.get_type().get_strpad() == \
+                    h5py.h5t.STR_SPACEPAD:
+                continue
             file_offset = dataset.id.get_offset()
             dataset_info = \
                 dataset.name, dataset.shape, dataset.dtype, file_offset
@@ -1922,9 +2002,7 @@ class SingleCell:
         # avoid raising KeyboardInterrupts during reading. Instead, just store
         # that an interrupt happened and raise it in between reading chunks.
         interrupted = []
-        original_sigint_handler = signal.signal(
-             signal.SIGINT, lambda *_: interrupted.append(True))
-        try:
+        with ignore_sigint(lambda *_: interrupted.append(True)):
             for start in range(0, dataset.shape[0], step):
                 end = min(start + step, dataset.shape[0])
                 # `read_direct()` skips temporary array allocation overhead
@@ -1932,9 +2010,42 @@ class SingleCell:
                                     np.s_[start:end])
                 if interrupted:
                     raise KeyboardInterrupt
-        finally:
-            signal.signal(signal.SIGINT, original_sigint_handler)
         return result
+
+    @staticmethod
+    def _pandas_to_polars(df: 'pd.DataFrame',
+                          *,
+                          include_index: bool) -> pl.DataFrame:
+        """
+        Convert a pandas DataFrame to a polars DataFrame, mapping string
+        Categoricals to polars Enums and non-string Categoricals to
+        non-categorical polars Series.
+        """
+        import pandas as pd
+        schema_overrides = {}
+        non_string_cats = {}
+        for column, dtype in df.dtypes[df.dtypes == 'category'].items():
+            categories_dtype = dtype.categories.dtype
+            if categories_dtype == object or \
+                    pd.api.types.is_string_dtype(categories_dtype):
+                schema_overrides[column] = pl.Enum(list(dtype.categories))
+            else:
+                categories = pl.Series(
+                    column, dtype.categories.to_numpy(), nan_to_null=True)
+                codes = pl.Series(df[column].cat.codes.to_numpy())
+                non_string_cats[column] = categories.gather(
+                    codes.replace(-1, None))
+        if non_string_cats:
+            orig_columns = ([df.index.name] if include_index else []) \
+                + list(df.columns)
+            return pl.from_pandas(
+                df.drop(columns=non_string_cats),
+                schema_overrides=schema_overrides,
+                include_index=include_index)\
+                .with_columns(list(non_string_cats.values()))\
+                .select(orig_columns)
+        return pl.from_pandas(df, schema_overrides=schema_overrides,
+                              include_index=include_index)
 
     @staticmethod
     def _get_h5ad_num_cells(h5ad_file: h5py.File) -> int:
@@ -1951,8 +2062,14 @@ class SingleCell:
         if isinstance(obs_group, h5py.Group):
             index_col = obs_group[obs_group.attrs['_index']]
             if isinstance(index_col, h5py.Group):
-                # Categorical encoding (AnnData v0.2.0+)
-                return index_col['codes'].shape[0]
+                if 'codes' in index_col:
+                    # Categorical encoding (AnnData v0.2.0+)
+                    return index_col['codes'].shape[0]
+                elif 'values' in index_col:
+                    # Nullable array encoding (e.g. nullable-string-array)
+                    return index_col['values'].shape[0]
+                else:
+                    return next(iter(index_col.values())).shape[0]
             else:
                 return index_col.shape[0]
         else:
@@ -2103,12 +2220,13 @@ class SingleCell:
             with h5py.File(filename) as hdf5_file:
                 offset_size, length_size = \
                     hdf5_file.id.get_create_plist().get_sizes()
+                base_address = hdf5_file.userblock_size
             for index, (name, shape, dtype, file_offset) in \
                     enumerate(vlen_datasets):
                 vlen_num_strings[index] = np.prod(shape)
                 vlen_file_offsets[index] = file_offset
         else:
-            offset_size = length_size = 0
+            offset_size = length_size = base_address = 0
 
         # Open the file and read the datasets. Direct reads (`O_DIRECT`) bypass
         # the page cache, giving a several-fold speedup on NFS filesystems.
@@ -2160,7 +2278,7 @@ class SingleCell:
                 fd, large_fixed_arrays, large_fixed_file_offsets,
                 chunk_file_offsets, chunk_byte_sizes, chunk_destinations,
                 chunk_thread_boundaries, vlen_file_offsets, vlen_num_strings,
-                length_size, offset_size, num_threads)
+                length_size, offset_size, num_threads, base_address)
         finally:
             if fd != -1:
                 os.close(fd)
@@ -2219,7 +2337,15 @@ class SingleCell:
             if columns is None:
                 columns = group.attrs['column-order']
             else:
-                columns = [column for column in to_tuple(columns)
+                columns_tuple = to_tuple(columns)
+                if len(set(columns_tuple)) < len(columns_tuple):
+                    duplicate = next(
+                        col for index, col in enumerate(columns_tuple)
+                        if col in columns_tuple[:index])
+                    error_message = \
+                        f'duplicate column {duplicate!r} specified for {key}'
+                    raise ValueError(error_message)
+                columns = [column for column in columns_tuple
                            if column != group.attrs['_index']]
                 for column in columns:
                     if column not in group.attrs['column-order']:
@@ -2327,7 +2453,15 @@ class SingleCell:
             if columns is None:
                 columns = group.attrs['column-order']
             else:
-                columns = [column for column in to_tuple(columns)
+                columns_tuple = to_tuple(columns)
+                if len(set(columns_tuple)) < len(columns_tuple):
+                    duplicate = next(
+                        col for index, col in enumerate(columns_tuple)
+                        if col in columns_tuple[:index])
+                    error_message = \
+                        f'duplicate column {duplicate!r} specified for {key}'
+                    raise ValueError(error_message)
+                columns = [column for column in columns_tuple
                            if column != group.attrs['_index']]
                 for column in columns:
                     if column not in group.attrs['column-order']:
@@ -2371,15 +2505,22 @@ class SingleCell:
                         isinstance(category_object, h5py.Group) and all(
                         key == 'values' or key == 'mask'
                         for key in category_object.keys())):
-                    data[column] = pl.Series(SingleCell._read_dataset(
-                        category_object['values'],
-                        preloaded_datasets)[codes])
-                    mask = pl.Series(SingleCell._read_dataset(
-                        category_object['mask'],
-                        preloaded_datasets)[codes] | (codes == -1))
-                    has_missing = mask.any()
-                    if has_missing:
-                        data[column] = data[column].set(mask, None)
+                    values = SingleCell._read_dataset(
+                        category_object['values'], preloaded_datasets)
+                    cat_mask = SingleCell._read_dataset(
+                        category_object['mask'], preloaded_datasets)
+                    if len(values) == 0:
+                        data[column] = pl.repeat(
+                            None, len(codes), dtype=pl.Series(values).dtype,
+                            eager=True)
+                    else:
+                        missing_codes = codes == -1
+                        safe_codes = np.where(missing_codes, 0, codes) \
+                            if missing_codes.any() else codes
+                        data[column] = pl.Series(values[safe_codes])
+                        mask = pl.Series(cat_mask[safe_codes] | missing_codes)
+                        if mask.any():
+                            data[column] = data[column].set(mask, None)
                     continue
                 categories = SingleCell._read_dataset(
                     category_object, preloaded_datasets)
@@ -2392,10 +2533,17 @@ class SingleCell:
                 if category_encoding_type == 'array' or (
                         isinstance(category_object, h5py.Dataset) and
                         category_object.dtype != object):
-                    data[column] = pl.Series(categories[codes],
-                                             nan_to_null=True)
-                    if has_missing:
-                        data[column] = data[column].set(mask, None)
+                    if len(categories) == 0:
+                        data[column] = pl.repeat(
+                            None, len(codes),
+                            dtype=pl.Series(categories).dtype, eager=True)
+                    else:
+                        safe_codes = np.where(codes == -1, 0, codes) \
+                            if has_missing else codes
+                        data[column] = pl.Series(categories[safe_codes],
+                                                 nan_to_null=True)
+                        if has_missing:
+                            data[column] = data[column].set(mask, None)
                 elif category_encoding_type == 'string-array' or (
                         isinstance(category_object, h5py.Dataset) and
                         category_object.dtype == object):
@@ -2480,7 +2628,14 @@ class SingleCell:
         if columns is None:
             columns = group.attrs['colnames']
         else:
-            columns = [column for column in to_tuple(columns)
+            columns_tuple = to_tuple(columns)
+            if len(set(columns_tuple)) < len(columns_tuple):
+                duplicate = next(
+                    col for index, col in enumerate(columns_tuple)
+                    if col in columns_tuple[:index])
+                error_message = f'duplicate column {duplicate!r} specified'
+                raise ValueError(error_message)
+            columns = [column for column in columns_tuple
                        if column != group.attrs['_index']]
             for column in columns:
                 if column not in group.attrs['colnames']:
@@ -2539,7 +2694,14 @@ class SingleCell:
         if columns is None:
             columns = group.attrs['colnames']
         else:
-            columns = [column for column in to_tuple(columns)
+            columns_tuple = to_tuple(columns)
+            if len(set(columns_tuple)) < len(columns_tuple):
+                duplicate = next(
+                    col for index, col in enumerate(columns_tuple)
+                    if col in columns_tuple[:index])
+                error_message = f'duplicate column {duplicate!r} specified'
+                raise ValueError(error_message)
+            columns = [column for column in columns_tuple
                        if column != group.attrs['_index']]
             for column in columns:
                 if column not in group.attrs['colnames']:
@@ -2630,16 +2792,16 @@ class SingleCell:
 
         # Check that `num_threads` is a positive integer or -1; if -1, set to
         # `os.cpu_count()`
-        num_threads = SingleCell._process_num_threads_static(num_threads)
+        num_threads = process_num_threads(num_threads)
 
         # Load `obs`, using a similar approach to loading the full `.h5ad` file
-        if num_threads == 1:
-            preloaded_datasets = {}
-        else:
-            # 1. Tabulate which HDF5 datasets need to be loaded
-            datasets_to_load = set()
-            f = h5py.File(h5ad_file)
-            try:
+        f = h5py.File(filename)
+        try:
+            if num_threads == 1:
+                preloaded_datasets = {}
+            else:
+                # 1. Tabulate which HDF5 datasets need to be loaded
+                datasets_to_load = set()
                 SingleCell._tabulate_h5ad_dataframe(
                     f, 'obs', datasets_to_load, columns=columns)
                 # 2. Preload datasets in parallel
@@ -2652,21 +2814,20 @@ class SingleCell:
                     f.close()
                     preloaded_datasets = \
                         read_parallel_multiprocessing(
-                            datasets_to_preload, h5ad_file,
+                            datasets_to_preload, filename,
                             num_threads=num_threads)
-                    f = h5py.File(h5ad_file)
+                    f = h5py.File(filename)
                 else:
                     preloaded_datasets = SingleCell._read_parallel(
-                        datasets_to_preload, h5ad_file,
+                        datasets_to_preload, filename,
                         num_cells=SingleCell._get_h5ad_num_cells(f),
                         num_threads=num_threads)
-            finally:
-                if f.id.valid:
-                    f.close()
-        # 3. Assemble `obs`
-        with h5py.File(h5ad_file) as f:
+            # 3. Assemble `obs`
             obs = SingleCell._read_h5ad_dataframe(
                 f, 'obs', preloaded_datasets, columns=columns)
+        finally:
+            if f.id.valid:
+                f.close()
         return obs
 
     @staticmethod
@@ -2704,16 +2865,16 @@ class SingleCell:
 
         # Check that `num_threads` is a positive integer or -1; if -1, set to
         # `os.cpu_count()`
-        num_threads = SingleCell._process_num_threads_static(num_threads)
+        num_threads = process_num_threads(num_threads)
 
         # Load `var`, using a similar approach to loading the full `.h5ad` file
-        if num_threads == 1:
-            preloaded_datasets = {}
-        else:
-            # 1. Tabulate which HDF5 datasets need to be loaded
-            datasets_to_load = set()
-            f = h5py.File(h5ad_file)
-            try:
+        f = h5py.File(filename)
+        try:
+            if num_threads == 1:
+                preloaded_datasets = {}
+            else:
+                # 1. Tabulate which HDF5 datasets need to be loaded
+                datasets_to_load = set()
                 SingleCell._tabulate_h5ad_dataframe(
                     f, 'var', datasets_to_load, columns=columns)
                 # 2. Preload datasets in parallel
@@ -2726,21 +2887,20 @@ class SingleCell:
                     f.close()
                     preloaded_datasets = \
                         read_parallel_multiprocessing(
-                            datasets_to_preload, h5ad_file,
+                            datasets_to_preload, filename,
                             num_threads=num_threads)
-                    f = h5py.File(h5ad_file)
+                    f = h5py.File(filename)
                 else:
                     preloaded_datasets = SingleCell._read_parallel(
-                        datasets_to_preload, h5ad_file,
+                        datasets_to_preload, filename,
                         num_cells=SingleCell._get_h5ad_num_cells(f),
                         num_threads=num_threads)
-            finally:
-                if f.id.valid:
-                    f.close()
-        # 3. Assemble `var`
-        with h5py.File(h5ad_file) as f:
+            # 3. Assemble `var`
             var = SingleCell._read_h5ad_dataframe(
                 f, 'var', preloaded_datasets, columns=columns)
+        finally:
+            if f.id.valid:
+                f.close()
         return var
 
     @staticmethod
@@ -2780,45 +2940,45 @@ class SingleCell:
 
         # Check that `num_threads` is a positive integer or -1; if -1, set to
         # `os.cpu_count()`
-        num_threads = SingleCell._process_num_threads_static(num_threads)
+        num_threads = process_num_threads(num_threads)
 
         # Load `obsm`, using a similar approach to loading the full `.h5ad`
         # file
-        if num_threads == 1:
-            preloaded_datasets = {}
-        else:
-            # 1. Tabulate which HDF5 datasets need to be loaded
-            datasets_to_load = set()
-            f = h5py.File(h5ad_file)
-            try:
-                if 'obsm' in f:
-                    obsm = f['obsm']
-                    if keys is None:
-                        for key, value in obsm.items():
-                            if isinstance(value, h5py.Dataset):
-                                datasets_to_load.add(f'obsm/{key}')
-                            else:
-                                SingleCell._tabulate_h5ad_dataframe(
-                                    f, f'obsm/{key}', datasets_to_load)
-                    else:
-                        for key_index, key in enumerate(keys):
-                            if key not in obsm:
-                                error_message = (
-                                    f'keys[{key_index}] is {key!r}, which is '
-                                    f'not a key of obsm')
-                                raise ValueError(error_message)
-                        for key in keys:
-                            value = obsm[key]
-                            if isinstance(value, h5py.Dataset):
-                                datasets_to_load.add(f'obsm/{key}')
-                            else:
-                                SingleCell._tabulate_h5ad_dataframe(
-                                    f, f'obsm/{key}', datasets_to_load)
-                else:
-                    if keys is not None:
-                        error_message = 'keys was specified, but obsm is empty'
+        f = h5py.File(filename)
+        try:
+            if 'obsm' not in f:
+                if keys is not None:
+                    error_message = 'keys was specified, but obsm is empty'
+                    raise ValueError(error_message)
+                return {}
+            obsm_group = f['obsm']
+            if keys is not None:
+                for key_index, key in enumerate(keys):
+                    if key not in obsm_group:
+                        error_message = (
+                            f'keys[{key_index}] is {key!r}, which is '
+                            f'not a key of obsm')
                         raise ValueError(error_message)
-                    return {}
+            if num_threads == 1:
+                preloaded_datasets = {}
+            else:
+                # 1. Tabulate which HDF5 datasets need to be loaded
+                datasets_to_load = set()
+                if keys is None:
+                    for key, value in obsm_group.items():
+                        if isinstance(value, h5py.Dataset):
+                            datasets_to_load.add(f'obsm/{key}')
+                        else:
+                            SingleCell._tabulate_h5ad_dataframe(
+                                f, f'obsm/{key}', datasets_to_load)
+                else:
+                    for key in keys:
+                        value = obsm_group[key]
+                        if isinstance(value, h5py.Dataset):
+                            datasets_to_load.add(f'obsm/{key}')
+                        else:
+                            SingleCell._tabulate_h5ad_dataframe(
+                                f, f'obsm/{key}', datasets_to_load)
                 # 2. Preload datasets in parallel
                 datasets_to_preload = \
                     SingleCell._get_datasets_to_preload(
@@ -2829,38 +2989,34 @@ class SingleCell:
                     f.close()
                     preloaded_datasets = \
                         read_parallel_multiprocessing(
-                            datasets_to_preload, h5ad_file,
+                            datasets_to_preload, filename,
                             num_threads=num_threads)
-                    f = h5py.File(h5ad_file)
+                    f = h5py.File(filename)
                 else:
                     preloaded_datasets = SingleCell._read_parallel(
-                        datasets_to_preload, h5ad_file,
+                        datasets_to_preload, filename,
                         num_cells=SingleCell._get_h5ad_num_cells(f),
                         num_threads=num_threads)
-            finally:
-                if f.id.valid:
-                    f.close()
-        # 3. Assemble `obsm`
-        with h5py.File(h5ad_file) as f:
-            if 'obsm' in f:
-                if keys is None:
-                    obsm = {
-                        key: SingleCell._read_dataset(
-                                value, preloaded_datasets)
-                             if isinstance(value, h5py.Dataset) else
-                             SingleCell._read_h5ad_dataframe(
-                                f, f'obsm/{key}', preloaded_datasets)
-                        for key, value in f['obsm'].items()}
-                else:
-                    obsm = {
-                        key: SingleCell._read_dataset(
-                                f[f'obsm/{key}'], preloaded_datasets)
-                             if isinstance(f[f'obsm/{key}'], h5py.Dataset) else
-                             SingleCell._read_h5ad_dataframe(
-                                f, f'obsm/{key}', preloaded_datasets)
-                        for key in keys}
+            # 3. Assemble `obsm`
+            if keys is None:
+                obsm = {
+                    key: SingleCell._read_dataset(
+                            value, preloaded_datasets)
+                         if isinstance(value, h5py.Dataset) else
+                         SingleCell._read_h5ad_dataframe(
+                            f, f'obsm/{key}', preloaded_datasets)
+                    for key, value in f['obsm'].items()}
             else:
-                obsm = {}
+                obsm = {
+                    key: SingleCell._read_dataset(
+                            f[f'obsm/{key}'], preloaded_datasets)
+                         if isinstance(f[f'obsm/{key}'], h5py.Dataset) else
+                         SingleCell._read_h5ad_dataframe(
+                            f, f'obsm/{key}', preloaded_datasets)
+                    for key in keys}
+        finally:
+            if f.id.valid:
+                f.close()
         return obsm
 
     @staticmethod
@@ -2900,45 +3056,45 @@ class SingleCell:
 
         # Check that `num_threads` is a positive integer or -1; if -1, set to
         # `os.cpu_count()`
-        num_threads = SingleCell._process_num_threads_static(num_threads)
+        num_threads = process_num_threads(num_threads)
 
         # Load `varm`, using a similar approach to loading the full `.h5ad`
         # file
-        if num_threads == 1:
-            preloaded_datasets = {}
-        else:
-            # 1. Tabulate which HDF5 datasets need to be loaded
-            datasets_to_load = set()
-            f = h5py.File(h5ad_file)
-            try:
-                if 'varm' in f:
-                    varm = f['varm']
-                    if keys is None:
-                        for key, value in varm.items():
-                            if isinstance(value, h5py.Dataset):
-                                datasets_to_load.add(f'varm/{key}')
-                            else:
-                                SingleCell._tabulate_h5ad_dataframe(
-                                    f, f'varm/{key}', datasets_to_load)
-                    else:
-                        for key_index, key in enumerate(keys):
-                            if key not in varm:
-                                error_message = (
-                                    f'keys[{key_index}] is {key!r}, which is '
-                                    f'not a key of varm')
-                                raise ValueError(error_message)
-                        for key in keys:
-                            value = varm[key]
-                            if isinstance(value, h5py.Dataset):
-                                datasets_to_load.add(f'varm/{key}')
-                            else:
-                                SingleCell._tabulate_h5ad_dataframe(
-                                    f, f'varm/{key}', datasets_to_load)
-                else:
-                    if keys is not None:
-                        error_message = 'keys was specified, but varm is empty'
+        f = h5py.File(filename)
+        try:
+            if 'varm' not in f:
+                if keys is not None:
+                    error_message = 'keys was specified, but varm is empty'
+                    raise ValueError(error_message)
+                return {}
+            varm_group = f['varm']
+            if keys is not None:
+                for key_index, key in enumerate(keys):
+                    if key not in varm_group:
+                        error_message = (
+                            f'keys[{key_index}] is {key!r}, which is '
+                            f'not a key of varm')
                         raise ValueError(error_message)
-                    return {}
+            if num_threads == 1:
+                preloaded_datasets = {}
+            else:
+                # 1. Tabulate which HDF5 datasets need to be loaded
+                datasets_to_load = set()
+                if keys is None:
+                    for key, value in varm_group.items():
+                        if isinstance(value, h5py.Dataset):
+                            datasets_to_load.add(f'varm/{key}')
+                        else:
+                            SingleCell._tabulate_h5ad_dataframe(
+                                f, f'varm/{key}', datasets_to_load)
+                else:
+                    for key in keys:
+                        value = varm_group[key]
+                        if isinstance(value, h5py.Dataset):
+                            datasets_to_load.add(f'varm/{key}')
+                        else:
+                            SingleCell._tabulate_h5ad_dataframe(
+                                f, f'varm/{key}', datasets_to_load)
                 # 2. Preload datasets in parallel
                 datasets_to_preload = \
                     SingleCell._get_datasets_to_preload(
@@ -2949,38 +3105,34 @@ class SingleCell:
                     f.close()
                     preloaded_datasets = \
                         read_parallel_multiprocessing(
-                            datasets_to_preload, h5ad_file,
+                            datasets_to_preload, filename,
                             num_threads=num_threads)
-                    f = h5py.File(h5ad_file)
+                    f = h5py.File(filename)
                 else:
                     preloaded_datasets = SingleCell._read_parallel(
-                        datasets_to_preload, h5ad_file,
+                        datasets_to_preload, filename,
                         num_cells=SingleCell._get_h5ad_num_cells(f),
                         num_threads=num_threads)
-            finally:
-                if f.id.valid:
-                    f.close()
-        # 3. Assemble `varm`
-        with h5py.File(h5ad_file) as f:
-            if 'varm' in f:
-                if keys is None:
-                    varm = {
-                        key: SingleCell._read_dataset(
-                                value, preloaded_datasets)
-                             if isinstance(value, h5py.Dataset) else
-                             SingleCell._read_h5ad_dataframe(
-                                f, f'varm/{key}', preloaded_datasets)
-                        for key, value in f['varm'].items()}
-                else:
-                    varm = {
-                        key: SingleCell._read_dataset(
-                                f[f'varm/{key}'], preloaded_datasets)
-                             if isinstance(f[f'varm/{key}'], h5py.Dataset) else
-                             SingleCell._read_h5ad_dataframe(
-                                f, f'varm/{key}', preloaded_datasets)
-                        for key in keys}
+            # 3. Assemble `varm`
+            if keys is None:
+                varm = {
+                    key: SingleCell._read_dataset(
+                            value, preloaded_datasets)
+                         if isinstance(value, h5py.Dataset) else
+                         SingleCell._read_h5ad_dataframe(
+                            f, f'varm/{key}', preloaded_datasets)
+                    for key, value in f['varm'].items()}
             else:
-                varm = {}
+                varm = {
+                    key: SingleCell._read_dataset(
+                            f[f'varm/{key}'], preloaded_datasets)
+                         if isinstance(f[f'varm/{key}'], h5py.Dataset) else
+                         SingleCell._read_h5ad_dataframe(
+                            f, f'varm/{key}', preloaded_datasets)
+                    for key in keys}
+        finally:
+            if f.id.valid:
+                f.close()
         return varm
 
     @staticmethod
@@ -3018,41 +3170,41 @@ class SingleCell:
 
         # Check that `num_threads` is a positive integer or -1; if -1, set to
         # `os.cpu_count()`
-        num_threads = SingleCell._process_num_threads_static(num_threads)
+        num_threads = process_num_threads(num_threads)
 
         # Load `obsp`, using a similar approach to loading the full `.h5ad`
         # file
-        if num_threads == 1:
-            preloaded_datasets = {}
-        else:
-            # 1. Tabulate which HDF5 datasets need to be loaded
-            datasets_to_load = set()
-            f = h5py.File(h5ad_file)
-            try:
-                if 'obsp' in f:
-                    obsp = f['obsp']
-                    if keys is None:
-                        for value in f['obsp'].values():
-                            datasets_to_load.add(value['data'].name)
-                            datasets_to_load.add(value['indices'].name)
-                            datasets_to_load.add(value['indptr'].name)
-                    else:
-                        for key_index, key in enumerate(keys):
-                            if key not in obsp:
-                                error_message = (
-                                    f'keys[{key_index}] is {key!r}, which is '
-                                    f'not a key of obsp')
-                                raise ValueError(error_message)
-                        for key in keys:
-                            value = obsp[key]
-                            datasets_to_load.add(value['data'].name)
-                            datasets_to_load.add(value['indices'].name)
-                            datasets_to_load.add(value['indptr'].name)
-                else:
-                    if keys is not None:
-                        error_message = 'keys was specified, but obsp is empty'
+        f = h5py.File(filename)
+        try:
+            if 'obsp' not in f:
+                if keys is not None:
+                    error_message = 'keys was specified, but obsp is empty'
+                    raise ValueError(error_message)
+                return {}
+            obsp_group = f['obsp']
+            if keys is not None:
+                for key_index, key in enumerate(keys):
+                    if key not in obsp_group:
+                        error_message = (
+                            f'keys[{key_index}] is {key!r}, which is '
+                            f'not a key of obsp')
                         raise ValueError(error_message)
-                    return {}
+            if num_threads == 1:
+                preloaded_datasets = {}
+            else:
+                # 1. Tabulate which HDF5 datasets need to be loaded
+                datasets_to_load = set()
+                if keys is None:
+                    for value in obsp_group.values():
+                        datasets_to_load.add(value['data'].name)
+                        datasets_to_load.add(value['indices'].name)
+                        datasets_to_load.add(value['indptr'].name)
+                else:
+                    for key in keys:
+                        value = obsp_group[key]
+                        datasets_to_load.add(value['data'].name)
+                        datasets_to_load.add(value['indices'].name)
+                        datasets_to_load.add(value['indptr'].name)
                 # 2. Preload datasets in parallel
                 datasets_to_preload = \
                     SingleCell._get_datasets_to_preload(
@@ -3063,46 +3215,42 @@ class SingleCell:
                     f.close()
                     preloaded_datasets = \
                         read_parallel_multiprocessing(
-                            datasets_to_preload, h5ad_file,
+                            datasets_to_preload, filename,
                             num_threads=num_threads)
-                    f = h5py.File(h5ad_file)
+                    f = h5py.File(filename)
                 else:
                     preloaded_datasets = SingleCell._read_parallel(
-                        datasets_to_preload, h5ad_file,
+                        datasets_to_preload, filename,
                         num_cells=SingleCell._get_h5ad_num_cells(f),
                         num_threads=num_threads)
-            finally:
-                if f.id.valid:
-                    f.close()
-        # 3. Assemble `obsp`
-        with h5py.File(h5ad_file) as f:
-            if 'obsp' in f:
-                if keys is None:
-                    obsp = {
-                       key: (csr_array if value.attrs['encoding-type'] ==
-                                          'csr_matrix' else csc_array)(
-                            (SingleCell._read_dataset(value['data'],
-                                                      preloaded_datasets),
-                             SingleCell._read_dataset(value['indices'],
-                                                      preloaded_datasets),
-                             SingleCell._read_dataset(value['indptr'],
-                                                      preloaded_datasets)),
-                           shape=value.attrs['shape'])
-                        for key, value in f['obsp'].items()}
-                else:
-                    obsp = {
-                       key: (csr_array if value.attrs['encoding-type'] ==
-                                          'csr_matrix' else csc_array)(
-                            (SingleCell._read_dataset(f[f'obsp/{key}/data'],
-                                                      preloaded_datasets),
-                             SingleCell._read_dataset(f[f'obsp/{key}/indices'],
-                                                      preloaded_datasets),
-                             SingleCell._read_dataset(f[f'obsp/{key}/indptr'],
-                                                      preloaded_datasets)),
-                           shape=f[f'obsp/{key}'].attrs['shape'])
-                        for key in keys}
+            # 3. Assemble `obsp`
+            if keys is None:
+                obsp = {
+                    key: (csr_array if value.attrs['encoding-type'] ==
+                                       'csr_matrix' else csc_array)(
+                        (SingleCell._read_dataset(value['data'],
+                                                  preloaded_datasets),
+                         SingleCell._read_dataset(value['indices'],
+                                                  preloaded_datasets),
+                         SingleCell._read_dataset(value['indptr'],
+                                                  preloaded_datasets)),
+                        shape=value.attrs['shape'])
+                    for key, value in f['obsp'].items()}
             else:
-                obsp = {}
+                obsp = {
+                    key: (csr_array if f[f'obsp/{key}'].attrs['encoding-type']
+                                       == 'csr_matrix' else csc_array)(
+                        (SingleCell._read_dataset(f[f'obsp/{key}/data'],
+                                                  preloaded_datasets),
+                         SingleCell._read_dataset(f[f'obsp/{key}/indices'],
+                                                  preloaded_datasets),
+                         SingleCell._read_dataset(f[f'obsp/{key}/indptr'],
+                                                  preloaded_datasets)),
+                        shape=f[f'obsp/{key}'].attrs['shape'])
+                    for key in keys}
+        finally:
+            if f.id.valid:
+                f.close()
         return obsp
 
     @staticmethod
@@ -3140,41 +3288,41 @@ class SingleCell:
 
         # Check that `num_threads` is a positive integer or -1; if -1, set to
         # `os.cpu_count()`
-        num_threads = SingleCell._process_num_threads_static(num_threads)
+        num_threads = process_num_threads(num_threads)
 
         # Load `varp`, using a similar approach to loading the full `.h5ad`
         # file
-        if num_threads == 1:
-            preloaded_datasets = {}
-        else:
-            # 1. Tabulate which HDF5 datasets need to be loaded
-            datasets_to_load = set()
-            f = h5py.File(h5ad_file)
-            try:
-                if 'varp' in f:
-                    varp = f['varp']
-                    if keys is None:
-                        for value in f['varp'].values():
-                            datasets_to_load.add(value['data'].name)
-                            datasets_to_load.add(value['indices'].name)
-                            datasets_to_load.add(value['indptr'].name)
-                    else:
-                        for key_index, key in enumerate(keys):
-                            if key not in varp:
-                                error_message = (
-                                    f'keys[{key_index}] is {key!r}, which is '
-                                    f'not a key of varp')
-                                raise ValueError(error_message)
-                        for key in keys:
-                            value = varp[key]
-                            datasets_to_load.add(value['data'].name)
-                            datasets_to_load.add(value['indices'].name)
-                            datasets_to_load.add(value['indptr'].name)
-                else:
-                    if keys is not None:
-                        error_message = 'keys was specified, but varp is empty'
+        f = h5py.File(filename)
+        try:
+            if 'varp' not in f:
+                if keys is not None:
+                    error_message = 'keys was specified, but varp is empty'
+                    raise ValueError(error_message)
+                return {}
+            varp_group = f['varp']
+            if keys is not None:
+                for key_index, key in enumerate(keys):
+                    if key not in varp_group:
+                        error_message = (
+                            f'keys[{key_index}] is {key!r}, which is '
+                            f'not a key of varp')
                         raise ValueError(error_message)
-                    return {}
+            if num_threads == 1:
+                preloaded_datasets = {}
+            else:
+                # 1. Tabulate which HDF5 datasets need to be loaded
+                datasets_to_load = set()
+                if keys is None:
+                    for value in varp_group.values():
+                        datasets_to_load.add(value['data'].name)
+                        datasets_to_load.add(value['indices'].name)
+                        datasets_to_load.add(value['indptr'].name)
+                else:
+                    for key in keys:
+                        value = varp_group[key]
+                        datasets_to_load.add(value['data'].name)
+                        datasets_to_load.add(value['indices'].name)
+                        datasets_to_load.add(value['indptr'].name)
                 # 2. Preload datasets in parallel
                 datasets_to_preload = \
                     SingleCell._get_datasets_to_preload(
@@ -3185,46 +3333,42 @@ class SingleCell:
                     f.close()
                     preloaded_datasets = \
                         read_parallel_multiprocessing(
-                            datasets_to_preload, h5ad_file,
+                            datasets_to_preload, filename,
                             num_threads=num_threads)
-                    f = h5py.File(h5ad_file)
+                    f = h5py.File(filename)
                 else:
                     preloaded_datasets = SingleCell._read_parallel(
-                        datasets_to_preload, h5ad_file,
+                        datasets_to_preload, filename,
                         num_cells=SingleCell._get_h5ad_num_cells(f),
                         num_threads=num_threads)
-            finally:
-                if f.id.valid:
-                    f.close()
-        # 3. Assemble `varp`
-        with h5py.File(h5ad_file) as f:
-            if 'varp' in f:
-                if keys is None:
-                    varp = {
-                       key: (csr_array if value.attrs['encoding-type'] ==
-                                          'csr_matrix' else csc_array)(
-                            (SingleCell._read_dataset(value['data'],
-                                                      preloaded_datasets),
-                             SingleCell._read_dataset(value['indices'],
-                                                      preloaded_datasets),
-                             SingleCell._read_dataset(value['indptr'],
-                                                      preloaded_datasets)),
-                           shape=value.attrs['shape'])
-                        for key, value in f['varp'].items()}
-                else:
-                    varp = {
-                       key: (csr_array if value.attrs['encoding-type'] ==
-                                          'csr_matrix' else csc_array)(
-                            (SingleCell._read_dataset(f[f'varp/{key}/data'],
-                                                      preloaded_datasets),
-                             SingleCell._read_dataset(f[f'varp/{key}/indices'],
-                                                      preloaded_datasets),
-                             SingleCell._read_dataset(f[f'varp/{key}/indptr'],
-                                                      preloaded_datasets)),
-                           shape=f[f'varp/{key}'].attrs['shape'])
-                        for key in keys}
+            # 3. Assemble `varp`
+            if keys is None:
+                varp = {
+                    key: (csr_array if value.attrs['encoding-type'] ==
+                                       'csr_matrix' else csc_array)(
+                        (SingleCell._read_dataset(value['data'],
+                                                  preloaded_datasets),
+                         SingleCell._read_dataset(value['indices'],
+                                                  preloaded_datasets),
+                         SingleCell._read_dataset(value['indptr'],
+                                                  preloaded_datasets)),
+                        shape=value.attrs['shape'])
+                    for key, value in f['varp'].items()}
             else:
-                varp = {}
+                varp = {
+                    key: (csr_array if f[f'varp/{key}'].attrs['encoding-type']
+                                       == 'csr_matrix' else csc_array)(
+                        (SingleCell._read_dataset(f[f'varp/{key}/data'],
+                                                  preloaded_datasets),
+                         SingleCell._read_dataset(f[f'varp/{key}/indices'],
+                                                  preloaded_datasets),
+                         SingleCell._read_dataset(f[f'varp/{key}/indptr'],
+                                                  preloaded_datasets)),
+                        shape=f[f'varp/{key}'].attrs['shape'])
+                    for key in keys}
+        finally:
+            if f.id.valid:
+                f.close()
         return varp
 
     @staticmethod
@@ -3281,8 +3425,9 @@ class SingleCell:
             shape = X.shape
             dtype = str(X.dtype)
             matrix_info = (
-                f'{X_name}: {shape[0]:,} × {shape[1]:,} {dtype} dense matrix '
-                f'with first element = {X[0, 0]:.6g}')
+                f'{X_name}: {shape[0]:,} × {shape[1]:,} {dtype} dense matrix')
+            if shape[0] > 0 and shape[1] > 0:
+                matrix_info += f' with first element = {X[0, 0]:.6g}'
         print(matrix_info)
 
     @staticmethod
@@ -3417,18 +3562,8 @@ class SingleCell:
         Returns:
             Whether `uns` and `other_uns` are equal.
         """
-        return (set(uns.keys()) == set(other_uns.keys())
-                if different_order_ok else
-                uns.keys() == other_uns.keys()) and all(
-            isinstance(value, dict) and isinstance(other_value, dict) and
-            SingleCell._eq_uns(value, other_value, different_order_ok) or
-            isinstance(value, np.ndarray) and
-            isinstance(other_value, np.ndarray) and
-            array_equal(value, other_value) or
-            not isinstance(other_value, (dict, np.ndarray)) and
-            value == other_value
-            for key, value, other_value in
-            ((key, value, other_uns[key]) for key, value in uns.items()))
+        return Uns._equals_recursive(
+            uns, other_uns, different_order_ok=different_order_ok)
 
     @staticmethod
     def _getitem_error(item: Indexer | tuple[Indexer, Indexer]) -> NoReturn:
@@ -3596,7 +3731,7 @@ class SingleCell:
                 >>> sc[sc.obs['batch'] == 'A', ['APOE', 'TREM2']]
           ```
         """
-        if not isinstance(item, (int, str, slice, tuple, list,
+        if not isinstance(item, (int, np.integer, str, slice, tuple, list,
                                  np.ndarray, pl.Series)):
             error_message = (
                 f'SingleCell datasets must be indexed with an integer, '
@@ -3622,7 +3757,7 @@ class SingleCell:
                 np.asarray(rows) if not isinstance(rows, slice) else rows
         obsm = {key: (value.filter(rows) if boolean_Series else
                       value[rows]) if isinstance(value, pl.DataFrame) else
-                     value[rows_NumPy]
+                     np.ascontiguousarray(value[rows_NumPy])
                 for key, value in self._obsm.items()} if self._obsm else {}
         rows_is_slice = isinstance(rows, slice)
         obsp = ({key: value[rows_NumPy, rows_NumPy]
@@ -3647,7 +3782,7 @@ class SingleCell:
                 np.asarray(cols) if not isinstance(cols, slice) else cols
         varm = {key: (value.filter(cols) if boolean_Series else
                       value[cols]) if isinstance(value, pl.DataFrame) else
-                     value[cols_NumPy]
+                     np.ascontiguousarray(value[cols_NumPy])
                 for key, value in self._varm.items()} if self._varm else {}
         cols_is_slice = isinstance(cols, slice)
         varp = ({key: value[cols_NumPy, cols_NumPy]
@@ -3701,13 +3836,14 @@ class SingleCell:
 
         # Check that `num_threads` is a positive integer, -1 or `None`; if
         # `None`, set to `self.num_threads`, and if -1, set to `os.cpu_count()`
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
 
         row_index = SingleCell._getitem_by_string(self._obs, cell)
         original_num_threads = self._X._num_threads
         try:
             self._X._num_threads = num_threads
-            return self._X[row_index].toarray().squeeze()
+            return self._X[row_index].toarray().ravel()
         finally:
             self._X._num_threads = original_num_threads
 
@@ -3752,13 +3888,14 @@ class SingleCell:
 
         # Check that `num_threads` is a positive integer, -1 or `None`; if
         # `None`, set to `self.num_threads`, and if -1, set to `os.cpu_count()`
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
 
         column_index = SingleCell._getitem_by_string(self._var, gene)
         original_num_threads = self._X._num_threads
         try:
             self._X._num_threads = num_threads
-            return self._X[:, column_index].toarray().squeeze()
+            return self._X[:, column_index].toarray().ravel()
         finally:
             self._X._num_threads = original_num_threads
 
@@ -3960,7 +4097,13 @@ class SingleCell:
                 elif dtype == pl.Boolean:
                     column = column.cast(pl.Int32).fill_null(2)
                 else:  # integer
-                    column = column.fill_null(-2147483648)
+                    min_val = column.min()
+                    max_val = column.max()
+                    if (min_val is None and max_val is None) or (
+                            min_val > -2147483648 and max_val <= 2147483647):
+                        column = column.cast(pl.Int32).fill_null(-2147483648)
+                    else:
+                        column = column.cast(pl.Float64).fill_null(np.nan)
                 group.create_dataset(column.name, data=column.to_numpy())
 
     def save(self,
@@ -3991,9 +4134,10 @@ class SingleCell:
                         obsm where it is present (e.g. `'X_umap'` will become
                         `'umap'`).
                       - When saving to a Seurat `.rds` file, Seurat will add
-                        `'orig.ident'`, `'nCount_RNA'` and `'nFeature_RNA'` as
-                        gene-level metadata by default; you can disable the
-                        calculation of the latter two columns with:
+                        `'orig.ident'` (if not already present), `'nCount_RNA'`
+                        and `'nFeature_RNA'` as cell-level metadata by default;
+                        you can disable the calculation of the latter two
+                        columns with:
 
                         ```python
                         from ryp import r
@@ -4230,25 +4374,29 @@ class SingleCell:
         # unsupported data types (`datetime64`, `timedelta64`, unstructured
         # `void`). Do not specifically check `dtype=object` to avoid extra
         # overhead.
-        for field, field_name in \
-                (self._obsm, 'obsm'), (self._varm, 'varm'), (self._uns, 'uns'):
-            for key, value in field.items():
+        for field_items, field_name in (
+                (((f'obsm[{key!r}]', value)
+                  for key, value in self._obsm.items()), 'obsm'),
+                (((f'varm[{key!r}]', value)
+                  for key, value in self._varm.items()), 'varm'),
+                (Uns._iter_uns(self._uns), 'uns')):
+            for item_name, value in field_items:
                 if not isinstance(value, np.ndarray):
                     continue
                 if value.dtype.type == np.void and value.dtype.names is None:
                     error_message = (
-                        f'{field_name}[{key!r}] is an unstructured void '
-                        f'array, which is not supported when saving')
+                        f'{item_name} is an unstructured void array, which is '
+                        f'not supported when saving')
                     raise TypeError(error_message)
-                elif value.dtype == np.datetime64:
+                elif value.dtype.kind == 'M':
                     error_message = (
-                        f'{field_name}[{key!r}] is a datetime64 array, which '
-                        f'is not supported when saving')
+                        f'{item_name} is a datetime64 array, which is not '
+                        f'supported when saving')
                     raise TypeError(error_message)
-                elif value.dtype == np.timedelta64:
+                elif value.dtype.kind == 'm':
                     error_message = (
-                        f'{field_name}[{key!r}] is a timedelta64 array, which '
-                        f'is not supported when saving')
+                        f'{item_name} is a timedelta64 array, which is not '
+                        f'supported when saving')
                     raise TypeError(error_message)
 
         # Save, depending on the file extension
@@ -4276,6 +4424,10 @@ class SingleCell:
                                     SingleCell._save_h5ad_dataframe(
                                         hdf5_file, value, f'obsm/{key}',
                                         preserve_strings)
+                                elif value.dtype.kind == 'U':
+                                    obsm.create_dataset(
+                                        key, data=value.astype(object),
+                                        dtype=h5py.string_dtype())
                                 else:
                                     obsm.create_dataset(key, data=value)
 
@@ -4289,6 +4441,10 @@ class SingleCell:
                                     SingleCell._save_h5ad_dataframe(
                                         hdf5_file, value, f'varm/{key}',
                                         preserve_strings)
+                                elif value.dtype.kind == 'U':
+                                    varm.create_dataset(
+                                        key, data=value.astype(object),
+                                        dtype=h5py.string_dtype())
                                 else:
                                     varm.create_dataset(key, data=value)
 
@@ -4491,19 +4647,35 @@ class SingleCell:
                             f'overwrite=True to overwrite')
                         raise FileExistsError(error_message)
             from scipy.io import mmwrite
+            mtx_counts = csr_array(
+                (np.array([], dtype=np.float64),
+                 np.array([], dtype=np.int32),
+                 np.zeros(len(self._obs) + 1, dtype=np.int32)),
+                shape=(len(self._obs), len(self._var))) if empty_X else counts
+            mtx_obs = self._obs.select(self._obs.columns[0])
+            if 'id' in self._var and 'name' in self._var:
+                mtx_var = self._var.select('id', 'name', 'feature_type') \
+                    if 'feature_type' in self._var else \
+                    self._var.select('id', 'name')
+            else:
+                mtx_var = self._var.select(self._var.columns[0])
             try:
                 if is_mtx:
-                    mmwrite(filename_expanduser, counts.T)
-                    self._obs.write_csv(barcode_filename, include_header=False)
-                    self._var.write_csv(feature_filename, include_header=False)
+                    mmwrite(filename_expanduser, mtx_counts.T)
+                    mtx_obs.write_csv(barcode_filename, include_header=False,
+                                      separator='\t')
+                    mtx_var.write_csv(feature_filename, include_header=False,
+                                      separator='\t')
                 else:
                     import gzip
                     with gzip.open(filename_expanduser, 'wb') as f:
-                        mmwrite(f, counts.T)
+                        mmwrite(f, mtx_counts.T)
                     with gzip.open(barcode_filename, 'wb') as f:
-                        self._obs.write_csv(f, include_header=False)
+                        mtx_obs.write_csv(f, include_header=False,
+                                          separator='\t')
                     with gzip.open(feature_filename, 'wb') as f:
-                        self._var.write_csv(f, include_header=False)
+                        mtx_var.write_csv(f, include_header=False,
+                                          separator='\t')
             except:
                 if os.path.exists(filename_expanduser):
                     os.unlink(filename_expanduser)
@@ -4526,18 +4698,16 @@ class SingleCell:
                             .list.drop_nulls())
                     .unpivot()
                     .filter(pl.col.value.list.len() < len(df))
-                    .rows()})
-                sc = SingleCell(X=counts, obs=enumify(self._obs),
+                    .rows()}) if df.select(pl.selectors.string()).width else df
+                sc = SingleCell(X=self._X, obs=enumify(self._obs),
                                 var=enumify(self._var), obsm=self._obsm,
                                 obsp=self._obsp, uns=self._uns,
                                 num_threads=self._num_threads)
-            # Do not include `empty_X=empty_X` in `to_sce()` and `to_seurat()`,
-            # since we've already handled it above
             if sce:
-                sc.to_sce('.SingleCell.object', assay=X_key)
+                sc.to_sce('.SingleCell.object', assay=X_key, empty_X=empty_X)
             else:
                 sc.to_seurat('.SingleCell.object', assay=assay, layer=X_key,
-                             v3=v3)
+                             empty_X=empty_X, v3=v3)
             try:
                 r(f'saveRDS(.SingleCell.object, {filename_expanduser!r})')
             except:
@@ -4611,6 +4781,12 @@ class SingleCell:
                     f'{column.width:,} columns rather than 1')
                 raise ValueError(error_message)
             column = column.to_series()
+            if len(column) != len(obs_or_var):
+                error_message = (
+                    f'{variable_name} is a polars expression that evaluates '
+                    f'to length {len(column):,}, which differs from the '
+                    f'length of {obs_or_var_name} ({len(obs_or_var):,})')
+                raise ValueError(error_message)
         elif isinstance(column, pl.Series):
             if len(column) != len(obs_or_var):
                 error_message = (
@@ -4784,6 +4960,57 @@ class SingleCell:
                     for dataset, QC_column in zip(datasets, QC_columns)]
 
     @staticmethod
+    def _get_QC_columns(datasets: Sequence[SingleCell],
+                        QC_column: SingleCellColumn | None |
+                                   Sequence[SingleCellColumn | None]) -> \
+            list[pl.Series | None]:
+        """
+        Get `QC_column` from each dataset in `datasets`.
+
+        Allows combining datasets with and without QC columns: the default
+        column name `'passed_QC'` may be missing from some or all datasets,
+        while any non-default string column name must be present in at least
+        one dataset (unless a per-dataset Sequence is passed, in which case
+        each non-default string element must be present in its corresponding
+        dataset).
+        """
+        suffix = ' for at least one dataset' if len(datasets) > 1 else ''
+        if QC_column is None:
+            QC_columns = [None] * len(datasets)
+        elif isinstance(QC_column, Sequence) and \
+                not isinstance(QC_column, str):
+            if len(QC_column) != len(datasets):
+                error_message = (
+                    f'QC_column has length {len(QC_column):,}, but you '
+                    f'specified {len(datasets):,} datasets')
+                raise ValueError(error_message)
+            QC_columns = [
+                dataset._get_column(
+                    'obs', column, 'QC_column', pl.Boolean,
+                    allow_missing=isinstance(column, str) and
+                                  column == 'passed_QC')
+                if column is not None else None
+                for dataset, column in zip(datasets, QC_column)]
+        else:
+            is_string = isinstance(QC_column, str)
+            QC_columns = SingleCell._get_columns(
+                'obs', datasets, QC_column, 'QC_column', pl.Boolean,
+                allow_missing=is_string)
+            if is_string and QC_column != 'passed_QC' and \
+                    all(col is None for col in QC_columns):
+                missing_suffix = ' for any dataset' if len(datasets) > 1 \
+                    else ''
+                error_message = (
+                    f'QC_column {QC_column!r} is not a column of '
+                    f'obs{missing_suffix}')
+                raise ValueError(error_message)
+        if any(dataset_QC_column is not None and not dataset_QC_column.any()
+               for dataset_QC_column in QC_columns):
+            error_message = f'no cells pass QC{suffix}: QC_column is all-False'
+            raise ValueError(error_message)
+        return QC_columns
+
+    @staticmethod
     def _describe_column(column_name: str, column: SingleCellColumn):
         """
         Describe a column-name argument in an error message.
@@ -4829,12 +5056,11 @@ class SingleCell:
             is undesirable, explicitly copy the dataset before converting with
             `sc.copy().to_scanpy()`.
         """
-        original_sigint_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
-        try:
+        with ignore_sigint():
             from anndata import AnnData
+            from importlib.metadata import version
+            from packaging.version import Version
             import pandas as pd
-        finally:
-            signal.signal(signal.SIGINT, original_sigint_handler)
 
         valid_dtypes = \
             NUMERIC_DTYPES + (pl.String, pl.Enum, pl.Categorical, pl.Boolean)
@@ -4870,12 +5096,29 @@ class SingleCell:
         to_pandas = lambda df: df\
             .to_pandas(split_blocks=True, types_mapper=type_mapping.get)\
             .set_index(df.columns[0])
+        obs = to_pandas(self._obs)
+        var = to_pandas(self._var)
+        obsm = {
+            key: value.to_pandas(
+                     split_blocks=True, types_mapper=type_mapping.get)
+                 .set_axis(obs.index)
+                 if isinstance(value, pl.DataFrame) else value
+            for key, value in self._obsm.items()}
+        varm = {
+            key: value.to_pandas(
+                     split_blocks=True, types_mapper=type_mapping.get)
+                 .set_axis(var.index)
+                 if isinstance(value, pl.DataFrame) else value
+            for key, value in self._varm.items()}
+        if self._X is None:
+            X = None
+        elif Version(version('anndata')) < Version('0.11.0'):
+            X = sparse.csr_matrix(self._X) if isinstance(self._X, csr_array) \
+                else sparse.csc_matrix(self._X)
+        else:
+            X = self._X
         return AnnData(
-            X=None if self._X is None
-              else sparse.csr_matrix(self._X) if isinstance(self._X, csr_array)
-              else sparse.csc_matrix(self._X),
-            obs=to_pandas(self._obs), var=to_pandas(self._var),
-            obsm=dict(self._obsm), varm=dict(self._varm),
+            X=X, obs=obs, var=var, obsm=obsm, varm=varm,
             obsp=dict(self._obsp), varp=dict(self._varp),
             uns=Uns._copy_uns(self._uns))
 
@@ -5027,9 +5270,10 @@ class SingleCell:
         if var is None:
             var = to_py(f'rownames({assay_slot}@{layer})').to_frame('gene')
         reduction_names = to_py(f'names({seurat_object_name}@reductions)')
-        obsm = {reduction_name: to_py(f'{seurat_object_name}@reductions$'
-                                      f'{reduction_name}@cell.embeddings',
-                                      format='numpy')
+        obsm = {reduction_name: np.ascontiguousarray(
+                                    to_py(f'{seurat_object_name}@reductions$'
+                                          f'{reduction_name}@cell.embeddings',
+                                          format='numpy'))
                 for reduction_name in reduction_names
                 if not to_py(f'is.null({seurat_object_name}@reductions$'
                              f'{reduction_name})') and
@@ -5095,7 +5339,7 @@ class SingleCell:
         if assay is not None:
             check_type(assay, 'assay', str, 'a string')
         check_type(layer, 'layer', str, 'a string')
-        num_threads = SingleCell._process_num_threads_static(num_threads)
+        num_threads = process_num_threads(num_threads)
         if not to_py(f'inherits({seurat_object_name}, "Seurat")'):
             classes = to_py(f'class({seurat_object_name})', squeeze=False)
             error_message = (
@@ -5137,9 +5381,9 @@ class SingleCell:
         When converting to Seurat, to match the requirements of Seurat objects,
         the `'X_'` prefix (often used by Scanpy) will be removed from each key
         of `obsm` where it is present (e.g. `'X_umap'` will become `'umap'`).
-        Seurat will also add `'orig.ident'`, `'nCount_RNA'` and
-        `'nFeature_RNA'` as gene-level metadata by default; you can disable
-        the calculation of the latter two columns with:
+        Seurat will also add `'orig.ident'` (if not already present),
+        `'nCount_RNA'` and `'nFeature_RNA'` as cell-level metadata by default;
+        you can disable the calculation of the latter two columns with:
 
         ```python
         from ryp import r
@@ -5197,7 +5441,8 @@ class SingleCell:
                 raise ValueError(error_message)
             X = csr_array((np.array([], dtype=np.float64),
                            np.array([], dtype=np.int32),
-                           np.array([0], dtype=np.int32)), shape=(0, 0))
+                           np.zeros(len(self._obs) + 1, dtype=np.int32)),
+                          shape=(len(self._obs), len(self._var)))
         else:
             if self._X is None:
                 error_message = (
@@ -5324,11 +5569,13 @@ class SingleCell:
             to_r(X.T, '.SingleCell.X.T')
             r('rownames(.SingleCell.X.T) = .SingleCell.var_names')
             r('colnames(.SingleCell.X.T) = .SingleCell.obs_names')
-            to_r(self._obs.drop(obs_names.name)
-                 .with_columns(idents.alias('orig.idents'), pl.all()),
-                 '.SingleCell.obs')
+            obs_to_r = self._obs.drop(obs_names.name)
+            if 'orig.ident' not in obs_to_r:
+                obs_to_r = obs_to_r.with_columns(idents.alias('orig.ident'))
+            to_r(obs_to_r, '.SingleCell.obs')
             r('rownames(.SingleCell.obs) = .SingleCell.obs_names')
-            r('.SingleCell.active_ident = .SingleCell.obs$orig.idents')
+            r('.SingleCell.active_ident = '
+              'as.factor(.SingleCell.obs$orig.ident)')
             r('names(.SingleCell.active_ident) = .SingleCell.obs_names')
             r(f'.SingleCell.assays = list(CreateAssay{"" if v3 else "5"}'
               f'Object({layer}=.SingleCell.X.T))')
@@ -5546,6 +5793,11 @@ class SingleCell:
             r('suppressWarnings(rm(.SingleCell.colData, .SingleCell.rowData))')
         obsm = to_py(f'reducedDims({sce_object_name})@listData',
                      format='numpy')
+        if isinstance(obsm, dict):
+            obsm = {
+                key: np.ascontiguousarray(value)
+                     if isinstance(value, np.ndarray) else value
+                for key, value in obsm.items()}
         uns = to_py(f'{sce_object_name}@metadata', format='numpy')
         # `@metadata` can be a non-empty unnamed list (though this is not
         # recommended), but `uns` requires names, so add dummy ones
@@ -5588,7 +5840,7 @@ class SingleCell:
         check_type(sce_object_name, 'sce_object_name', str, 'a string')
         check_R_variable_name(sce_object_name, 'sce_object_name')
         check_type(assay, 'assay', str, 'a string')
-        num_threads = SingleCell._process_num_threads_static(num_threads)
+        num_threads = process_num_threads(num_threads)
         if not to_py(f'inherits({sce_object_name}, "SingleCellExperiment")'):
             classes = to_py(f'class({sce_object_name})', squeeze=False)
             error_message = (
@@ -5672,7 +5924,8 @@ class SingleCell:
                 raise ValueError(error_message)
             X = csr_array((np.array([], dtype=np.float64),
                            np.array([], dtype=np.int32),
-                           np.array([0], dtype=np.int32)), shape=(0, 0))
+                           np.zeros(len(self._obs) + 1, dtype=np.int32)),
+                          shape=(len(self._obs), len(self._var)))
         else:
             if self._X is None:
                 error_message = (
@@ -5819,7 +6072,8 @@ class SingleCell:
         check_type(deep, 'deep', bool, 'Boolean')
         if deep:
             if self._X is not None:
-                num_threads = self._process_num_threads(num_threads)
+                num_threads = process_num_threads(
+                    num_threads, default=self._num_threads)
                 original_num_threads = self._X._num_threads
                 try:
                     self._X._num_threads = num_threads
@@ -5883,8 +6137,9 @@ class SingleCell:
         The one exception to the `obs` "same data type" rule: if a column is
         Enum in some datasets and Categorical in others, or Enum in all
         datasets but with different categories in each dataset, that column
-        will be retained as an Enum column (with the union of the categories)
-        in the concatenated `obs`.
+        will be retained as an Enum column (with the unique non-missing values
+        across datasets, in order of appearance, as categories) in the
+        concatenated `obs`.
 
         If the datasets' `X` are a mix of CSR and CSC sparse arrays, they will
         all be coerced to CSR.
@@ -5959,14 +6214,16 @@ class SingleCell:
                         f'concatenated')
                     raise ValueError(error_message)
             else:
-                dataset_labels = (f'dataset_{i}' for i in range(len(datasets)))
+                dataset_labels = tuple(
+                    f'{dataset_column}_{i}' for i in range(len(datasets)))
         elif dataset_labels is not None:
             error_message = (
                 'when dataset_labels is specified, dataset_column must also '
                 'be specified')
             raise ValueError(error_message)
         check_type(flexible, 'flexible', bool, 'Boolean')
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
         # Perform either flexible or non-flexible concatenation
         if flexible:
             # Check that `obs_names` and `var_names` have the same name and
@@ -6011,10 +6268,25 @@ class SingleCell:
                 error_message = \
                     'no genes are shared across all SingleCell datasets'
                 raise ValueError(error_message)
-            datasets = [dataset.copy()
-                        if len(genes_in_common) == len(dataset.var_names) and
-                        dataset.var_names.equals(genes_in_common) else
-                        dataset[:, genes_in_common] for dataset in datasets]
+            if var_names_dtype in INTEGER_DTYPES:
+                datasets = [
+                    dataset.copy()
+                    if len(genes_in_common) == len(dataset.var_names) and
+                    dataset.var_names.equals(genes_in_common) else
+                    dataset[:, genes_in_common.to_frame(var_names_name).join(
+                        dataset._var.select(
+                            pl.col(var_names_name),
+                            _SingleCell_index=pl.int_range(
+                                pl.len(), dtype=pl.UInt32)),
+                        on=var_names_name, how='left', maintain_order='left')
+                        ['_SingleCell_index']]
+                    for dataset in datasets]
+            else:
+                datasets = [
+                    dataset.copy()
+                    if len(genes_in_common) == len(dataset.var_names) and
+                    dataset.var_names.equals(genes_in_common) else
+                    dataset[:, genes_in_common] for dataset in datasets]
 
             # Subset to columns of `var` and keys of `varm`, `varp`, and `uns`
             # that are identical in all datasets after this subsetting
@@ -6024,7 +6296,7 @@ class SingleCell:
                        dataset._var[column.name].equals(column)
                        for dataset in datasets[1:])]
             varm_keys_in_common = [
-                key for key, value in self._varm.items()
+                key for key, value in datasets[0]._varm.items()
                 if all(key in dataset._varm and
                        type(value) is type(dataset._varm[key]) and
                        (dataset._varm[key].dtype == value.dtype and
@@ -6033,27 +6305,17 @@ class SingleCell:
                         dataset._varm[key].equals(value))
                        for dataset in datasets[1:])]
             varp_keys_in_common = [
-                key for key, value in self._varp.items()
+                key for key, value in datasets[0]._varp.items()
                 if all(key in dataset._varp and
                        dataset._varp[key].dtype == value.dtype and
                        sparse_equal(dataset._varp[key], value)
                        for dataset in datasets[1:])]
             uns_keys_in_common = [
-                key for key, value in self._uns.items()
-                if isinstance(value, dict) and
-                   all(key in dataset._uns and
-                       isinstance(dataset._uns[key], dict) and
-                       SingleCell._eq_uns(value, dataset._uns[key],
-                                          different_order_ok=True)
-                       for dataset in datasets[1:]) or
-                   isinstance(value, np.ndarray) and
-                   all(key in dataset._uns and
-                       isinstance(dataset._uns[key], np.ndarray) and
-                       array_equal(dataset._uns[key], value)
-                       for dataset in datasets[1:]) or
-                   all(key in dataset._uns and
-                       not isinstance(dataset._uns[key], (dict, np.ndarray))
-                       and dataset._uns[key] == value
+                key for key, value in datasets[0]._uns.items()
+                if all(key in dataset._uns and
+                       SingleCell._eq_uns(
+                           {key: value}, {key: dataset._uns[key]},
+                           different_order_ok=True)
                        for dataset in datasets[1:])]
             for dataset in datasets:
                 dataset._var = dataset._var.select(dataset.var_names,
@@ -6104,7 +6366,8 @@ class SingleCell:
                 key for key, value in self._obsm.items()
                 if all(key in dataset._obsm and
                        type(dataset._obsm[key]) is type(value) and
-                       (dataset._obsm[key].dtype == value.dtype
+                       (dataset._obsm[key].dtype == value.dtype and
+                        dataset._obsm[key].shape[1:] == value.shape[1:]
                         if isinstance(value, np.ndarray) else
                         dataset._obsm[key].schema == value.schema)
                        for dataset in datasets[1:])]
@@ -6129,6 +6392,8 @@ class SingleCell:
                              dataset._varm[key].schema != value.schema)
                             for key, value in varm.items()) or not \
                         all(array_equal(dataset._varm[key], value)
+                            if isinstance(value, np.ndarray) else
+                            dataset._varm[key].equals(value)
                             for key, value in varm.items()):
                     error_message = (
                         'all SingleCell datasets must have the same varm, '
@@ -6169,7 +6434,7 @@ class SingleCell:
                             'flexible=True')
                         raise TypeError(error_message)
 
-            # Check that all `obsm` have the same keys and data types
+            # Check that all `obsm` have the same keys, data types, and widths
             obsm = self._obsm
             for dataset in datasets[1:]:
                 if dataset._obsm.keys() != obsm.keys():
@@ -6186,15 +6451,25 @@ class SingleCell:
                         'all SingleCell datasets must have the same data '
                         'type for each key in obsm, unless flexible=True')
                     raise TypeError(error_message)
+                if any(isinstance(value, np.ndarray) and
+                       dataset._obsm[key].shape[1:] != value.shape[1:]
+                       for key, value in obsm.items()):
+                    error_message = (
+                        'all SingleCell datasets must have the same number of '
+                        'columns for each NumPy array key in obsm, unless '
+                        'flexible=True')
+                    raise ValueError(error_message)
 
-        # If `dataset_column` is not `None`, add labels for each dataset
+        # Concatenate; if `dataset_column` is not `None`, add labels as an Enum
+        # column
         if dataset_column is not None:
-            for dataset, label in zip(datasets, dataset_labels):
-                dataset._obs = dataset._obs\
-                    .with_columns(pl.lit(label).alias(dataset_column))
-
-        # Concatenate; output should be CSR when there's a mix of inputs
-        obs = pl.concat([dataset._obs for dataset in datasets])
+            label_dtype = pl.Enum(dict.fromkeys(dataset_labels))
+            obs = pl.concat([
+                dataset._obs.with_columns(
+                    pl.lit(label, dtype=label_dtype).alias(dataset_column))
+                for dataset, label in zip(datasets, dataset_labels)])
+        else:
+            obs = pl.concat([dataset._obs for dataset in datasets])
         num_unique = obs[:, 0].n_unique()
         if num_unique < len(obs):
             error_message = (
@@ -6258,8 +6533,9 @@ class SingleCell:
         The one exception to the `var` "same data type" rule: if a column is
         Enum in some datasets and Categorical in others, or Enum in all
         datasets but with different categories in each dataset, that column
-        will be retained as an Enum column (with the union of the categories)
-        in the concatenated `var`.
+        will be retained as an Enum column (with the unique non-missing values
+        across datasets, in order of appearance, as categories) in the
+        concatenated `var`.
 
         If the datasets' `X` are a mix of CSR and CSC sparse arrays, they will
         all be coerced to CSR.
@@ -6334,14 +6610,16 @@ class SingleCell:
                         f'concatenated')
                     raise ValueError(error_message)
             else:
-                dataset_labels = (f'dataset_{i}' for i in range(len(datasets)))
+                dataset_labels = tuple(
+                    f'{dataset_column}_{i}' for i in range(len(datasets)))
         elif dataset_labels is not None:
             error_message = (
                 'when dataset_labels is specified, dataset_column must also '
                 'be specified')
             raise ValueError(error_message)
         check_type(flexible, 'flexible', bool, 'Boolean')
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
         # Perform either flexible or non-flexible concatenation
         if flexible:
             # Check that `obs_names` and `var_names` have the same name and
@@ -6386,10 +6664,25 @@ class SingleCell:
                 error_message = \
                     'no cells are shared across all SingleCell datasets'
                 raise ValueError(error_message)
-            datasets = [dataset.copy()
-                        if len(cells_in_common) == len(dataset.obs_names) and
-                        dataset.obs_names.equals(cells_in_common) else
-                        dataset[cells_in_common] for dataset in datasets]
+            if obs_names_dtype in INTEGER_DTYPES:
+                datasets = [
+                    dataset.copy()
+                    if len(cells_in_common) == len(dataset.obs_names) and
+                    dataset.obs_names.equals(cells_in_common) else
+                    dataset[cells_in_common.to_frame(obs_names_name).join(
+                        dataset._obs.select(
+                            pl.col(obs_names_name),
+                            _SingleCell_index=pl.int_range(
+                                pl.len(), dtype=pl.UInt32)),
+                        on=obs_names_name, how='left', maintain_order='left')
+                        ['_SingleCell_index']]
+                    for dataset in datasets]
+            else:
+                datasets = [
+                    dataset.copy()
+                    if len(cells_in_common) == len(dataset.obs_names) and
+                    dataset.obs_names.equals(cells_in_common) else
+                    dataset[cells_in_common] for dataset in datasets]
 
             # Subset to columns of `obs` and keys of `obsm`, `obsp`, and `uns`
             # that are identical in all datasets after this subsetting
@@ -6399,7 +6692,7 @@ class SingleCell:
                        dataset._obs[column.name].equals(column)
                        for dataset in datasets[1:])]
             obsm_keys_in_common = [
-                key for key, value in self._obsm.items()
+                key for key, value in datasets[0]._obsm.items()
                 if all(key in dataset._obsm and
                        type(value) is type(dataset._obsm[key]) and
                        (dataset._obsm[key].dtype == value.dtype and
@@ -6408,27 +6701,17 @@ class SingleCell:
                         dataset._obsm[key].equals(value))
                        for dataset in datasets[1:])]
             obsp_keys_in_common = [
-                key for key, value in self._obsp.items()
+                key for key, value in datasets[0]._obsp.items()
                 if all(key in dataset._obsp and
                        dataset._obsp[key].dtype == value.dtype and
                        sparse_equal(dataset._obsp[key], value)
                        for dataset in datasets[1:])]
             uns_keys_in_common = [
-                key for key, value in self._uns.items()
-                if isinstance(value, dict) and
-                   all(key in dataset._uns and
-                       isinstance(dataset._uns[key], dict) and
-                       SingleCell._eq_uns(value, dataset._uns[key],
-                                          different_order_ok=True)
-                       for dataset in datasets[1:]) or
-                   isinstance(value, np.ndarray) and
-                   all(key in dataset._uns and
-                       isinstance(dataset._uns[key], np.ndarray) and
-                       array_equal(dataset._uns[key], value)
-                       for dataset in datasets[1:]) or
-                   all(key in dataset._uns and
-                       not isinstance(dataset._uns[key], (dict, np.ndarray))
-                       and dataset._uns[key] == value
+                key for key, value in datasets[0]._uns.items()
+                if all(key in dataset._uns and
+                       SingleCell._eq_uns(
+                           {key: value}, {key: dataset._uns[key]},
+                           different_order_ok=True)
                        for dataset in datasets[1:])]
             for dataset in datasets:
                 dataset._obs = dataset._obs.select(dataset.obs_names,
@@ -6480,7 +6763,8 @@ class SingleCell:
                 key for key, value in self._varm.items()
                 if all(key in dataset._varm and
                        type(dataset._varm[key]) is type(value) and
-                       (dataset._varm[key].dtype == value.dtype
+                       (dataset._varm[key].dtype == value.dtype and
+                        dataset._varm[key].shape[1:] == value.shape[1:]
                         if isinstance(value, np.ndarray) else
                         dataset._varm[key].schema == value.schema)
                        for dataset in datasets[1:])]
@@ -6505,6 +6789,8 @@ class SingleCell:
                              dataset._obsm[key].schema != value.schema)
                             for key, value in obsm.items()) or not \
                         all(array_equal(dataset._obsm[key], value)
+                            if isinstance(value, np.ndarray) else
+                            dataset._obsm[key].equals(value)
                             for key, value in obsm.items()):
                     error_message = (
                         'all SingleCell datasets must have the same obsm, '
@@ -6545,7 +6831,7 @@ class SingleCell:
                             'flexible=True')
                         raise TypeError(error_message)
 
-            # Check that all `varm` have the same keys and data types
+            # Check that all `varm` have the same keys, data types, and widths
             varm = self._varm
             for dataset in datasets[1:]:
                 if dataset._varm.keys() != varm.keys():
@@ -6562,15 +6848,25 @@ class SingleCell:
                         'all SingleCell datasets must have the same data '
                         'type for each key in varm, unless flexible=True')
                     raise TypeError(error_message)
+                if any(isinstance(value, np.ndarray) and
+                       dataset._varm[key].shape[1:] != value.shape[1:]
+                       for key, value in varm.items()):
+                    error_message = (
+                        'all SingleCell datasets must have the same number of '
+                        'columns for each NumPy array key in varm, unless '
+                        'flexible=True')
+                    raise ValueError(error_message)
 
-        # If `dataset_column` is not `None`, add labels for each dataset
+        # Concatenate; if `dataset_column` is not `None`, add labels as an Enum
+        # column
         if dataset_column is not None:
-            for dataset, label in zip(datasets, dataset_labels):
-                dataset._var = dataset._var\
-                    .with_columns(pl.lit(label).alias(dataset_column))
-
-        # Concatenate; output should be CSR when there's a mix of inputs
-        var = pl.concat([dataset._var for dataset in datasets])
+            label_dtype = pl.Enum(dict.fromkeys(dataset_labels))
+            var = pl.concat([
+                dataset._var.with_columns(
+                    pl.lit(label, dtype=label_dtype).alias(dataset_column))
+                for dataset, label in zip(datasets, dataset_labels)])
+        else:
+            var = pl.concat([dataset._var for dataset in datasets])
         num_unique = var[:, 0].n_unique()
         if num_unique != len(var):
             error_message = (
@@ -6650,7 +6946,8 @@ class SingleCell:
         if QC_column is not None:
             QC_column = self._get_column(
                 'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=QC_column == 'passed_QC')
+                allow_missing=isinstance(QC_column, str) and
+                              QC_column == 'passed_QC')
             if QC_column is not None and not QC_column.any():
                 error_message = 'no cells pass QC: QC_column is all-False'
                 raise ValueError(error_message)
@@ -6659,9 +6956,20 @@ class SingleCell:
                                       'integer'),
                                      QC_column=QC_column, allow_null=True)
         check_type(sort_by_size, 'sort_by_size', bool, 'Boolean')
-        num_threads = self._process_num_threads(num_threads)
-        values = by_column.value_counts(sort=True).to_series().drop_nulls() \
-            if sort_by_size else by_column.unique().sort().drop_nulls()
+        if self._X is None:
+            if num_threads is not None:
+                error_message = \
+                    'num_threads can only be specified when X is not None'
+                raise ValueError(error_message)
+        else:
+            num_threads = process_num_threads(
+                num_threads, default=self._num_threads)
+        values_source = by_column if QC_column is None \
+            else by_column.filter(QC_column)
+        values = values_source\
+            .value_counts(sort=True, name='_SingleCell_count')\
+            .to_series().drop_nulls() \
+            if sort_by_size else values_source.unique().sort().drop_nulls()
         if QC_column is None:
             return {value: self.filter_obs(by_column == value,
                                            num_threads=num_threads)
@@ -6711,8 +7019,16 @@ class SingleCell:
                                      (pl.String, pl.Enum, pl.Categorical,
                                       'integer'), allow_null=True)
         check_type(sort_by_size, 'sort_by_size', bool, 'Boolean')
-        num_threads = self._process_num_threads(num_threads)
-        values = by_column.value_counts(sort=True).to_series().drop_nulls() \
+        if self._X is None:
+            if num_threads is not None:
+                error_message = \
+                    'num_threads can only be specified when X is not None'
+                raise ValueError(error_message)
+        else:
+            num_threads = process_num_threads(
+                num_threads, default=self._num_threads)
+        values = by_column.value_counts(sort=True, name='_SingleCell_count')\
+            .to_series().drop_nulls() \
             if sort_by_size else by_column.unique().sort().drop_nulls()
         return {value: self.filter_var(by_column == value,
                                        num_threads=num_threads)
@@ -6745,7 +7061,8 @@ class SingleCell:
         if isinstance(self._X, csr_array):
             error_message = 'X is already a csr_array'
             raise TypeError(error_message)
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
         original_num_threads = self._X._num_threads
         try:
             self._X._num_threads = num_threads
@@ -6787,7 +7104,8 @@ class SingleCell:
         if isinstance(self._X, csc_array):
             error_message = 'X is already a csc_array'
             raise TypeError(error_message)
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
         original_num_threads = self._X._num_threads
         try:
             self._X._num_threads = num_threads
@@ -6849,7 +7167,8 @@ class SingleCell:
                               varp=self._varp, uns=self._uns,
                               num_threads=self._num_threads)
         else:
-            num_threads = self._process_num_threads(num_threads)
+            num_threads = process_num_threads(
+                num_threads, default=self._num_threads)
             original_num_threads = self._X._num_threads
             try:
                 self._X._num_threads = num_threads
@@ -6917,7 +7236,8 @@ class SingleCell:
                                     for key, value in self._varp.items()},
                               uns=self._uns, num_threads=self._num_threads)
         else:
-            num_threads = self._process_num_threads(num_threads)
+            num_threads = process_num_threads(
+                num_threads, default=self._num_threads)
             original_num_threads = self._X._num_threads
             try:
                 self._X._num_threads = num_threads
@@ -6957,15 +7277,15 @@ class SingleCell:
             `obs=obs.select(*exprs, **named_exprs)`, and `obs_names` as the
             first column unless already included explicitly.
         """
-        obs = self._obs.select(*exprs, **named_exprs)
-        if self.obs_names.name in obs:
-            error_message = (
-                f'one of the selected columns is the obs_names, '
-                f'{self.obs_names.name!r}, but the obs_names will always be '
-                f'selected automatically as the first column and thus should '
-                f'not be specified explicitly')
-            raise ValueError(error_message)
-        obs = obs.select(self.obs_names, pl.all())
+        obs_names_name = self.obs_names.name
+        try:
+            obs = self._obs.select(obs_names_name, *exprs, **named_exprs)
+        except pl.exceptions.DuplicateError:
+            obs = self._obs.select(*exprs, **named_exprs)
+            if obs_names_name in obs:
+                obs = obs.select(obs_names_name, pl.exclude(obs_names_name))
+            else:
+                raise
         return SingleCell(X=self._X, obs=obs, var=self._var, obsm=self._obsm,
                           varm=self._varm, obsp=self._obsp, varp=self._varp,
                           uns=self._uns, num_threads=self._num_threads)
@@ -6993,15 +7313,15 @@ class SingleCell:
             `var=var.select(*exprs, **named_exprs)`, and `var_names` as the
             first column unless already included explicitly.
         """
-        var = self._var.select(*exprs, **named_exprs)
-        if self.var_names.name in var:
-            error_message = (
-                f'one of the selected columns is the var_names, '
-                f'{self.var_names.name!r}, but the var_names will always be '
-                f'selected automatically as the first column and thus should '
-                f'not be specified explicitly')
-            raise ValueError(error_message)
-        var = var.select(self.var_names, pl.all())
+        var_names_name = self.var_names.name
+        try:
+            var = self._var.select(var_names_name, *exprs, **named_exprs)
+        except pl.exceptions.DuplicateError:
+            var = self._var.select(*exprs, **named_exprs)
+            if var_names_name in var:
+                var = var.select(var_names_name, pl.exclude(var_names_name))
+            else:
+                raise
         return SingleCell(X=self._X, obs=self._obs, var=var, obsm=self._obsm,
                           varm=self._varm, obsp=self._obsp, varp=self._varp,
                           uns=self._uns, num_threads=self._num_threads)
@@ -7674,7 +7994,7 @@ class SingleCell:
                     error_message = \
                         f'tried to rename {key!r}, which is not a key of obsm'
                     raise ValueError(error_message)
-                if new_key in self._obsm:
+                if new_key in self._obsm and new_key not in mapping:
                     error_message = (
                         f'tried to rename obsm[{key!r}] to obsm[{new_key!r}], '
                         f'but obsm[{new_key!r}] already exists')
@@ -7690,11 +8010,6 @@ class SingleCell:
                         f'tried to rename obsm[{key!r}] to a non-string value '
                         f'of type {type(new_key).__name__!r}')
                     raise TypeError(error_message)
-                if new_key in self._obsm:
-                    error_message = (
-                        f'tried to rename obsm[{key!r}] to obsm[{new_key!r}], '
-                        f'but obsm[{new_key!r}] already exists')
-                    raise ValueError(error_message)
                 obsm[new_key] = value
         else:
             error_message = (
@@ -7731,7 +8046,7 @@ class SingleCell:
                     error_message = \
                         f'tried to rename {key!r}, which is not a key of varm'
                     raise ValueError(error_message)
-                if new_key in self._varm:
+                if new_key in self._varm and new_key not in mapping:
                     error_message = (
                         f'tried to rename varm[{key!r}] to varm[{new_key!r}], '
                         f'but varm[{new_key!r}] already exists')
@@ -7747,11 +8062,6 @@ class SingleCell:
                         f'tried to rename varm[{key!r}] to a non-string value '
                         f'of type {type(new_key).__name__!r}')
                     raise TypeError(error_message)
-                if new_key in self._varm:
-                    error_message = (
-                        f'tried to rename varm[{key!r}] to varm[{new_key!r}], '
-                        f'but varm[{new_key!r}] already exists')
-                    raise ValueError(error_message)
                 varm[new_key] = value
         else:
             error_message = (
@@ -7789,7 +8099,7 @@ class SingleCell:
                     error_message = \
                         f'tried to rename {key!r}, which is not a key of obsp'
                     raise ValueError(error_message)
-                if new_key in self._obsp:
+                if new_key in self._obsp and new_key not in mapping:
                     error_message = (
                         f'tried to rename obsp[{key!r}] to obsp[{new_key!r}], '
                         f'but obsp[{new_key!r}] already exists')
@@ -7805,11 +8115,6 @@ class SingleCell:
                         f'tried to rename obsp[{key!r}] to a non-string value '
                         f'of type {type(new_key).__name__!r}')
                     raise TypeError(error_message)
-                if new_key in self._obsp:
-                    error_message = (
-                        f'tried to rename obsp[{key!r}] to obsp[{new_key!r}], '
-                        f'but obsp[{new_key!r}] already exists')
-                    raise ValueError(error_message)
                 obsp[new_key] = value
         else:
             error_message = (
@@ -7847,7 +8152,7 @@ class SingleCell:
                     error_message = \
                         f'tried to rename {key!r}, which is not a key of varp'
                     raise ValueError(error_message)
-                if new_key in self._varp:
+                if new_key in self._varp and new_key not in mapping:
                     error_message = (
                         f'tried to rename varp[{key!r}] to varp[{new_key!r}], '
                         f'but varp[{new_key!r}] already exists')
@@ -7863,11 +8168,6 @@ class SingleCell:
                         f'tried to rename varp[{key!r}] to a non-string value '
                         f'of type {type(new_key).__name__!r}')
                     raise TypeError(error_message)
-                if new_key in self._varp:
-                    error_message = (
-                        f'tried to rename varp[{key!r}] to varp[{new_key!r}], '
-                        f'but varp[{new_key!r}] already exists')
-                    raise ValueError(error_message)
                 varp[new_key] = value
         else:
             error_message = (
@@ -7905,7 +8205,7 @@ class SingleCell:
                     error_message = \
                         f'tried to rename {key!r}, which is not a key of uns'
                     raise ValueError(error_message)
-                if new_key in self._uns:
+                if new_key in self._uns and new_key not in mapping:
                     error_message = (
                         f'tried to rename uns[{key!r}] to uns[{new_key!r}], '
                         f'but uns[{new_key!r}] already exists')
@@ -7921,11 +8221,6 @@ class SingleCell:
                         f'tried to rename uns[{key!r}] to a non-string value '
                         f'of type {type(new_key).__name__!r}')
                     raise TypeError(error_message)
-                if new_key in self._uns:
-                    error_message = (
-                        f'tried to rename uns[{key!r}] to uns[{new_key!r}], '
-                        f'but uns[{new_key!r}] already exists')
-                    raise ValueError(error_message)
                 uns[new_key] = value
         else:
             error_message = (
@@ -8399,13 +8694,15 @@ class SingleCell:
             QC_column_is_string = isinstance(QC_column, str)
             QC_column = self._get_column(
                 'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=QC_column == 'passed_QC')
+                allow_missing=QC_column_is_string and QC_column == 'passed_QC')
             if QC_column is not None and not QC_column.any():
                 error_message = 'no cells pass QC: QC_column is all-False'
                 raise ValueError(error_message)
-        check_type(seed, 'seed', int, 'an integer')
+        check_seed(seed, allow_negative=False)
+        rng = np.random.default_rng(seed)
         if subsample_column is None:
-            num_threads = self._process_num_threads(num_threads)
+            num_threads = process_num_threads(
+                num_threads, default=self._num_threads)
         else:
             if num_threads is not None:
                 error_message = (
@@ -8425,50 +8722,68 @@ class SingleCell:
         # below live in "QCed space" (`[0, number of cells passing QC)`); we
         # back-project to the full dataset afterwards
         if by_column is not None:
-            # Grouped: use polars' `shuffle().over()`
+            # Grouped: use polars' `rank().over()`
             by_column = self._get_column(
                 'obs', by_column, 'by_column',
                 (pl.String, pl.Enum, pl.Categorical, 'integer'),
                 QC_column=QC_column, allow_null=True)
             if QC_column is not None:
                 by_column = by_column.filter(QC_column)
-            by_frame = by_column.to_frame()
-            by_name = by_column.name
+            non_null_count = len(by_column) - by_column.null_count()
+            if non_null_count == 0:
+                error_message = 'by_column is all-null'
+                raise ValueError(error_message)
+            by_frame = by_column.to_frame('_SingleCell_by')
             if n is not None:
+                if n > non_null_count:
+                    error_message = (
+                        f'n ({n:,}) must be at most the number of non-null '
+                        f'cells in by_column ({non_null_count:,})')
+                    raise ValueError(error_message)
                 # Get a vector of the number of elements to sample per group.
                 # The total sample size should exactly match the original n; if
                 # necessary, oversample the smallest groups or undersample the
                 # largest groups to make this happen.
                 group_counts = by_frame\
-                    .group_by(by_name)\
-                    .agg(pl.len(), n=(n / len(by_column) * pl.len())
-                                     .round().cast(pl.Int32))\
-                    .drop_nulls(by_name)
-                diff = n - group_counts['n'].sum()
-                if diff != 0:
+                    .drop_nulls('_SingleCell_by')\
+                    .group_by('_SingleCell_by', maintain_order=True)\
+                    .agg(_SingleCell_len=pl.len(),
+                         _SingleCell_n=(n / non_null_count * pl.len())
+                                       .round().cast(pl.Int32)
+                                       .clip(0, pl.len()))
+                diff = n - group_counts['_SingleCell_n'].sum()
+                while diff != 0:
+                    eligible = pl.col('_SingleCell_n').lt(
+                        pl.col('_SingleCell_len')) if diff > 0 \
+                        else pl.col('_SingleCell_n').gt(0)
                     group_counts = group_counts\
-                        .sort('len', descending=diff < 0)\
-                        .with_columns(n=pl.col.n +
-                                        pl.int_range(pl.len(), dtype=pl.Int32)
-                                        .lt(abs(diff)).cast(pl.Int32) *
-                                        pl.lit(diff).sign())
+                        .sort('_SingleCell_len', descending=diff < 0,
+                              maintain_order=True)\
+                        .with_columns(
+                            _SingleCell_n=pl.col('_SingleCell_n') + (
+                                eligible &
+                                eligible.cum_sum().le(abs(diff))
+                            ).cast(pl.Int32) * (1 if diff > 0 else -1))
+                    diff = n - group_counts['_SingleCell_n'].sum()
                 selected = by_frame\
-                    .with_columns(_SingleCell_rand=np.random.default_rng(seed)
-                                                   .random(len(by_frame)))\
-                    .join(group_counts, on=by_name)\
-                    .select(pl.col('_SingleCell_rand')
+                    .with_columns(_SingleCell_rand=rng.random(len(by_frame)))\
+                    .join(group_counts, on='_SingleCell_by', how='left',
+                          maintain_order='left')\
+                    .select(pl.col('_SingleCell_by').is_not_null() &
+                            pl.col('_SingleCell_rand')
                             .rank('ordinal')
-                            .over(by_name)
-                            .le(pl.col.n))\
+                            .over('_SingleCell_by')
+                            .le(pl.col('_SingleCell_n').fill_null(0)))\
                     .to_series()
             else:
                 selected = by_frame\
-                    .with_columns(_SingleCell_rand=np.random.default_rng(seed)
-                                                   .random(len(by_frame)))\
-                    .select(pl.col('_SingleCell_rand')
+                    .with_columns(_SingleCell_rand=rng.random(len(by_frame)))\
+                    .select(pl.col('_SingleCell_by').is_not_null() &
+                            pl.col('_SingleCell_rand')
                             .rank('ordinal')
-                            .over(by_name)
-                            .le((fraction * pl.len().over(by_name)).round()))\
+                            .over('_SingleCell_by')
+                            .le((fraction * pl.len().over('_SingleCell_by'))
+                                .round()))\
                     .to_series()
             if subsample_column is None:
                 # Get the (sorted) indices of the subsampled cells
@@ -8485,8 +8800,7 @@ class SingleCell:
             # Ungrouped: `np.random.choice()`
             if n is None:
                 n = int(round(fraction * N))
-            indices = \
-                np.random.default_rng(seed).choice(N, size=n, replace=False)
+            indices = rng.choice(N, size=n, replace=False)
             if subsample_column is None:
                 # Sort to preserve the original ordering of obs
                 indices.sort()
@@ -8605,9 +8919,11 @@ class SingleCell:
         else:
             error_message = 'either n or fraction must be specified'
             raise ValueError(error_message)
-        check_type(seed, 'seed', int, 'an integer')
+        check_seed(seed, allow_negative=False)
+        rng = np.random.default_rng(seed)
         if subsample_column is None:
-            num_threads = self._process_num_threads(num_threads)
+            num_threads = process_num_threads(
+                num_threads, default=self._num_threads)
         else:
             if num_threads is not None:
                 error_message = (
@@ -8615,48 +8931,66 @@ class SingleCell:
                     'is None')
                 raise ValueError(error_message)
         if by_column is not None:
-            # Grouped: use polars' `shuffle().over()`
+            # Grouped: use polars' `rank().over()`
             by_column = self._get_column(
                 'var', by_column, 'by_column',
                 (pl.String, pl.Enum, pl.Categorical, 'integer'),
                 allow_null=True)
-            by_frame = by_column.to_frame()
-            by_name = by_column.name
+            non_null_count = len(by_column) - by_column.null_count()
+            if non_null_count == 0:
+                error_message = 'by_column is all-null'
+                raise ValueError(error_message)
+            by_frame = by_column.to_frame('_SingleCell_by')
             if n is not None:
+                if n > non_null_count:
+                    error_message = (
+                        f'n ({n:,}) must be at most the number of non-null '
+                        f'genes in by_column ({non_null_count:,})')
+                    raise ValueError(error_message)
                 # Get a vector of the number of elements to sample per group.
                 # The total sample size should exactly match the original n; if
                 # necessary, oversample the smallest groups or undersample the
                 # largest groups to make this happen.
                 group_counts = by_frame\
-                    .group_by(by_name)\
-                    .agg(pl.len(), n=(n / len(by_column) * pl.len())
-                                     .round().cast(pl.Int32))\
-                    .drop_nulls(by_name)
-                diff = n - group_counts['n'].sum()
-                if diff != 0:
+                    .drop_nulls('_SingleCell_by')\
+                    .group_by('_SingleCell_by', maintain_order=True)\
+                    .agg(_SingleCell_len=pl.len(),
+                         _SingleCell_n=(n / non_null_count * pl.len())
+                                       .round().cast(pl.Int32)
+                                       .clip(0, pl.len()))
+                diff = n - group_counts['_SingleCell_n'].sum()
+                while diff != 0:
+                    eligible = pl.col('_SingleCell_n').lt(
+                        pl.col('_SingleCell_len')) if diff > 0 \
+                        else pl.col('_SingleCell_n').gt(0)
                     group_counts = group_counts\
-                        .sort('len', descending=diff < 0)\
-                        .with_columns(n=pl.col.n +
-                                        pl.int_range(pl.len(), dtype=pl.Int32)
-                                        .lt(abs(diff)).cast(pl.Int32) *
-                                        pl.lit(diff).sign())
+                        .sort('_SingleCell_len', descending=diff < 0,
+                              maintain_order=True)\
+                        .with_columns(
+                            _SingleCell_n=pl.col('_SingleCell_n') + (
+                                eligible &
+                                eligible.cum_sum().le(abs(diff))
+                            ).cast(pl.Int32) * (1 if diff > 0 else -1))
+                    diff = n - group_counts['_SingleCell_n'].sum()
                 selected = by_frame\
-                    .with_columns(_SingleCell_rand=np.random.default_rng(seed)
-                                                   .random(len(by_frame)))\
-                    .join(group_counts, on=by_name)\
-                    .select(pl.col('_SingleCell_rand')
+                    .with_columns(_SingleCell_rand=rng.random(len(by_frame)))\
+                    .join(group_counts, on='_SingleCell_by', how='left',
+                          maintain_order='left')\
+                    .select(pl.col('_SingleCell_by').is_not_null() &
+                            pl.col('_SingleCell_rand')
                             .rank('ordinal')
-                            .over(by_name)
-                            .le(pl.col.n))\
+                            .over('_SingleCell_by')
+                            .le(pl.col('_SingleCell_n').fill_null(0)))\
                     .to_series()
             else:
                 selected = by_frame\
-                    .with_columns(_SingleCell_rand=np.random.default_rng(seed)
-                                                   .random(len(by_frame)))\
-                    .select(pl.col('_SingleCell_rand')
+                    .with_columns(_SingleCell_rand=rng.random(len(by_frame)))\
+                    .select(pl.col('_SingleCell_by').is_not_null() &
+                            pl.col('_SingleCell_rand')
                             .rank('ordinal')
-                            .over(by_name)
-                            .le((fraction * pl.len().over(by_name)).round()))\
+                            .over('_SingleCell_by')
+                            .le((fraction * pl.len().over('_SingleCell_by'))
+                                .round()))\
                     .to_series()
             if subsample_column is None:
                 indices = np.flatnonzero(selected.to_numpy())
@@ -8665,8 +8999,7 @@ class SingleCell:
             N = len(self._var)
             if n is None:
                 n = int(round(fraction * N))
-            indices = \
-                np.random.default_rng(seed).choice(N, size=n, replace=False)
+            indices = rng.choice(N, size=n, replace=False)
             if subsample_column is None:
                 indices.sort()
             else:
@@ -8889,7 +9222,7 @@ class SingleCell:
         """
         Apply a function to a specific key in a SingleCell dataset's `obsm`.
 
-        `sc = sc.pipe_obsm_key(func, key)` is equivalent to
+        `sc = sc.pipe_obsm_key(key, func)` is equivalent to
         `sc.obsm[key] = func(sc.obsm[key])`.
         `sc = sc.pipe_obsm_key(key, func, 1, a=2)` is equivalent to
         `sc.obsm[key] = func(sc.obsm[key], 1, a=2)`.
@@ -8984,7 +9317,7 @@ class SingleCell:
         """
         Apply a function to a specific key in a SingleCell dataset's `varm`.
 
-        `sc = sc.pipe_varm_key(func, key)` is equivalent to
+        `sc = sc.pipe_varm_key(key, func)` is equivalent to
         `sc.varm[key] = func(sc.varm[key])`.
         `sc = sc.pipe_varm_key(key, func, 1, a=2)` is equivalent to
         `sc.varm[key] = func(sc.varm[key], 1, a=2)`.
@@ -9077,7 +9410,7 @@ class SingleCell:
         """
         Apply a function to a specific key in a SingleCell dataset's `obsp`.
 
-        `sc = sc.pipe_obsp_key(func, key)` is equivalent to
+        `sc = sc.pipe_obsp_key(key, func)` is equivalent to
         `sc.obsp[key] = func(sc.obsp[key])`.
         `sc = sc.pipe_obsp_key(key, func, 1, a=2)` is equivalent to
         `sc.obsp[key] = func(sc.obsp[key], 1, a=2)`.
@@ -9169,7 +9502,7 @@ class SingleCell:
         """
         Apply a function to a specific key in a SingleCell dataset's `varp`.
 
-        `sc = sc.pipe_varp_key(func, key)` is equivalent to
+        `sc = sc.pipe_varp_key(key, func)` is equivalent to
         `sc.varp[key] = func(sc.varp[key])`.
         `sc = sc.pipe_varp_key(key, func, 1, a=2)` is equivalent to
         `sc.varp[key] = func(sc.varp[key], 1, a=2)`.
@@ -9259,7 +9592,7 @@ class SingleCell:
         """
         Apply a function to a specific key in a SingleCell dataset's `uns`.
 
-        `sc = sc.pipe_uns_key(func, key)` is equivalent to
+        `sc = sc.pipe_uns_key(key, func)` is equivalent to
         `sc.uns[key] = func(sc.uns[key])`.
         `sc = sc.pipe_uns_key(key, func, 1, a=2)` is equivalent to
         `sc.uns[key] = func(sc.uns[key], 1, a=2)`.
@@ -9326,10 +9659,11 @@ class SingleCell:
             num_genes_column: the name of an integer column to be added to
                               `obs` containing each cell's number of genes
                               with non-zero expression
-            mito_fraction_column: the name of an integer column to be added to
-                                  `obs` containing each cell's fraction of
-                                  counts that are mitochondrial (i.e. from
-                                  genes starting with `'MT'`)
+            mito_fraction_column: the name of a floating-point column to be
+                                  added to `obs` containing each cell's
+                                  fraction of counts that are mitochondrial
+                                  (i.e. from genes starting with `'MT-'`,
+                                  case-insensitively)
             allow_float: if `False`, raise an error if `self.X.dtype` is
                          floating-point (suggesting the user may not be using
                          the raw counts); if `True`, disable this sanity check.
@@ -9355,7 +9689,8 @@ class SingleCell:
 
         Note:
             This function will give an incorrect output when run on normalized
-            data, since floating-point counts will be truncated to integers.
+            data, since non-integer floating-point counts will be truncated to
+            integers.
 
         Note:
             This function may give an incorrect output if the count matrix
@@ -9377,13 +9712,19 @@ class SingleCell:
                     f'overwrite.')
                 raise ValueError(error_message)
         check_type(allow_float, 'allow_float', bool, 'Boolean')
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
 
         # Check that `X` is present
         X = self._X
         if X is None:
             error_message = \
                 'X is None, so calculating QC metrics is not possible'
+            raise ValueError(error_message)
+        if not X.has_canonical_format and X.has_sorted_indices:
+            error_message = (
+                'X contains duplicate entries; sum them with '
+                'sc.X.sum_duplicates() first')
             raise ValueError(error_message)
 
         # If `allow_float=False`, raise an error if `X` is floating-point
@@ -9560,6 +9901,13 @@ class SingleCell:
         Returns:
             A new SingleCell dataset with `QC_column` added to `obs` (or subset
             to QCed cells if `subset=True`) and `uns['QCed']` set to `True`.
+
+        Note:
+            This function may give an incorrect output if the count matrix
+            contains explicit zeros (i.e. if `(sc.X.data == 0).any()`): this is
+            not checked for, due to speed considerations. In the unlikely event
+            that your dataset contains explicit zeros, remove them by running
+            `sc.X.eliminate_zeros()` (an in-place operation) first.
         """
         # Check that `QC_column` is a string
         check_type(QC_column, 'QC_column', str, 'a string')
@@ -9612,6 +9960,11 @@ class SingleCell:
             check_type(min_genes, 'min_genes', int, 'a non-negative integer')
             check_bounds(min_genes, 'min_genes', 0)
 
+        # If `min_counts` was specified, check that it is non-negative int
+        if min_counts is not None:
+            check_type(min_counts, 'min_counts', int, 'a non-negative integer')
+            check_bounds(min_counts, 'min_counts', 0)
+
         # Check that `nonzero_MALAT1` and `remove_doublets` are Boolean
         check_type(nonzero_MALAT1, 'nonzero_MALAT1', bool, 'Boolean')
         check_type(remove_doublets, 'remove_doublets', bool, 'Boolean')
@@ -9626,7 +9979,8 @@ class SingleCell:
                 raise ValueError(error_message)
             batch_column = self._get_column(
                 'obs', batch_column, 'batch_column',
-                (pl.String, pl.Enum, pl.Categorical, 'integer'))
+                (pl.String, pl.Enum, pl.Categorical, 'integer'),
+                allow_null=True)
 
         # If `doublet_fraction` was specified, check that it is a number
         # between 0 and 1, exclusive
@@ -9649,7 +10003,8 @@ class SingleCell:
 
         # Check that `num_threads` is a positive integer, -1 or `None`; if
         # `None`, set to `self.num_threads`, and if -1, set to `os.cpu_count()`
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
 
         # If `allow_float=False`, raise an error if `X` is floating-point
         if not allow_float and np.issubdtype(X.dtype, np.floating):
@@ -9799,6 +10154,7 @@ class SingleCell:
                 print(f'Filtering to cells with non-zero MALAT1 expression...')
             MALAT1_index = self._var\
                 .select(pl.arg_where(pl.col(self.var_names.name)
+                                     .cast(pl.String)
                                      .is_in(('MALAT1', 'Malat1'))))
             if len(MALAT1_index) == 0:
                 error_message = (
@@ -9879,6 +10235,14 @@ class SingleCell:
                     f'{"cell passes" if num_cells == 1 else "cells pass"} QC '
                     f'after filtering to cells with non-zero MALAT1 '
                     f'expression.')
+
+        # Check for duplicate entries in `X` (free when `nonzero_MALAT1=True`
+        # on CSR, since `malat1_mask_csr_check()` already computed both flags)
+        if not X.has_canonical_format and X.has_sorted_indices:
+            error_message = (
+                'X contains duplicate entries; sum them with '
+                'sc.X.sum_duplicates() first')
+            raise ValueError(error_message)
 
         # Remove predicted doublets, if `remove_doublets=True`. Exclude cells
         # that have failed earlier QC steps from being considered in the
@@ -10004,6 +10368,10 @@ class SingleCell:
 
         # Clip `num_genes` to at most the number of genes in the dataset
         num_total_genes = X.shape[1]
+        if num_total_genes < 3:
+            error_message = (
+                'there are fewer than 3 genes, so doublets cannot be found')
+            raise ValueError(error_message)
         num_genes = min(num_genes, num_total_genes)
 
         # If `batch_column` was specified, get the row indices of each batch,
@@ -10013,21 +10381,20 @@ class SingleCell:
         if QC_column is not None and batch_column is None:
             batch_column = QC_column
         if batch_column is not None:
-            batch_column_name = batch_column.name
             batches = (batch_column
-                       .to_frame()
+                       .to_frame('_SingleCell_batch')
                        .lazy()
                        .with_columns(_SingleCell_batch_indices=pl.int_range(
                            pl.len(), dtype=pl.UInt32))
                        if QC_column is None else
                        batch_column
-                       .to_frame()
+                       .to_frame('_SingleCell_batch')
                        .lazy()
                        .with_columns(
                            _SingleCell_batch_indices=pl.int_range(
                                pl.len(), dtype=pl.UInt32))
                        .filter(QC_column))\
-                .group_by(batch_column_name, maintain_order=True)\
+                .group_by('_SingleCell_batch', maintain_order=True)\
                 .agg('_SingleCell_batch_indices')\
                 .select('_SingleCell_batch_indices')\
                 .collect()\
@@ -10060,7 +10427,7 @@ class SingleCell:
         hvgs = np.empty(num_genes, dtype=np.uint32)
         distances = np.empty(num_genes, dtype=np.float32)
         obs_buffer = np.empty(num_genes * num_genes, dtype=np.uint32)
-        S_buffer = np.empty(num_genes * num_genes, dtype=np.float32)
+        S_buffer = np.zeros(num_genes * num_genes, dtype=np.float32)
         cxds_scores_buffer = np.empty(max_cells, dtype=np.float32)
         sim_indptr_buffer = np.empty(max_cells + 1, dtype=X.indptr.dtype)
         cxds_scores_sim_buffer = np.empty(max_cells, dtype=np.float32)
@@ -10102,9 +10469,14 @@ class SingleCell:
                     X_batch = X_batch.tocsr()
 
                 # Sort indices, if not already sorted (necessary for
-                # `simulate_doublets`)
+                # `simulate_doublets`), and reject duplicate entries
                 if not X_batch.has_sorted_indices:
                     X_batch.sort_indices()
+                if not X_batch.has_canonical_format:
+                    error_message = (
+                        'X contains duplicate entries; sum them with '
+                        'sc.X.sum_duplicates() first')
+                    raise ValueError(error_message)
 
                 # Get `obs`, where `obs[i, j]` is the number of cells that
                 # express exactly one of genes `i` and `j`. Only the upper
@@ -10115,10 +10487,13 @@ class SingleCell:
                             indices=X_batch.indices, indptr=X_batch.indptr,
                             obs=obs, num_threads=num_threads)
 
-                # Get `S`, the upper-tail log binomial p-values of `obs`. Only
-                # the upper triangle of `S` is used; the rest is garbage.
+                # Get `S`, the upper-tail log binomial p-values of `obs`. Zero
+                # `S` before each batch so stale upper-triangle entries from a
+                # larger previous batch cannot alias the diagonal when
+                # `batch_num_genes` shrinks.
                 S = S_buffer[:batch_num_genes * batch_num_genes]\
                     .reshape((batch_num_genes, batch_num_genes))
+                S[:] = 0
                 compute_S(obs=obs, detection_counts=detection_counts,
                           num_cells=num_cells, S=S, num_threads=num_threads)
 
@@ -10137,8 +10512,14 @@ class SingleCell:
                 # zero genes.
                 max_nnz = get_simulated_doublets_max_nnz(
                     X_batch.indptr, num_cells, batch_index)
-                sim_indptr = sim_indptr_buffer[:num_cells + 1]
-                sim_indices = np.empty(max_nnz, dtype=X_batch.indices.dtype)
+                if max_nnz > 2_147_483_647 and \
+                        X_batch.indptr.dtype == np.int32:
+                    sim_indptr = np.empty(num_cells + 1, dtype=np.int64)
+                    sim_indices = np.empty(max_nnz, dtype=np.int64)
+                else:
+                    sim_indptr = sim_indptr_buffer[:num_cells + 1]
+                    sim_indices = np.empty(max_nnz,
+                                           dtype=X_batch.indices.dtype)
                 simulate_doublets(data=X_batch.data, indices=X_batch.indices,
                                   indptr=X_batch.indptr,
                                   sim_indices=sim_indices,
@@ -10190,9 +10571,8 @@ class SingleCell:
         where you want to find doublets without running any other
         quality-control steps.
 
-        This function gives the same result regardless of whether it is run
-        before or after normalization. The actual expression value does not
-        matter, only whether or not it is zero.
+        Operates on raw counts, so cannot be run after `normalize()`. Must be
+        run after `qc()`.
 
         Doublets cannot occur across sequencing batches, so make sure to
         specify `batch_column` if your dataset has multiple batches! Doublet
@@ -10284,12 +10664,8 @@ class SingleCell:
             (default: `'doublet_score'`), containing each cell's doublet score.
 
         Note:
-            This function's cxds scores are almost exactly half the original
-            implementation's, because it avoids double-counting the two genes
-            in each gene pair. Slight deviations from this one-half (usually
-            by less than one part in a million) may occur because this function
-            uses a normal approximation to the binomial p-value to avoid long
-            runtimes on large datasets.
+            This function's cxds scores are half the original implementation's,
+            because it avoids double-counting the two genes in each gene pair.
 
         Note:
             This function may give an incorrect output if the count matrix
@@ -10326,20 +10702,31 @@ class SingleCell:
         if self._X is None:
             error_message = 'X is None, so doublet finding is not possible'
             raise ValueError(error_message)
+        if not self._X.has_canonical_format and self._X.has_sorted_indices:
+            error_message = (
+                'X contains duplicate entries; sum them with '
+                'sc.X.sum_duplicates() first')
+            raise ValueError(error_message)
 
-        # Check that `self` is QCed
+        # Check that `self` is QCed and not normalized
         if not self._uns['QCed']:
             error_message = (
                 "uns['QCed'] is False; did you forget to run qc() before "
                 "find_doublets()? Set uns['QCed'] = True or run skip_qc() to "
                 "bypass this check.")
             raise ValueError(error_message)
+        if self._uns['normalized']:
+            error_message = (
+                "uns['normalized'] is True; find_doublets() requires raw "
+                "counts and must be run before normalize()")
+            raise ValueError(error_message)
 
         # Get `QC_column` and `batch_column`, if not `None`
         if QC_column is not None:
             QC_column = self._get_column(
                 'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=QC_column == 'passed_QC')
+                allow_missing=isinstance(QC_column, str) and
+                              QC_column == 'passed_QC')
             if QC_column is not None and not QC_column.any():
                 error_message = 'no cells pass QC: QC_column is all-False'
                 raise ValueError(error_message)
@@ -10347,7 +10734,7 @@ class SingleCell:
             batch_column = self._get_column(
                 'obs', batch_column, 'batch_column',
                 (pl.String, pl.Enum, pl.Categorical, 'integer'),
-                QC_column=QC_column)
+                QC_column=QC_column, allow_null=True)
 
         # Check that `doublet_fraction`, if specified, is > 0 and < 1
         if doublet_fraction is not None:
@@ -10362,7 +10749,8 @@ class SingleCell:
 
         # Check that `num_threads` is a positive integer, -1 or `None`; if
         # `None`, set to `self.num_threads`, and if -1, set to `os.cpu_count()`
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
 
         # Run doublet detection
         singlets = SingleCell._find_doublets(
@@ -10495,6 +10883,28 @@ class SingleCell:
                           varp=self._varp, uns=self._uns,
                           num_threads=self._num_threads)
 
+    @staticmethod
+    def _compute_sample_covariates(obs: pl.DataFrame,
+                                   ID_column: pl.Series,
+                                   QC_column: pl.Series | None) -> \
+            pl.DataFrame:
+        ID_column_name = ID_column.name
+        obs = obs.with_columns(ID_column)
+        if QC_column is not None:
+            obs = obs.filter(QC_column)
+        other_columns = pl.exclude(ID_column_name)
+        aggregated = obs.group_by(ID_column_name).agg(
+            other_columns.first(),
+            other_columns.n_unique().eq(1).name.prefix('_SingleCell_const_'))
+        constant_columns = aggregated\
+            .select(pl.col('^_SingleCell_const_.*$'))\
+            .rename(lambda col: col.removeprefix('_SingleCell_const_'))\
+            .pipe(filter_columns, pl.all().all())\
+            .columns
+        return aggregated\
+            .select(ID_column_name, *constant_columns)\
+            .sort(ID_column_name)
+
     def get_sample_covariates(self,
                               *,
                               ID_column: SingleCellColumn,
@@ -10524,33 +10934,18 @@ class SingleCell:
         if QC_column is not None:
             QC_column = self._get_column(
                 'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=QC_column == 'passed_QC')
+                allow_missing=isinstance(QC_column, str) and
+                              QC_column == 'passed_QC')
             if QC_column is not None and not QC_column.any():
                 error_message = 'no cells pass QC: QC_column is all-False'
                 raise ValueError(error_message)
         ID_column = self._get_column('obs', ID_column, 'ID_column',
                                      (pl.String, pl.Enum, pl.Categorical,
                                       'integer'), QC_column=QC_column)
-        ID_column_name = ID_column.name
-        obs = self._obs.with_columns(ID_column)
-        if QC_column is not None:
-            obs = obs.filter(QC_column)
-        other_columns = \
-            pl.exclude(ID_column_name) if ID_column_name in obs else pl.all()
-        aggregated = obs.group_by(ID_column_name).agg(
-            other_columns.first(),
-            other_columns.min().name.prefix('_SingleCell_min_'),
-            other_columns.max().name.prefix('_SingleCell_max_'))
-        constant_columns = aggregated\
-            .select(pl.col('^_SingleCell_min_.*$') ==
-                    pl.col('^_SingleCell_max_.*$'))\
-            .rename(lambda c: c.removeprefix('_SingleCell_min_'))\
-            .pipe(filter_columns, pl.all().all())\
-            .columns
-        sample_covariates = aggregated\
-            .select(ID_column_name, *constant_columns)\
-            .sort(ID_column_name)
-        return sample_covariates
+        if not ID_column.name:
+            ID_column = ID_column.alias('ID_column')
+        return SingleCell._compute_sample_covariates(
+            self._obs, ID_column, QC_column)
 
     def pseudobulk(self,
                    ID_column: SingleCellColumn,
@@ -10637,7 +11032,8 @@ class SingleCell:
                            that have `null` as the cell type. Mutually
                            exclusive with `cell_types` and
                            `excluded_cell_types`.
-            sort_genes: whether to sort genes in alphabetical order in the
+            sort_genes: whether to sort genes in alphabetical order (or by
+                        category order if `var_names` has `Enum` dtype) in the
                         pseudobulk; by default, genes appear in the same order
                         as in the SingleCell dataset
             num_threads: the number of threads to use when pseudobulking;
@@ -10681,6 +11077,11 @@ class SingleCell:
         if X is None:
             error_message = 'X is None, so pseudobulking is not possible'
             raise ValueError(error_message)
+        if not X.has_canonical_format and X.has_sorted_indices:
+            error_message = (
+                'X contains duplicate entries; sum them with '
+                'sc.X.sum_duplicates() first')
+            raise ValueError(error_message)
 
         # Check that `self` is QCed and not normalized
         if not self._uns['QCed']:
@@ -10698,7 +11099,8 @@ class SingleCell:
         if QC_column is not None:
             QC_column = self._get_column(
                 'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=QC_column == 'passed_QC')
+                allow_missing=isinstance(QC_column, str) and
+                              QC_column == 'passed_QC')
             if QC_column is not None and not QC_column.any():
                 error_message = 'no cells pass QC: QC_column is all-False'
                 raise ValueError(error_message)
@@ -10707,13 +11109,15 @@ class SingleCell:
                                      (pl.String, pl.Enum, pl.Categorical,
                                       'integer'), QC_column=QC_column,
                                      allow_null=True)
+        if not ID_column.name:
+            ID_column = ID_column.alias('ID_column')
         ID_column_name = ID_column.name
         cell_type_column = \
             self._get_column('obs', cell_type_column, 'cell_type_column',
                              (pl.String, pl.Enum, pl.Categorical, 'integer'),
                              QC_column=QC_column,
                              allow_null=True)
-        cell_type_column_name = cell_type_column.name
+        cell_type_column_name = cell_type_column.name or 'cell_type_column'
         num_cells_column_name = 'num_cells'
         for column_description, column_name in ('ID_column', ID_column_name), \
                 ('cell_type_column', cell_type_column_name):
@@ -10756,7 +11160,8 @@ class SingleCell:
 
         # Check that `num_threads` is a positive integer, -1 or `None`; if
         # `None`, set to `self.num_threads`, and if -1, set to `os.cpu_count()`
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
         if additional_obs is not None:
             check_type(additional_obs, 'additional_obs', pl.DataFrame,
                        'a polars DataFrame')
@@ -10790,32 +11195,35 @@ class SingleCell:
         # Get the row indices that will be pseudobulked across for each group
         # (cell type-sample pair), ignoring cells failing QC when `QC_column`
         # is present in `obs`
-        groups = (pl.LazyFrame((cell_type_column, ID_column))
+        groups = (pl.LazyFrame({'_SingleCell_cell_type': cell_type_column,
+                                '_SingleCell_ID': ID_column})
                   .with_columns(
                       _SingleCell_group_indices=pl.int_range(pl.len(),
                                                              dtype=pl.UInt32))
                   if QC_column is None else
-                  pl.LazyFrame((cell_type_column, ID_column, QC_column))
+                  pl.LazyFrame({'_SingleCell_cell_type': cell_type_column,
+                                '_SingleCell_ID': ID_column,
+                                '_SingleCell_QC': QC_column})
                   .with_columns(
                       _SingleCell_group_indices=pl.int_range(pl.len(),
                                                              dtype=pl.UInt32))
-                  .filter(QC_column.name))\
-            .group_by(cell_type_column_name, ID_column_name)\
+                  .filter('_SingleCell_QC'))\
+            .group_by('_SingleCell_cell_type', '_SingleCell_ID')\
             .agg('_SingleCell_group_indices',
                  pl.len().alias(num_cells_column_name))\
-            .sort(cell_type_column_name, ID_column_name)\
+            .sort('_SingleCell_cell_type', '_SingleCell_ID')\
             .collect()
 
         # If `cell_types` was specified, reorder `groups` to match the order
         # of `cell_types`
         if cell_types is not None:
             groups = groups\
-                .join(pl.Series(cell_type_column_name, cell_types,
-                                dtype=groups[cell_type_column_name].dtype)
+                .join(pl.Series('_SingleCell_cell_type', cell_types,
+                                dtype=groups['_SingleCell_cell_type'].dtype)
                       .to_frame()
                       .with_row_index('_SingleCell_index'),
-                      on=cell_type_column_name, how='inner')\
-                .sort('_SingleCell_index', ID_column_name)\
+                      on='_SingleCell_cell_type', how='inner')\
+                .sort('_SingleCell_index', '_SingleCell_ID')\
                 .drop('_SingleCell_index')
 
         # Exclude cells with null values in `ID_column` and/or
@@ -10831,15 +11239,16 @@ class SingleCell:
                 if verbose:
                     excluded = groups\
                         .filter(pl.any_horizontal(pl.col(
-                            cell_type_column_name, ID_column_name).is_null()))
+                            '_SingleCell_cell_type', '_SingleCell_ID')
+                            .is_null()))
                     num_ID_null_only = excluded\
-                        .filter(pl.col(ID_column_name).is_null(),
-                                pl.col(cell_type_column_name).is_not_null())\
+                        .filter(pl.col('_SingleCell_ID').is_null(),
+                                pl.col('_SingleCell_cell_type').is_not_null())\
                         [num_cells_column_name]\
                         .sum()
                     num_cell_type_null_only = excluded\
-                        .filter(pl.col(ID_column_name).is_not_null(),
-                                pl.col(cell_type_column_name).is_null())\
+                        .filter(pl.col('_SingleCell_ID').is_not_null(),
+                                pl.col('_SingleCell_cell_type').is_null())\
                         [num_cells_column_name]\
                         .sum()
                     num_excluded = excluded[num_cells_column_name].sum()
@@ -10861,11 +11270,11 @@ class SingleCell:
                 if len(groups) == 0:
                     error_message = (
                         f'no cells remain after excluding cells with nulls in '
-                        f'the the ID and/or cell-type columns')
+                        f'the ID and/or cell-type columns')
                     raise ValueError(error_message)
 
         # Pseudobulk, storing the result in a preallocated NumPy array
-        result = np.empty((len(groups), X.shape[1]), dtype=np.uint32)
+        result = np.empty((len(groups), X.shape[1]), dtype=np.uint64)
         if isinstance(X, csr_array):
             group_indices = \
                 groups['_SingleCell_group_indices']\
@@ -10902,47 +11311,34 @@ class SingleCell:
             cell_type_var = cell_type_var.sort(cell_type_var.columns[0])
 
         # Get sample covariates
-        obs = self._obs.with_columns(ID_column)
-        if QC_column is not None:
-            obs = obs.filter(QC_column)
-        other_columns = \
-            pl.exclude(ID_column_name) if ID_column_name in obs else pl.all()
-        aggregated = obs.group_by(ID_column_name).agg(
-            other_columns.first(),
-            other_columns.min().name.prefix('_SingleCell_min_'),
-            other_columns.max().name.prefix('_SingleCell_max_'))
-        constant_columns = aggregated\
-            .select(pl.col('^_SingleCell_min_.*$') ==
-                    pl.col('^_SingleCell_max_.*$'))\
-            .rename(lambda c: c.removeprefix('_SingleCell_min_'))\
-            .pipe(filter_columns, pl.all().all())\
-            .columns
-        sample_covariates = aggregated\
-            .select(ID_column_name, *constant_columns)\
-            .sort(ID_column_name)
+        sample_covariates = SingleCell._compute_sample_covariates(
+            self._obs, ID_column, QC_column)
 
         # Break up the results by cell type
         X, obs, var = {}, {}, {}
         start_index = 0
         for cell_type, count in groups\
-                .group_by(cell_type_column_name, maintain_order=True)\
+                .group_by('_SingleCell_cell_type', maintain_order=True)\
                 .agg(pl.len())\
                 .iter_rows():
             cell_type = str(cell_type)
             end_index = start_index + count
             X[cell_type] = result[start_index:end_index]
             obs[cell_type] = groups.lazy()\
-                .select(ID_column_name, num_cells_column_name)\
+                .select(pl.col('_SingleCell_ID').alias(ID_column_name),
+                        num_cells_column_name)\
                 .slice(start_index, count)\
                 .join(sample_covariates.lazy(), on=ID_column_name, how='left',
-                      maintain_order='left')\
+                      maintain_order='left', nulls_equal=include_nulls)\
                 .pipe(lambda df: df.join(additional_obs.lazy(),
                                          on=ID_column_name, how='left',
-                                         maintain_order='left')
+                                         maintain_order='left',
+                                         nulls_equal=include_nulls)
                       if additional_obs is not None else df)\
                 .collect()\
                 .pipe(lambda df: df.drop(QC_column.name)
                                  if QC_column is not None and
+                                 QC_column.name != ID_column_name and
                                  QC_column.name in df.columns else df)
             var[cell_type] = cell_type_var
             start_index = end_index
@@ -11128,6 +11524,12 @@ class SingleCell:
                 f'X is None{suffix}, so highly variable gene finding is not '
                 f'possible')
             raise ValueError(error_message)
+        if any(not dataset._X.has_canonical_format and
+               dataset._X.has_sorted_indices for dataset in datasets):
+            error_message = (
+                f'X contains duplicate entries{suffix}; sum them with '
+                f'sc.X.sum_duplicates() first')
+            raise ValueError(error_message)
 
         # Check that all datasets are QCed and not normalized
         if not all(dataset._uns['QCed'] for dataset in datasets):
@@ -11194,20 +11596,25 @@ class SingleCell:
 
         # Check that `num_threads` is a positive integer, -1 or `None`; if
         # `None`, set to `self.num_threads`, and if -1, set to `os.cpu_count()`
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
+
+        # Check that `var_names` are unique for every dataset
+        for dataset in datasets:
+            num_unique = dataset.var_names.n_unique()
+            if num_unique < len(dataset._var):
+                error_message = (
+                    f'var_names contains {len(dataset._var) - num_unique:,} '
+                    f'duplicates{suffix}; deduplicate with '
+                    f'make_var_names_unique()')
+                raise ValueError(error_message)
 
         # Get `QC_column` and `batch_column` from every dataset, if not `None`
-        QC_columns = SingleCell._get_columns(
-            'obs', datasets, QC_column, 'QC_column', pl.Boolean,
-            allow_missing=True)
-        if any(dataset_QC_column is not None and not dataset_QC_column.any()
-               for dataset_QC_column in QC_columns):
-            error_message = f'no cells pass QC{suffix}: QC_column is all-False'
-            raise ValueError(error_message)
+        QC_columns = SingleCell._get_QC_columns(datasets, QC_column)
         batch_columns = SingleCell._get_columns(
             'obs', datasets, batch_column, 'batch_column',
             (pl.String, pl.Enum, pl.Categorical, 'integer'),
-            QC_columns=QC_columns)
+            QC_columns=QC_columns, allow_null=True)
 
         # Check that there are at least 3 cells in each dataset or batch (since
         # LOESS seems to need at least three observations to converge)
@@ -11221,7 +11628,8 @@ class SingleCell:
         if batch_column is not None and any(
                (dataset_batch_column if dataset_QC_column is None else
                 dataset_batch_column.filter(dataset_QC_column))
-               .value_counts()['count'].min() < 3
+               .value_counts(name='_SingleCell_count')
+               ['_SingleCell_count'].min() < 3
                for dataset_batch_column, dataset_QC_column
                in zip(batch_columns, QC_columns)
                if dataset_batch_column is not None):
@@ -11246,8 +11654,9 @@ class SingleCell:
                  .to_frame('gene')
                  .with_columns(_SingleCell_index=pl.int_range(pl.len(),
                                                               dtype=pl.UInt32))
-                 .pipe(lambda df: df.filter(~pl.col.gene.str.contains(
-                     '(?i)' + '|'.join(exclude)))  # case-insensitive
+                 .pipe(lambda df: df.filter(
+                     ~pl.col.gene.cast(pl.String).str.contains(
+                         '(?i)' + '|'.join(exclude)))  # case-insensitive
                      if exclude is not None else df)
                  for dataset in datasets), on='gene', how='inner')
             genes_in_all_datasets = genes_and_indices[0]['gene']
@@ -11273,10 +11682,17 @@ class SingleCell:
                 .to_frame()\
                 .with_columns(_SingleCell_index=pl.int_range(pl.len(),
                                                              dtype=pl.UInt32))\
-                .pipe(lambda df: df.filter(~pl.col.gene.str.contains(
-                    '(?i)' + '|'.join(exclude)))  # case-insensitive
+                .pipe(lambda df: df.filter(
+                    ~pl.col.gene.cast(pl.String).str.contains(
+                        '(?i)' + '|'.join(exclude)))  # case-insensitive
                     if exclude is not None else df)
             genes_in_all_datasets = genes_and_indices['gene']
+            if len(genes_in_all_datasets) == 0:
+                error_message = (
+                    f'no genes remain after applying the '
+                    f'{plural("filter", len(exclude))} specified via the '
+                    f'exclude argument')
+                raise ValueError(error_message)
             # Without `exclude`, every column is kept in order, so no
             # re-indexing is needed
             single_dataset_gene_indices = \
@@ -11328,8 +11744,11 @@ class SingleCell:
                                 partition['_SingleCell_idx'].to_numpy(),
                                 gene_indices))
                     else:
-                        for batch in dataset_batch_column\
-                                .unique(maintain_order=True):
+                        batch_values = (
+                            dataset_batch_column if dataset_QC_column is None
+                            else dataset_batch_column.filter(dataset_QC_column)
+                        ).unique(maintain_order=True)
+                        for batch in batch_values:
                             batches.append((
                                 dataset._X,
                                 (dataset_batch_column.eq_missing(batch)
@@ -11367,8 +11786,8 @@ class SingleCell:
                     batches = ((X, (batch_column.eq_missing(batch) &
                                     QC_columns[0]).to_numpy(),
                                 single_dataset_gene_indices)
-                               for batch in batch_column.unique(
-                                    maintain_order=True))
+                               for batch in batch_column.filter(QC_columns[0])
+                               .unique(maintain_order=True))
                 else:
                     batches = ((X, batch_column.eq_missing(batch).to_numpy(),
                                 single_dataset_gene_indices)
@@ -11381,6 +11800,7 @@ class SingleCell:
         norm_gene_vars = []
         total_nonzero_count = np.zeros(len(genes_in_all_datasets),
                                        dtype=np.uint64)
+        any_variable = np.zeros(len(genes_in_all_datasets), dtype=bool)
         # For CSR, allocate the per-thread sums once and reuse them across
         # batches, rather than reallocating them for every batch
         if any(isinstance(dataset._X, csr_array) for dataset in datasets):
@@ -11437,8 +11857,8 @@ class SingleCell:
                 not_constant = var > 0
                 y = np.log10(var[not_constant])
                 x = np.log10(mean[not_constant])
-                model = loess(x, y, span=span)
                 try:
+                    model = loess(x, y, span=span)
                     model.fit()
                 except ValueError as e:
                     error_message = (
@@ -11489,9 +11909,22 @@ class SingleCell:
                 # genes in `genes_in_all_datasets`
                 if gene_indices is not None:
                     norm_gene_var = norm_gene_var[gene_indices]
-                    nonzero_count = nonzero_count[gene_indices.to_numpy()]
+                    gene_indices_np = gene_indices.to_numpy()
+                    nonzero_count = nonzero_count[gene_indices_np]
+                    not_constant = not_constant[gene_indices_np]
                 norm_gene_vars.append(norm_gene_var)
                 total_nonzero_count += nonzero_count
+                any_variable |= not_constant
+
+        passing = total_nonzero_count >= min_cells
+        if (passing & ~any_variable).any() and \
+                (passing & any_variable).sum() < num_genes:
+            error_message = (
+                'fewer than num_genes genes with non-zero variance are '
+                'present in at least min_cells cells, so zero-variance genes '
+                'would be selected as highly variable; decrease num_genes or '
+                'filter out constant genes')
+            raise ValueError(error_message)
 
         rank = pl.exclude('gene').rank('min', descending=True)
         final_rank = pl.struct(
@@ -11611,10 +12044,26 @@ class SingleCell:
             A new SingleCell dataset with the normalized counts, and
             `uns['normalized']` set to `True`. Or when `inplace=True`, return
             the original dataset with the counts normalized in-place.
+
+        Note:
+            This function will give an incorrect output when run on non-integer
+            floating-point counts, since they will be truncated to integers.
+
+        Note:
+            This function may give an incorrect output if the count matrix
+            contains explicit zeros (i.e. if `(sc.X.data == 0).any()`): this is
+            not checked for, due to speed considerations. In the unlikely event
+            that your dataset contains explicit zeros, remove them by running
+            `sc.X.eliminate_zeros()` (an in-place operation) first.
         """
         # Check that `X` is present
         if self._X is None:
             error_message = 'X is None, so normalizing is not possible'
+            raise ValueError(error_message)
+        if not self._X.has_canonical_format and self._X.has_sorted_indices:
+            error_message = (
+                'X contains duplicate entries; sum them with '
+                'sc.X.sum_duplicates() first')
             raise ValueError(error_message)
 
         # Check that `self` is QCed and not already normalized
@@ -11633,7 +12082,8 @@ class SingleCell:
         if QC_column is not None:
             QC_column = self._get_column(
                 'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=QC_column == 'passed_QC')
+                allow_missing=isinstance(QC_column, str) and
+                              QC_column == 'passed_QC')
             if QC_column is not None and not QC_column.any():
                 error_message = 'no cells pass QC: QC_column is all-False'
                 raise ValueError(error_message)
@@ -11664,7 +12114,8 @@ class SingleCell:
 
         # Check that `num_threads` is a positive integer, -1 or `None`; if
         # `None`, set to `self.num_threads`, and if -1, set to `os.cpu_count()`
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
         X = self._X
         if isinstance(X, csr_array):
             normalize = normalize_csr
@@ -11761,11 +12212,12 @@ class SingleCell:
                     stored
             num_PCs: the number of top principal components to calculate
             subspace_size: the size of the Krylov subspace used by IRLBA when
-                           calculating PCs. Must be greater than or equal to
-                           `num_PCs`, and about twice `num_PCs` is recommended.
-                           `subspace_size` will be automatically clipped to at
-                           most the minimum of the number of cells and the
-                           number of genes.
+                           calculating PCs. Must be greater than `num_PCs` (or
+                           equal to `num_PCs` if `num_PCs` equals
+                           `min(num_cells, num_genes)`), and about twice
+                           `num_PCs` is recommended. `subspace_size` will be
+                           automatically clipped to at most the minimum of the
+                           number of cells and the number of genes.
             tolerance: the relative tolerance (expressed as the ratio of a
                        singular value's residual to the maximum singular value)
                        required to deem a singular value converged. IRLBA will
@@ -11862,15 +12314,15 @@ class SingleCell:
                 f'X is None{suffix}, so finding principal components is not '
                 f'possible')
             raise ValueError(error_message)
+        if any(not dataset._X.has_canonical_format and
+               dataset._X.has_sorted_indices for dataset in datasets):
+            error_message = (
+                f'X contains duplicate entries{suffix}; sum them with '
+                f'sc.X.sum_duplicates() first')
+            raise ValueError(error_message)
 
         # Get `QC_column` and `hvg_column` (if not `None`) from every dataset
-        QC_columns = SingleCell._get_columns(
-            'obs', datasets, QC_column, 'QC_column', pl.Boolean,
-            allow_missing=True)
-        if any(dataset_QC_column is not None and not dataset_QC_column.any()
-               for dataset_QC_column in QC_columns):
-            error_message = f'no cells pass QC{suffix}: QC_column is all-False'
-            raise ValueError(error_message)
+        QC_columns = SingleCell._get_QC_columns(datasets, QC_column)
         hvg_columns = SingleCell._get_columns(
             'var', datasets, hvg_column, 'hvg_column', pl.Boolean,
             custom_error=f'hvg_column {{}} is not a column of var{suffix}; '
@@ -11920,7 +12372,7 @@ class SingleCell:
         check_bounds(chunk_size, 'chunk_size', 1)
 
         # Check that `seed` is an integer
-        check_type(seed, 'seed', int, 'an integer')
+        check_seed(seed)
 
         # Check that `verbose` is Boolean
         check_type(verbose, 'verbose', bool, 'Boolean')
@@ -11928,7 +12380,8 @@ class SingleCell:
         # Check that `num_threads` is a positive integer, -1 or `None`; if
         # `None`, set to `self.num_threads`, and if -1, set to
         # `os.cpu_count()`.
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
 
         # Check that `match_parallel` is Boolean, and `False` unless
         # `num_threads=1`
@@ -12045,8 +12498,17 @@ class SingleCell:
                 f'calculated')
             raise ValueError(error_message)
 
-        # Clip `subspace_size` to `min(num_cells, num_genes)`
-        subspace_size = min(subspace_size, num_cells, num_genes)
+        # Clip `subspace_size` to `min(num_cells, num_genes)` and verify
+        # `subspace_size > num_PCs` unless
+        # `num_PCs == min(num_cells, num_genes)`
+        min_dim = min(num_cells, num_genes)
+        subspace_size = min(subspace_size, min_dim)
+        if subspace_size == num_PCs and num_PCs < min_dim:
+            error_message = (
+                f'subspace_size is {subspace_size:,}, which must be greater '
+                f'than num_PCs ({num_PCs:,}) when num_PCs is less than '
+                f'min(num_cells, num_genes) ({min_dim:,})')
+            raise ValueError(error_message)
 
         # We want to perform SVD on `X`, scaled to zero mean and unit variance.
         # Key ideas:
@@ -12105,8 +12567,9 @@ class SingleCell:
         #    longer give exactly the same PCs, due to differences in
         #    floating-point error.
         # 8. When calculating the scaled variance for each gene, use the CSC
-        #    version of `X` if available, for speed. Clip tiny standard
-        #    deviations (less than 1e-8) to 1e-8, like Seurat.
+        #    version of `X` if available, for speed. Zero out genes with tiny
+        #    standard deviations (less than 1e-8) so constant genes cannot
+        #    amplify floating-point noise.
         # 9. In the parallel code path, all U columns produced by the matvec
         #    are zero-mean by construction (the centering matrix is applied).
         #    Reorthogonalization subtracts a linear combination of previous
@@ -12114,8 +12577,9 @@ class SingleCell:
         #    preserves zero-mean. This invariant enables two optimizations:
         #    (a) the matvec can skip mean-centering and defer it to a fused
         #    pass that also performs reorthogonalization and norm computation;
-        #    (b) the rmatvec can skip mean-centering entirely since its input
-        #    (a U column) is already zero-mean.
+        #    (b) the rmatvec can avoid materializing a centered copy of U[:, j]
+        #    by instead computing `X.T @ U[:, j] - mean(U[:, j]) * col_sums`
+        #    (correcting any residual floating-point drift in `mean(U[:, j])`).
         #    Note: this optimization changes the floating-point result versus
         #    the single-threaded path (which does redundant mean-centering),
         #    but match_parallel=True is not allowed when num_threads > 1, so
@@ -12245,7 +12709,6 @@ class SingleCell:
                   chunk_size_search: int | np.integer | None = None,
                   seed: int | np.integer = 0,
                   overwrite: bool = False,
-                  verbose: bool = False,
                   num_threads: int | np.integer | None = None) -> SingleCell:
         """
         Calculate the `num_neighbors` nearest neighbors of each cell.
@@ -12291,7 +12754,8 @@ class SingleCell:
                        function that takes in this SingleCell dataset and
                        returns a polars Series or 1D NumPy array. Set to `None`
                        to include all cells. Cells failing QC will be ignored
-                       and have their nearest neighbors set to `-1`.
+                       and have their nearest neighbors set to 4,294,967,295
+                       (`UINT32_MAX`) and their distances set to `NaN`.
             PC_key: the key of `obsm` containing the principal components
                     calculated with `pca()`, to use as the input for the
                     nearest-neighbors calculation
@@ -12317,7 +12781,7 @@ class SingleCell:
                           clustering used in the k-nearest neighbors search. To
                           avoid going below 39, we switch to using
                           `num_cells / 100` centroids for small datasets (fewer
-                          than 640,000 cells), since 100 is the midpoint of 39
+                          than 160,000 cells), since 100 is the midpoint of 39
                           and 256 in log space.
             num_clusters_searched: the number of a cell's nearest clusters to
                                    search. Must be between 1 and
@@ -12383,9 +12847,9 @@ class SingleCell:
                                will lead to excessive memory use. Defaults to
                                `min(256, num_cells)`.
             seed: the random seed to use when finding nearest neighbors
-            overwrite: if `True`, overwrite `neighbors_key` if already present
-                       in `obsm`, instead of raising an error
-            verbose: whether to print details of the nearest-neighbor search
+            overwrite: if `True`, overwrite `neighbors_key` and/or
+                       `distances_key` if already present in `obsm`, instead of
+                       raising an error
             num_threads: the number of threads to use when finding nearest
                          neighbors. Set `num_threads=-1` to use all available
                          cores, as determined by
@@ -12420,17 +12884,29 @@ class SingleCell:
             brisc via conda, but you can also do it manually via
             `conda install "libblas=*=*mkl" scipy`.
         """
-        # Check that `neighbors_key` is a string
+        # Check that `neighbors_key` and `distances_key` are distinct strings
         check_type(neighbors_key, 'neighbors_key', str, 'a string')
+        check_type(distances_key, 'distances_key', str, 'a string')
+        if distances_key == neighbors_key:
+            error_message = (
+                f'neighbors_key and distances_key cannot both be '
+                f'{neighbors_key!r}')
+            raise ValueError(error_message)
 
         # Check that `overwrite` is Boolean
         check_type(overwrite, 'overwrite', bool, 'Boolean')
 
-        # Check that `neighbors_key` is not already a key in `obsm`, unless
-        # `overwrite=True`
+        # Check that `neighbors_key` and `distances_key` are not already keys
+        # in `obsm`, unless `overwrite=True`
         if not overwrite and neighbors_key in self._obsm:
             error_message = (
                 f'neighbors_key {neighbors_key!r} is already a key of obsm; '
+                f'did you already run neighbors()? Set overwrite=True to '
+                f'overwrite.')
+            raise ValueError(error_message)
+        if not overwrite and distances_key in self._obsm:
+            error_message = (
+                f'distances_key {distances_key!r} is already a key of obsm; '
                 f'did you already run neighbors()? Set overwrite=True to '
                 f'overwrite.')
             raise ValueError(error_message)
@@ -12439,7 +12915,8 @@ class SingleCell:
         if QC_column is not None:
             QC_column = self._get_column(
                 'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=QC_column == 'passed_QC')
+                allow_missing=isinstance(QC_column, str) and
+                              QC_column == 'passed_QC')
             if QC_column is not None and not QC_column.any():
                 error_message = 'no cells pass QC: QC_column is all-False'
                 raise ValueError(error_message)
@@ -12453,17 +12930,13 @@ class SingleCell:
                     '; did you forget to run pca() before neighbors()?'
             raise ValueError(error_message)
 
-        # Get PCs, and check that they are float32 and C-contiguous
+        # Get PCs and check that they are a 2D float32 NumPy array
         PCs = self._obsm[PC_key]
+        check_type(PCs, f'obsm[{PC_key!r}]', np.ndarray, 'a NumPy array')
         if PCs.dtype != np.float32:
             error_message = \
                 f'obsm[{PC_key!r}].dtype is {PCs.dtype!r}, but must be float32'
             raise TypeError(error_message)
-        if not PCs.flags['C_CONTIGUOUS']:
-            error_message = (
-                f'obsm[{PC_key!r}] is not C-contiguous; make it C-contiguous '
-                f'with pipe_obsm_key({PC_key!r}, np.ascontiguousarray)')
-            raise ValueError(error_message)
 
         # Check that `num_kmeans_iterations` is a positive integer
         check_type(num_kmeans_iterations, 'num_kmeans_iterations', int,
@@ -12504,14 +12977,12 @@ class SingleCell:
                 raise ValueError(error_message)
 
         # Check that `seed` is an integer
-        check_type(seed, 'seed', int, 'an integer')
-
-        # Check that `verbose` is Boolean
-        check_type(verbose, 'verbose', bool, 'Boolean')
+        check_seed(seed)
 
         # Check that `num_threads` is a positive integer, -1 or `None`; if
         # `None`, set to `self.num_threads`, and if -1, set to `os.cpu_count()`
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
 
         # Cap to 64 threads for OpenBLAS to avoid the error "OpenBLAS : Program
         # is Terminated. Because you tried to allocate too many memory
@@ -12527,6 +12998,14 @@ class SingleCell:
             else:
                 indices = np.flatnonzero(QC_column_NumPy)
                 PCs = parallel_subset_2d(PCs, indices, num_threads)
+
+        # Check that `PCs` contains no NaN or infinite values
+        if not np.isfinite(PCs).all():
+            error_message = (
+                f'obsm[{PC_key!r}] contains NaN or infinite values; if you '
+                f'computed {PC_key!r} with pca() using a QC_column, make sure '
+                f'to pass the same QC_column to neighbors()')
+            raise ValueError(error_message)
 
         # Check that there are at least two cells
         num_cells = len(PCs)
@@ -12838,13 +13317,14 @@ class SingleCell:
         if QC_column is not None:
             QC_column = self._get_column(
                 'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=QC_column == 'passed_QC')
+                allow_missing=isinstance(QC_column, str) and
+                              QC_column == 'passed_QC')
             if QC_column is not None and not QC_column.any():
                 error_message = 'no cells pass QC: QC_column is all-False'
                 raise ValueError(error_message)
 
-        # Get the nearest-neighbor indices, and check that they are uint32 and
-        # C-contiguous
+        # Get the nearest-neighbor indices, and check that they are a 2D uint32
+        # NumPy array
         check_type(neighbors_key, 'neighbors_key', str, 'a string')
         if neighbors_key not in self._obsm:
             error_message = \
@@ -12855,17 +13335,13 @@ class SingleCell:
                     'shared_neighbors()?')
             raise ValueError(error_message)
         neighbors = self._obsm[neighbors_key]
+        check_type(neighbors, f'obsm[{neighbors_key!r}]', np.ndarray,
+                   'a NumPy array')
         if neighbors.dtype != np.uint32:
             error_message = (
                 f'obsm[{neighbors_key!r}] must have uint32 data type, but '
                 f'has data type {str(neighbors.dtype)!r}')
             raise TypeError(error_message)
-        if not neighbors.flags['C_CONTIGUOUS']:
-            error_message = (
-                f'obsm[{neighbors_key!r}] is not C-contiguous; make it '
-                f'C-contiguous with '
-                f'pipe_obsm_key({neighbors_key!r}, np.ascontiguousarray)')
-            raise ValueError(error_message)
 
         # Check that `min_shared_neighbors` is less than the number of
         # neighbors
@@ -12881,7 +13357,8 @@ class SingleCell:
 
         # Check that `num_threads` is a positive integer, -1 or `None`; if
         # `None`, set to `self.num_threads`, and if -1, set to `os.cpu_count()`
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
 
         # Subset neighbor indices to QCed cells only, if `QC_column` is not
         # `None`; also map each cell's row index in the new neighbors array to
@@ -12972,10 +13449,10 @@ class SingleCell:
             shared_neighbors_key: the key of `obsp` containing the shared
                                   nearest neighbor graph calculated with
                                   `shared_neighbors()`, to use as the input for
-                                  Leiden clustering. Must be symmetric,
-                                  although this is not checked for, due to
-                                  speed considerations. Diagonals are assumed
-                                  to be 1; the actual values are ignored.
+                                  Leiden clustering. Must be symmetric and
+                                  contain no diagonal entries (self-loops),
+                                  although these are not checked for, due to
+                                  speed considerations.
             neighbors_key: the key of `obsm` containing the nearest neighbors
                            of each cell calculated with `neighbors()`. This is
                            only used to merge disconnected clusters of size
@@ -13018,13 +13495,14 @@ class SingleCell:
         Note:
             This function may give an incorrect output if you specified a
             custom shared nearest-neighbor graph that a) is non-symmetric (i.e.
-            `(shared_neighbors != shared_neighbors_key.T).nnz`, where
+            `(shared_neighbors != shared_neighbors.T).nnz`, where
             `shared_neighbors = sc.obsp[shared_neighbors_key]`, is non-zero),
             b) contains explicit zeros (i.e. if
-            `(shared_neighbors.data == 0).any()`), or c) contains negative
-            values: these are not checked for, due to speed considerations. In
-            the unlikely event that your custom shared nearest-neighbor graph
-            contains explicit zeros, remove them by running
+            `(shared_neighbors.data == 0).any()`), c) contains negative values,
+            or d) contains diagonal entries (self-loops): these are not checked
+            for, due to speed considerations. In the unlikely event that your
+            custom shared nearest-neighbor graph contains explicit zeros,
+            remove them by running
             `sc.obsp[shared_neighbors_key].eliminate_zeros()` (an in-place
             operation) first.
         """
@@ -13042,6 +13520,7 @@ class SingleCell:
                                        'positive numbers')
         num_resolutions = len(resolutions)
         if num_resolutions == 1:
+            resolution = resolutions[0]
             check_bounds(resolution, 'resolution', 0, left_open=True)
             if not overwrite and cluster_column in self._obs:
                 error_message = (
@@ -13052,7 +13531,7 @@ class SingleCell:
         else:
             resolutions = np.array(resolutions, dtype=np.float32)
             for resolution in resolutions:
-                if resolution <= 0:
+                if not resolution > 0:
                     error_message = (
                         f'a resolution is {resolution:,}, but all resolutions '
                         f'must be > 0')
@@ -13099,13 +13578,14 @@ class SingleCell:
         if QC_column is not None:
             QC_column = self._get_column(
                 'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=QC_column == 'passed_QC')
+                allow_missing=isinstance(QC_column, str) and
+                              QC_column == 'passed_QC')
             if QC_column is not None and not QC_column.any():
                 error_message = 'no cells pass QC: QC_column is all-False'
                 raise ValueError(error_message)
 
         # If `min_cluster_size > 1`, get the nearest-neighbor indices, and
-        # check that they are uint32 and C-contiguous. If `min_cluster_size=1`,
+        # check that they are a 2D uint32 NumPy array. If `min_cluster_size=1`,
         # check that `neighbors_key` is not specified (i.e. retains its default
         # value).
         if min_cluster_size > 1:
@@ -13119,17 +13599,13 @@ class SingleCell:
                         'shared_neighbors()?')
                 raise ValueError(error_message)
             neighbors = self._obsm[neighbors_key]
+            check_type(neighbors, f'obsm[{neighbors_key!r}]', np.ndarray,
+                       'a NumPy array')
             if neighbors.dtype != np.uint32:
                 error_message = (
                     f'obsm[{neighbors_key!r}] must have uint32 data type, but '
                     f'has data type {str(neighbors.dtype)!r}')
                 raise TypeError(error_message)
-            if not neighbors.flags['C_CONTIGUOUS']:
-                error_message = (
-                    f'obsm[{neighbors_key!r}] is not C-contiguous; make it '
-                    f'C-contiguous with '
-                    f'pipe_obsm_key({neighbors_key!r}, np.ascontiguousarray)')
-                raise ValueError(error_message)
         else:
             neighbors = np.array([[]], dtype=np.uint32)
             if neighbors_key != 'neighbors':
@@ -13138,38 +13614,30 @@ class SingleCell:
                 raise ValueError(error_message)
 
         # Check that `seed` is an integer
-        check_type(seed, 'seed', int, 'an integer')
+        check_seed(seed)
 
         # Check that `num_threads` is a positive integer, -1 or `None`. If
         # `None`, set to `min(self.num_threads, len(resolutions))`. If -1, set
-        # to `min(os.cpu_count(), len(resolutions))`, but raise an error if the
+        # to `min(max_threads(), len(resolutions))`, but raise an error if the
         # user only specified one resolution. If a positive integer, raise an
         # error if the user specified more threads than resolutions.
         if num_threads is None:
             num_threads = min(self._num_threads, num_resolutions)
+        elif num_threads == -1:
+            if num_resolutions == 1:
+                error_message = (
+                    'only one resolution was specified, so num_threads must '
+                    'be 1 or None, not -1')
+                raise ValueError(error_message)
+            num_threads = min(max_threads(), num_resolutions)
         else:
-            check_type(num_threads, 'num_threads', int,
-                       'a positive integer, -1, or None')
-            if num_threads == -1:
-                if num_resolutions == 1:
-                    error_message = (
-                        'only one resolution was specified, so num_threads '
-                        'must be 1 or None, not -1')
-                    raise ValueError(error_message)
-                num_threads = min(os.cpu_count(), num_resolutions)
-            else:
-                num_threads = int(num_threads)
-                if num_threads <= 0:
-                    error_message = (
-                        f'num_threads is {num_threads:,}, but must be a '
-                        f'positive integer, -1, or None')
-                    raise ValueError(error_message)
-                if num_threads > num_resolutions:
-                    error_message = (
-                        f'num_threads is {num_threads:,}, but cannot be '
-                        f'greater than the number of resolutions specified '
-                        f'({num_resolutions:,})')
-                    raise ValueError(error_message)
+            num_threads = process_num_threads(num_threads, allow_none=True)
+            if num_threads > num_resolutions:
+                error_message = (
+                    f'num_threads is {num_threads:,}, but cannot be greater '
+                    f'than the number of resolutions specified '
+                    f'({num_resolutions:,})')
+                raise ValueError(error_message)
 
         # Check that `verbose` is Boolean, and `False` when running
         # multithreaded
@@ -13182,12 +13650,19 @@ class SingleCell:
         # QC, if `QC_column` is not `None`
         if QC_column is not None:
             QC_column_NumPy = QC_column.to_numpy()
-            if num_threads == 1:
-                neighbors = neighbors[QC_column_NumPy]
-            else:
-                indices = np.flatnonzero(QC_column_NumPy)
-                neighbors = parallel_subset_2d(neighbors, indices, num_threads)
+            if min_cluster_size > 1:
+                if num_threads == 1:
+                    neighbors = neighbors[QC_column_NumPy]
+                else:
+                    indices = np.flatnonzero(QC_column_NumPy)
+                    neighbors = parallel_subset_2d(
+                        neighbors, indices, num_threads)
             snn_graph = snn_graph[ix_symmetric(QC_column_NumPy)]
+            if snn_graph.nnz == 0:
+                error_message = (
+                    f'obsp[{shared_neighbors_key!r}] is an empty graph after '
+                    f'subsetting to cells passing QC')
+                raise ValueError(error_message)
 
         # Perform Leiden clustering
         num_cells = snn_graph.shape[0]
@@ -13367,7 +13842,7 @@ class SingleCell:
                           polars Series, a 1D NumPy array, or a function that
                           takes in this SingleCell dataset and returns a polars
                           Series or 1D NumPy array. Each batch will be treated
-                          as if it were a distinct dataset; this is exactly
+                          as if it were a distinct dataset; this is roughly
                           equivalent to splitting the dataset with
                           `split_by_obs(batch_column)` and then passing each of
                           the resulting datasets to `harmonize()`. Cells where
@@ -13545,25 +14020,19 @@ class SingleCell:
             raise ValueError(error_message)
 
         # Get `QC_column` and `batch_column` from every dataset, if not `None`
-        QC_columns = SingleCell._get_columns(
-            'obs', datasets, QC_column, 'QC_column', pl.Boolean,
-            allow_missing=True)
-        if any(dataset_QC_column is not None and not dataset_QC_column.any()
-               for dataset_QC_column in QC_columns):
-            error_message = f'no cells pass QC{suffix}: QC_column is all-False'
-            raise ValueError(error_message)
+        QC_columns = SingleCell._get_QC_columns(datasets, QC_column)
         QC_columns_NumPy = [QC_col.to_numpy() if QC_col is not None else None
                             for QC_col in QC_columns]
         batch_columns = SingleCell._get_columns(
             'obs', datasets, batch_column, 'batch_column',
             (pl.String, pl.Enum, pl.Categorical, 'integer'),
-            QC_columns=QC_columns)
+            QC_columns=QC_columns, allow_null=True)
 
         # Check that `PC_key` is a key of `obsm` for every dataset
         check_type(PC_key, 'PC_key', str, 'a string')
         if not all(PC_key in dataset._obsm for dataset in datasets):
             error_message = (
-                f'PC_key {PC_key!r} is not a column of obs{suffix}; did you '
+                f'PC_key {PC_key!r} is not a key of obsm{suffix}; did you '
                 f'forget to run pca() before harmonize()?')
             raise ValueError(error_message)
 
@@ -13708,14 +14177,15 @@ class SingleCell:
             raise ValueError(error_message)
 
         # Check that `seed` is an integer
-        check_type(seed, 'seed', int, 'an integer')
+        check_seed(seed)
 
         # Check that `verbose` is Boolean
         check_type(verbose, 'verbose', bool, 'Boolean')
 
         # Check that `num_threads` is a positive integer, -1 or `None`; if
         # `None`, set to `self.num_threads`, and if -1, set to `os.cpu_count()`
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
 
         # Cap to 64 threads for OpenBLAS to avoid the error "OpenBLAS : Program
         # is Terminated. Because you tried to allocate too many memory
@@ -13725,21 +14195,16 @@ class SingleCell:
 
         # Concatenate PCs across datasets; get labels indicating which rows of
         # these concatenated PCs come from each dataset or batch. Check that
-        # the PCs are float32 and C-contiguous and all have the same width.
+        # the PCs are float32 and all have the same width.
         all_PCs = [dataset._obsm[PC_key] for dataset in datasets]
         for PCs in all_PCs:
+            check_type(PCs, f'obsm[{PC_key!r}]', np.ndarray, 'a NumPy array')
             dtype = PCs.dtype
             if dtype != np.float32:
                 error_message = (
                     f'obsm[{PC_key!r}].dtype is {dtype!r}{suffix}, but must '
                     f'be float32')
                 raise TypeError(error_message)
-            if not PCs.flags['C_CONTIGUOUS']:
-                error_message = (
-                    f'obsm[{PC_key!r}].dtype is not C-contiguous{suffix}; '
-                    f'make it C-contiguous with pipe_obsm_key({PC_key!r}, '
-                    f'np.ascontiguousarray)')
-                raise ValueError(error_message)
         width = all_PCs[0].shape[1]
         for PCs in all_PCs[1:]:
             if PCs.shape[1] != width:
@@ -13803,6 +14268,12 @@ class SingleCell:
             batch_labels = concatenate(batch_labels, num_threads=num_threads)
             num_batches = batch_index
         PCs = concatenate(all_PCs, num_threads=num_threads)
+        if not np.isfinite(PCs).all():
+            error_message = (
+                f'obsm[{PC_key!r}] contains NaN or infinite values{suffix}; '
+                f'if you computed {PC_key!r} with pca() using a QC_column, '
+                f'make sure to pass the same QC_column to harmonize()')
+            raise ValueError(error_message)
         num_cells, num_PCs = PCs.shape
 
         # If `num_clusters` is `None`, set it to `num_cells / 30`, rounded to
@@ -13818,14 +14289,14 @@ class SingleCell:
             raise ValueError(error_message)
 
         # If `chunk_size_kmeans` is `None`, set it to `min(4096, num_cells)`.
-        # Otherwise, check that it is less than the total number of cells
-        # across all datasets.
+        # Otherwise, check that it is at most the total number of cells across
+        # all datasets.
         if chunk_size_kmeans is None:
             chunk_size_kmeans = min(4096, num_cells)
-        elif chunk_size_kmeans >= num_cells:
+        elif chunk_size_kmeans > num_cells:
             error_message = (
                 f'chunk_size_kmeans is {chunk_size_kmeans:,}, but must be '
-                f'less than the total number of cells across all datasets '
+                f'at most the total number of cells across all datasets '
                 f'({num_cells:,})')
             raise ValueError(error_message)
 
@@ -13834,15 +14305,15 @@ class SingleCell:
         # `num_cells`. Harmony's per-chunk memory and work are proportional to
         # `num_batches * num_clusters`, so chunks of at least `num_batches`
         # cells keep them below the memory and work of computing `R` itself.
-        # Otherwise, check that it is less than the total number of cells
-        # across all datasets.
+        # Otherwise, check that it is at most the total number of cells across
+        # all datasets.
         if chunk_size_Harmony is None:
             chunk_size_Harmony = min(max(256, (num_batches + 15) // 16 * 16),
                                      num_cells)
-        elif chunk_size_Harmony >= num_cells:
+        elif chunk_size_Harmony > num_cells:
             error_message = (
                 f'chunk_size_Harmony is {chunk_size_Harmony:,}, but must be '
-                f'less than the total number of cells across all datasets '
+                f'at most the total number of cells across all datasets '
                 f'({num_cells:,})')
             raise ValueError(error_message)
 
@@ -13962,7 +14433,6 @@ class SingleCell:
             chunk_size_search: int | np.integer | None = None,
             seed: int | np.integer = 0,
             overwrite: bool = False,
-            verbose: bool = False,
             num_threads: int | np.integer | None = None) -> SingleCell:
         """
         Transfer cell-type labels from another dataset to this one, using the
@@ -13987,7 +14457,10 @@ class SingleCell:
                                        `cell_type_column` is specified, the
                                        same column name will be used for the
                                        column to be added to `self` containing
-                                       the transferred labels.
+                                       the transferred labels. Cells with
+                                       `null` values in
+                                       `original_cell_type_column` will be
+                                       ignored during the label transfer.
             QC_column: an optional Boolean column of `self.obs` indicating
                        which cells passed QC. Can be a column name, a polars
                        expression, a polars Series, a 1D NumPy array, or a
@@ -14067,7 +14540,7 @@ class SingleCell:
                           clustering used in the k-nearest neighbors search. To
                           avoid going below 39, we switch to using
                           `num_other / 100` centroids for small datasets (fewer
-                          than 640,000 cells), since 100 is the midpoint of 39
+                          than 160,000 cells), since 100 is the midpoint of 39
                           and 256 in log space.
             num_clusters_searched: the number of a cell's nearest clusters to
                                    search. Must be between 1 and
@@ -14135,7 +14608,6 @@ class SingleCell:
             overwrite: if `True`, overwrite `cell_type_column` and/or
                        `confidence_column` if already present in this dataset's
                        obs, instead of raising an error
-            verbose: whether to print details of the nearest-neighbor search
             num_threads: the number of threads to use for the nearest-neighbor
                          search and label transfer. Set `num_threads=-1` to use
                          all available cores, as determined by
@@ -14258,34 +14730,51 @@ class SingleCell:
         if QC_column is not None:
             QC_column = self._get_column(
                 'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=QC_column == 'passed_QC')
+                allow_missing=isinstance(QC_column, str) and
+                              QC_column == 'passed_QC')
             if QC_column is not None and not QC_column.any():
                 error_message = 'no cells pass QC: QC_column is all-False'
                 raise ValueError(error_message)
         if other_QC_column is not None:
             other_QC_column = other._get_column(
                 'obs', other_QC_column, 'other_QC_column', pl.Boolean,
-                allow_missing=other_QC_column == 'passed_QC')
+                allow_missing=isinstance(other_QC_column, str) and
+                              other_QC_column == 'passed_QC')
             if other_QC_column is not None and not other_QC_column.any():
                 error_message = \
                     'no cells pass QC: other_QC_column is all-False'
                 raise ValueError(error_message)
 
-        # If `other_QC_column` was specified, filter the cell type labels in
-        # `original_cell_type_column` to cells passing QC
+        # Exclude reference cells with null cell-type labels from the search
+        # and vote
+        if original_cell_type_column.null_count() > 0:
+            non_null_cell_types = original_cell_type_column.is_not_null()
+            if other_QC_column is None:
+                other_QC_column = non_null_cell_types
+            else:
+                other_QC_column = other_QC_column & non_null_cell_types
+            if not other_QC_column.any():
+                error_message = (
+                    f'no cells in other have a non-null '
+                    f'original_cell_type_column '
+                    f'(other[{original_original_cell_type_column!r}])')
+                raise ValueError(error_message)
+
+        # If `other_QC_column` was specified (or nulls were excluded), filter
+        # the cell type labels in `original_cell_type_column`
         if other_QC_column is not None:
             original_cell_type_column = \
                 original_cell_type_column.filter(other_QC_column)
 
         # Check that `original_cell_type_column` has at least two distinct cell
         # types
-        most_common_cell_types = \
-            original_cell_type_column.value_counts(sort=True).to_series()
-        if len(most_common_cell_types) == 1:
+        most_common_cell_types = original_cell_type_column\
+            .value_counts(sort=True, name='_SingleCell_count').to_series()
+        if len(most_common_cell_types) < 2:
             error_message = (
                 f'original_cell_type_column '
                 f'(other[{original_original_cell_type_column!r}]) must have '
-                f'at least two distinct cell types')
+                f'at least two distinct non-null cell types')
             if other_QC_column is not None:
                 error_message += ' after filtering to cells passing QC'
             raise ValueError(error_message)
@@ -14297,8 +14786,8 @@ class SingleCell:
         for dataset, dataset_name in datasets:
             if Harmony_key not in dataset._obsm:
                 error_message = (
-                    f'Harmony_key {Harmony_key!r} is not a column of '
-                    f'{dataset_name}.obs; did you forget to run harmonize() '
+                    f'Harmony_key {Harmony_key!r} is not a key of '
+                    f'{dataset_name}.obsm; did you forget to run harmonize() '
                     f'before label_transfer_from()?')
                 raise ValueError(error_message)
 
@@ -14341,11 +14830,12 @@ class SingleCell:
                 raise ValueError(error_message)
 
         # Check that `seed` is an integer
-        check_type(seed, 'seed', int, 'an integer')
+        check_seed(seed)
 
         # Check that `num_threads` is a positive integer, -1 or `None`; if
         # `None`, set to `self.num_threads`, and if -1, set to `os.cpu_count()`
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
 
         # Cap to 64 threads for OpenBLAS to avoid the error "OpenBLAS : Program
         # is Terminated. Because you tried to allocate too many memory
@@ -14353,59 +14843,60 @@ class SingleCell:
         if num_threads > 64 and brisc_blas() == 'openblas':
             num_threads = 64
 
-        # Check that `verbose` is Boolean
-        check_type(verbose, 'verbose', bool, 'Boolean')
-
         # Get the Harmony embeddings for self and other; check that they are
-        # float32 and C-contiguous and have the same width
-        if QC_column is None:
-            self_Harmony_embeddings = self._obsm[Harmony_key]
-        else:
-            if num_threads == 1:
-                self_Harmony_embeddings = \
-                    self._obsm[Harmony_key][QC_column.to_numpy()]
-            else:
-                indices = np.flatnonzero(QC_column.to_numpy())
-                self_Harmony_embeddings = parallel_subset_2d(
-                    self._obsm[Harmony_key], indices, num_threads)
-        if other_QC_column is None:
-            other_Harmony_embeddings = other._obsm[Harmony_key]
-        else:
-            if num_threads == 1:
-                other_Harmony_embeddings = \
-                    other._obsm[Harmony_key][other_QC_column.to_numpy()]
-            else:
-                indices = np.flatnonzero(other_QC_column.to_numpy())
-                other_Harmony_embeddings = parallel_subset_2d(
-                    other._obsm[Harmony_key], indices, num_threads)
+        # 2D float32 NumPy arrays with the same width before subsetting
+        self_Harmony_embeddings = self._obsm[Harmony_key]
+        other_Harmony_embeddings = other._obsm[Harmony_key]
+        check_type(self_Harmony_embeddings, f'obsm[{Harmony_key!r}]',
+                   np.ndarray, 'a NumPy array')
         if self_Harmony_embeddings.dtype != np.float32:
             error_message = (
                 f'obsm[{Harmony_key!r}].dtype is '
                 f'{self_Harmony_embeddings.dtype!r}, but must be float32')
             raise TypeError(error_message)
-        if not self_Harmony_embeddings.flags['C_CONTIGUOUS']:
-            error_message = (
-                f'obsm[{Harmony_key!r}] is not C-contiguous; make it '
-                f'C-contiguous with '
-                f'pipe_obsm_key({Harmony_key!r}, np.ascontiguousarray)')
-            raise ValueError(error_message)
+        check_type(other_Harmony_embeddings, f'other.obsm[{Harmony_key!r}]',
+                   np.ndarray, 'a NumPy array')
         if other_Harmony_embeddings.dtype != np.float32:
             error_message = (
                 f'other.obsm[{Harmony_key!r}].dtype is '
                 f'{other_Harmony_embeddings.dtype!r}, but must be float32')
             raise TypeError(error_message)
-        if not other_Harmony_embeddings.flags['C_CONTIGUOUS']:
-            error_message = (
-                f'other.obsm[{Harmony_key!r}] is not C-contiguous; make it '
-                f'C-contiguous with '
-                f'pipe_obsm_key({Harmony_key!r}, np.ascontiguousarray)')
-            raise ValueError(error_message)
         num_dimensions = self_Harmony_embeddings.shape[1]
         if other_Harmony_embeddings.shape[1] != num_dimensions:
             error_message = (
                 f"the two datasets' Harmony embeddings have different numbers "
                 f"of columns ({num_dimensions:,} vs "
-                f"{other_Harmony_embeddings.shape[1]:,}")
+                f"{other_Harmony_embeddings.shape[1]:,})")
+            raise ValueError(error_message)
+        if QC_column is not None:
+            if num_threads == 1:
+                self_Harmony_embeddings = \
+                    self_Harmony_embeddings[QC_column.to_numpy()]
+            else:
+                indices = np.flatnonzero(QC_column.to_numpy())
+                self_Harmony_embeddings = parallel_subset_2d(
+                    self_Harmony_embeddings, indices, num_threads)
+        if other_QC_column is not None:
+            if num_threads == 1:
+                other_Harmony_embeddings = \
+                    other_Harmony_embeddings[other_QC_column.to_numpy()]
+            else:
+                indices = np.flatnonzero(other_QC_column.to_numpy())
+                other_Harmony_embeddings = parallel_subset_2d(
+                    other_Harmony_embeddings, indices, num_threads)
+        if not np.isfinite(self_Harmony_embeddings).all():
+            error_message = (
+                f'obsm[{Harmony_key!r}] contains NaN or infinite values; if '
+                f'you computed {Harmony_key!r} with harmonize() using a '
+                f'QC_column, make sure to pass the same QC_column to '
+                f'label_transfer_from()')
+            raise ValueError(error_message)
+        if not np.isfinite(other_Harmony_embeddings).all():
+            error_message = (
+                f'other.obsm[{Harmony_key!r}] contains NaN or infinite '
+                f'values; if you computed {Harmony_key!r} with harmonize() '
+                f'using a QC_column, make sure to pass the same '
+                f'other_QC_column to label_transfer_from()')
             raise ValueError(error_message)
 
         # Get the number of cells in `self` and `other`
@@ -15098,11 +15589,8 @@ class SingleCell:
                             Can only be specified when `filename` is specified.
         """
         # Import matplotlib
-        original_sigint_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
-        try:
+        with ignore_sigint():
             import matplotlib.pyplot as plt
-        finally:
-            signal.signal(signal.SIGINT, original_sigint_handler)
 
         # Get `cells_to_plot_column`, if not `None`
         if cells_to_plot_column is not None:
@@ -15474,10 +15962,10 @@ class SingleCell:
             is_string = isinstance(cell_types, str)
             if cell_type_column.dtype.is_integer():
                 cell_types = to_tuple_checked(cell_types, 'cell_types', int,
-                                              'integers')
+                                              'integers', unique=True)
             else:
                 cell_types = to_tuple_checked(cell_types, 'cell_types', str,
-                                              'strings')
+                                              'strings', unique=True)
             unique_cell_types = cell_type_column.unique().drop_nulls()
             for cell_type in cell_types:
                 if cell_type not in unique_cell_types:
@@ -15501,11 +15989,11 @@ class SingleCell:
             if cell_type_column.dtype.is_integer():
                 excluded_cell_types = to_tuple_checked(
                     excluded_cell_types, 'excluded_cell_types', int,
-                    'integers')
+                    'integers', unique=True)
             else:
                 excluded_cell_types = to_tuple_checked(
                     excluded_cell_types, 'excluded_cell_types', str,
-                    'strings')
+                    'strings', unique=True)
             unique_cell_types = cell_type_column.unique().drop_nulls()
             for cell_type in excluded_cell_types:
                 if cell_type not in unique_cell_types:
@@ -15660,6 +16148,11 @@ class SingleCell:
         if X is None:
             error_message = 'X is None, so marker gene finding is not possible'
             raise ValueError(error_message)
+        if not X.has_canonical_format and X.has_sorted_indices:
+            error_message = (
+                'X contains duplicate entries; sum them with '
+                'sc.X.sum_duplicates() first')
+            raise ValueError(error_message)
 
         # Check that `self` is QCed
         if not self._uns['QCed']:
@@ -15673,7 +16166,8 @@ class SingleCell:
         if QC_column is not None:
             QC_column = self._get_column(
                 'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=QC_column == 'passed_QC')
+                allow_missing=isinstance(QC_column, str) and
+                              QC_column == 'passed_QC')
             if QC_column is not None and not QC_column.any():
                 error_message = 'no cells pass QC: QC_column is all-False'
                 raise ValueError(error_message)
@@ -15684,7 +16178,6 @@ class SingleCell:
             self._get_column('obs', cell_type_column, 'cell_type_column',
                              (pl.String, pl.Enum, pl.Categorical, 'integer'),
                              QC_column=QC_column)
-        cell_type_column_name = cell_type_column.name
 
         # Check that `cell_types` and `excluded_cell_types` are not both
         # specified. If `cell_types` is specified, check it contains only cell
@@ -15698,7 +16191,8 @@ class SingleCell:
 
         # Check that `num_threads` is a positive integer, -1 or `None`; if
         # `None`, set to `self.num_threads`, and if -1, set to `os.cpu_count()`
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
 
         # Check that `min_detection_rate` and `min_fold_change` are numeric and
         # have the correct ranges: 0 < min_detection_rate ≤ 1,
@@ -15716,19 +16210,20 @@ class SingleCell:
 
         # Get the indices of the cells of each cell type, ignoring cells
         # failing QC when `QC_column` is present in `obs`
-        groups = (pl.LazyFrame((cell_type_column,))
+        groups = (pl.LazyFrame({'_SingleCell_cell_type': cell_type_column})
                   .with_columns(
                       _SingleCell_group_indices=pl.int_range(pl.len(),
                                                              dtype=pl.UInt32))
                   if QC_column is None else
-                  pl.LazyFrame((cell_type_column, QC_column))
+                  pl.LazyFrame({'_SingleCell_cell_type': cell_type_column,
+                                '_SingleCell_QC': QC_column})
                   .with_columns(
                       _SingleCell_group_indices=pl.int_range(pl.len(),
                                                              dtype=pl.UInt32))
-                  .filter(QC_column.name))\
-            .group_by(cell_type_column_name, maintain_order=True)\
+                  .filter('_SingleCell_QC'))\
+            .group_by('_SingleCell_cell_type', maintain_order=True)\
             .agg('_SingleCell_group_indices', _SingleCell_num_cells=pl.len())\
-            .sort(cell_type_column_name, nulls_last=True)\
+            .sort('_SingleCell_cell_type', nulls_last=True)\
             .collect()
 
         # Check that `cell_type_column` contains at least two cell types
@@ -15822,7 +16317,7 @@ class SingleCell:
         # If `cell_types` or `excluded_cell_types` is not `None`, filter out
         # the `null` background cell type we introduced earlier, if present
         if (cell_types is not None or excluded_cell_types is not None) and \
-                 groups[cell_type_column_name][-1] is None:
+                 groups['_SingleCell_cell_type'][-1] is None:
             groups = groups[:-1]
             is_pareto = is_pareto[:-1]
             detection_rate = detection_rate[:-1]
@@ -15831,7 +16326,7 @@ class SingleCell:
 
         # Return a DataFrame of the selected marker genes, or all genes if
         # `all_genes=True`
-        cell_types = groups[cell_type_column_name].rename('cell_type')
+        cell_types = groups['_SingleCell_cell_type'].rename('cell_type')
         genes = self._var[:, 0].rename('gene')
         if all_genes:
             cell_types = pl.select(pl.lit(cell_types).repeat_by(num_genes))\
@@ -15983,16 +16478,14 @@ class SingleCell:
                             only expressed in the cell type where it is a
                             marker). Can be any valid Matplotlib color, like a
                             hex string (e.g. `'#FF0000'`), a named color (e.g.
-                            'red'), a 3- or 4-element RGB/RGBA tuple of
-                            integers 0-255 or floats 0-1, or a single float 0-1
-                            for grayscale.
+                            'red'), a 3- or 4-element RGB/RGBA tuple of floats
+                            0-1, or a single float 0-1 for grayscale.
             NaN_color: when `color='fold_change'`, the color used to plot NaN
                        log-fold changes (i.e. where a gene is not expressed in
                        any cell type). Can be any valid Matplotlib color, like
                        a hex string (e.g. `'#FF0000'`), a named color (e.g.
-                       'red'), a 3- or 4-element RGB/RGBA tuple of integers
-                       0-255 or floats 0-1, or a single float 0-1 for
-                       grayscale.
+                       'red'), a 3- or 4-element RGB/RGBA tuple of floats 0-1,
+                       or a single float 0-1 for grayscale.
             colorbar: whether to add a colorbar
             colorbar_kwargs: a dictionary of keyword arguments to be passed to
                              [`fig.colorbar()`](https://matplotlib.org/stable/api/_as_gen/matplotlib.figure.Figure.colorbar.html),
@@ -16131,13 +16624,15 @@ class SingleCell:
             error_message = \
                 'X is None, so marker gene plotting is not possible'
             raise ValueError(error_message)
+        if not X.has_canonical_format and X.has_sorted_indices:
+            error_message = (
+                'X contains duplicate entries; sum them with '
+                'sc.X.sum_duplicates() first')
+            raise ValueError(error_message)
 
         # Import matplotlib
-        original_sigint_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
-        try:
+        with ignore_sigint():
             import matplotlib.pyplot as plt
-        finally:
-            signal.signal(signal.SIGINT, original_sigint_handler)
 
         # Check that `self` is QCed
         if not self._uns['QCed']:
@@ -16168,6 +16663,15 @@ class SingleCell:
                 raise ValueError(error_message)
         if var_names.dtype != pl.String:
             genes = genes.cast(var_names.dtype)
+        matching_var_names = var_names.filter(is_in(var_names, genes))
+        if len(matching_var_names) > len(genes):
+            duplicate_gene = matching_var_names.filter(
+                matching_var_names.is_duplicated())[0]
+            error_message = (
+                f'var_names contains duplicate entries for '
+                f'{duplicate_gene!r}; deduplicate with '
+                f'make_var_names_unique()')
+            raise ValueError(error_message)
 
         # Get `cells_to_plot_column`, if not `None`
         if cells_to_plot_column is not None:
@@ -16195,7 +16699,6 @@ class SingleCell:
             self._get_column('obs', cell_type_column, 'cell_type_column',
                              (pl.String, pl.Enum, pl.Categorical, 'integer'),
                              QC_column=cells_to_plot_column)
-        cell_type_column_name = cell_type_column.name
 
         # Check that `cell_types` and `excluded_cell_types` are not both
         # specified. If `cell_types` is specified, check it contains only cell
@@ -16251,14 +16754,13 @@ class SingleCell:
         # are Matplotlib colors, and convert them to hex. Otherwise, check that
         # they have their default values, since they are unused.
         if color == 'fold_change':
-            if not plt.matplotlib.colors.is_color_like(infinity_color):
-                error_message = \
-                    'infinity_color is not a valid Matplotlib color'
-                raise ValueError(error_message)
+            for value, value_name in ((infinity_color, 'infinity_color'),
+                                      (NaN_color, 'NaN_color')):
+                if not plt.matplotlib.colors.is_color_like(value):
+                    error_message = \
+                        f'{value_name} is not a valid Matplotlib color'
+                    raise ValueError(error_message)
             infinity_color = plt.matplotlib.colors.to_hex(infinity_color)
-            if not plt.matplotlib.colors.is_color_like(NaN_color):
-                error_message = 'NaN_color is not a valid Matplotlib color'
-                raise ValueError(error_message)
             NaN_color = plt.matplotlib.colors.to_hex(NaN_color)
         else:
             if not isinstance(infinity_color, str) or \
@@ -16319,24 +16821,27 @@ class SingleCell:
 
         # Check that `num_threads` is a positive integer, -1 or `None`; if
         # `None`, set to `self.num_threads`, and if -1, set to `os.cpu_count()`
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
 
         # Get the indices of the cells of each cell type, ignoring cells
         # failing QC when `QC_column` is present in `obs`. Also get the number
         # of cells of each type.
-        groups = (pl.LazyFrame((cell_type_column,))
+        groups = (pl.LazyFrame({'_SingleCell_cell_type': cell_type_column})
                   .with_columns(
                       _SingleCell_group_indices=pl.int_range(pl.len(),
                                                              dtype=pl.UInt32))
                   if cells_to_plot_column is None else
-                  pl.LazyFrame((cell_type_column, cells_to_plot_column))
+                  pl.LazyFrame({'_SingleCell_cell_type': cell_type_column,
+                                '_SingleCell_cells_to_plot':
+                                cells_to_plot_column})
                   .with_columns(
                       _SingleCell_group_indices=pl.int_range(pl.len(),
                                                              dtype=pl.UInt32))
-                  .filter(cells_to_plot_column.name))\
-            .group_by(cell_type_column_name, maintain_order=True)\
+                  .filter('_SingleCell_cells_to_plot'))\
+            .group_by('_SingleCell_cell_type', maintain_order=True)\
             .agg('_SingleCell_group_indices', _SingleCell_num_cells=pl.len())\
-            .sort(cell_type_column_name, nulls_last=True)\
+            .sort('_SingleCell_cell_type', nulls_last=True)\
             .collect()
 
         # Check that `cell_type_column` contains at least two cell types
@@ -16357,7 +16862,7 @@ class SingleCell:
         # `alphabetical_cell_types` and `cell_type_column` is Enum or
         # Categorical. Keep the `null` background cell type (if any) last.
         if cell_types is not None:
-            present_cell_types = groups[cell_type_column_name]
+            present_cell_types = groups['_SingleCell_cell_type']
             for cell_type in cell_types:
                 if cell_type not in present_cell_types:
                     error_message = (
@@ -16375,9 +16880,9 @@ class SingleCell:
                     cell_type_column.dtype == pl.Enum or
                     cell_type_column.dtype == pl.Categorical):
                 groups = groups\
-                    .cast({cell_type_column_name: pl.String})\
-                    .sort(cell_type_column_name, nulls_last=True)
-            cell_types = groups[cell_type_column_name]
+                    .cast({'_SingleCell_cell_type': pl.String})\
+                    .sort('_SingleCell_cell_type', nulls_last=True)
+            cell_types = groups['_SingleCell_cell_type']
 
         # Get a cell-type-by-gene matrix of the number of cells of each type
         # with non-zero expression of each gene in `genes`, i.e. the gene's
@@ -16494,7 +16999,7 @@ class SingleCell:
 
         # If `cell_types` or `excluded_cell_types` were specified and we
         # introduced a `null` background cell type as a result, remove it now
-        if groups[cell_type_column_name][-1] is None:
+        if groups['_SingleCell_cell_type'][-1] is None:
             detection_rate = detection_rate[:-1]
             if color == 'fold_change':
                 fold_change = fold_change[:-1]
@@ -16773,9 +17278,9 @@ class SingleCell:
                                  of cells `i` and `j`, the scaled distance
                                  between `i` and `j` is its squared Euclidean
                                  distance, divided by `i`'s average Euclidean
-                                 distance to its 3rd, 4th, and 5th nearest
+                                 distance to its 4th, 5th, and 6th nearest
                                  neighbors, divided by `j`'s average Euclidean
-                                 distance to its 3rd, 4th, and 5th nearest
+                                 distance to its 4th, 5th, and 6th nearest
                                  neighbors. Must be a non-negative integer.
                                  Defaults to 10, instead of PaCMAP's original
                                  default of 50. `neighbors_key` and
@@ -16859,12 +17364,14 @@ class SingleCell:
         if QC_column is not None:
             QC_column = self._get_column(
                 'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=QC_column == 'passed_QC')
+                allow_missing=isinstance(QC_column, str) and
+                              QC_column == 'passed_QC')
             if QC_column is not None and not QC_column.any():
                 error_message = 'no cells pass QC: QC_column is all-False'
                 raise ValueError(error_message)
 
-        # Get PCs, and check that they are float32 and C-contiguous
+        # Get PCs, and check that they are a 2D float32 NumPy array with at
+        # least 2 columns
         check_type(PC_key, 'PC_key', str, 'a string')
         if PC_key not in self._obsm:
             error_message = f'PC_key {PC_key!r} is not a key of obsm'
@@ -16874,19 +17381,20 @@ class SingleCell:
                     'before pacmap()?')
             raise ValueError(error_message)
         PCs = self._obsm[PC_key]
+        check_type(PCs, f'obsm[{PC_key!r}]', np.ndarray, 'a NumPy array')
+        if PCs.shape[1] < 2:
+            error_message = (
+                f'obsm[{PC_key!r}] must have at least 2 columns, but has '
+                f'{PCs.shape[1]:,}')
+            raise ValueError(error_message)
         if PCs.dtype != np.float32:
             error_message = \
                 f'obsm[{PC_key!r}].dtype is {PCs.dtype!r}, but must be float32'
             raise TypeError(error_message)
-        if not PCs.flags['C_CONTIGUOUS']:
-            error_message = (
-                f'obsm[{PC_key!r}] is not C-contiguous; make it C-contiguous '
-                f'with pipe_obsm_key({PC_key!r}, np.ascontiguousarray)')
-            raise ValueError(error_message)
 
         # Get the nearest-neighbor indices and distances, and check that they
-        # are uint32 and float32, respectively, C-contiguous, and have the same
-        # width
+        # are 2D uint32 and float32 NumPy arrays, respectively, and have the
+        # same width
         check_type(neighbors_key, 'neighbors_key', str, 'a string')
         if neighbors_key not in self._obsm:
             error_message = \
@@ -16896,17 +17404,13 @@ class SingleCell:
                     '; did you forget to run neighbors() before pacmap()?')
             raise ValueError(error_message)
         neighbors = self._obsm[neighbors_key]
+        check_type(neighbors, f'obsm[{neighbors_key!r}]', np.ndarray,
+                   'a NumPy array')
         if neighbors.dtype != np.uint32:
             error_message = (
                 f'obsm[{neighbors_key!r}] must have uint32 data type, but '
                 f'has data type {str(neighbors.dtype)!r}')
             raise TypeError(error_message)
-        if not neighbors.flags['C_CONTIGUOUS']:
-            error_message = (
-                f'obsm[{neighbors_key!r}] is not C-contiguous; make it '
-                f'C-contiguous with '
-                f'pipe_obsm_key({neighbors_key!r}, np.ascontiguousarray)')
-            raise ValueError(error_message)
         check_type(distances_key, 'distances_key', str, 'a string')
         if distances_key not in self._obsm:
             error_message = \
@@ -16916,17 +17420,13 @@ class SingleCell:
                     '; did you forget to run neighbors() before pacmap()?')
             raise ValueError(error_message)
         distances = self._obsm[distances_key]
+        check_type(distances, f'obsm[{distances_key!r}]', np.ndarray,
+                   'a NumPy array')
         if distances.dtype != np.float32:
             error_message = (
                 f'obsm[{distances_key!r}] must have float32 data type, but '
                 f'has data type {str(distances.dtype)!r}')
             raise TypeError(error_message)
-        if not distances.flags['C_CONTIGUOUS']:
-            error_message = (
-                f'obsm[{distances_key!r}] is not C-contiguous; make it '
-                f'C-contiguous with '
-                f'pipe_obsm_key({distances_key!r}, np.ascontiguousarray)')
-            raise ValueError(error_message)
         if neighbors.shape[1] != distances.shape[1]:
             error_message = (
                 f'obsm[{neighbors_key!r}] and obsm[{distances_key!r}] have '
@@ -16970,11 +17470,12 @@ class SingleCell:
         check_bounds(learning_rate, 'learning_rate', 0, left_open=True)
 
         # Check that `seed` is an integer
-        check_type(seed, 'seed', int, 'an integer')
+        check_seed(seed)
 
         # Check that `num_threads` is a positive integer, -1 or `None`; if
         # `None`, set to `self.num_threads`, and if -1, set to `os.cpu_count()`
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
 
         # Check that `match_parallel` is Boolean, and `False` unless
         # `num_threads=1`
@@ -17060,7 +17561,7 @@ class SingleCell:
                 f'must be less than the number of cells ({num_cells:,})')
             raise ValueError(error_message)
 
-        # Check that `neighbors` and `distances` contain at most
+        # Check that `neighbors` and `distances` contain at least
         # `num_total_neighbors` nearest neighbors
         if num_total_neighbors > neighbors.shape[1]:
             error_message = (
@@ -17075,6 +17576,20 @@ class SingleCell:
                 f'({num_extra_neighbors:,}) is {num_total_neighbors:,}, but '
                 f'obsm[{distances_key!r}] has only {distances.shape[1]} '
                 f'columns')
+            raise ValueError(error_message)
+
+        # Check that `PCs` and `distances` contain no NaN or infinite values
+        if not np.isfinite(PCs).all():
+            error_message = (
+                f'obsm[{PC_key!r}] contains NaN or infinite values; if you '
+                f'computed {PC_key!r} with pca() using a QC_column, make sure '
+                f'to pass the same QC_column to pacmap()')
+            raise ValueError(error_message)
+        if not np.isfinite(distances).all():
+            error_message = (
+                f'obsm[{distances_key!r}] contains NaN or infinite values; if '
+                f'you computed {distances_key!r} with neighbors() using a '
+                f'QC_column, make sure to pass the same QC_column to pacmap()')
             raise ValueError(error_message)
 
         # Run PaCMAP
@@ -17180,9 +17695,9 @@ class SingleCell:
                                  of cells `i` and `j`, the scaled distance
                                  between `i` and `j` is its squared Euclidean
                                  distance, divided by `i`'s average Euclidean
-                                 distance to its 3rd, 4th, and 5th nearest
+                                 distance to its 4th, 5th, and 6th nearest
                                  neighbors, divided by `j`'s average Euclidean
-                                 distance to its 3rd, 4th, and 5th nearest
+                                 distance to its 4th, 5th, and 6th nearest
                                  neighbors. Must be a non-negative integer.
                                  Defaults to 10, instead of LocalMAP's original
                                  default of 50. `neighbors_key` and
@@ -17273,12 +17788,14 @@ class SingleCell:
         if QC_column is not None:
             QC_column = self._get_column(
                 'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=QC_column == 'passed_QC')
+                allow_missing=isinstance(QC_column, str) and
+                              QC_column == 'passed_QC')
             if QC_column is not None and not QC_column.any():
                 error_message = 'no cells pass QC: QC_column is all-False'
                 raise ValueError(error_message)
 
-        # Get PCs, and check that they are float32 and C-contiguous
+        # Get PCs, and check that they are a 2D float32 NumPy array with at
+        # least 2 columns
         check_type(PC_key, 'PC_key', str, 'a string')
         if PC_key not in self._obsm:
             error_message = f'PC_key {PC_key!r} is not a key of obsm'
@@ -17288,19 +17805,20 @@ class SingleCell:
                     'before localmap()?')
             raise ValueError(error_message)
         PCs = self._obsm[PC_key]
+        check_type(PCs, f'obsm[{PC_key!r}]', np.ndarray, 'a NumPy array')
+        if PCs.shape[1] < 2:
+            error_message = (
+                f'obsm[{PC_key!r}] must have at least 2 columns, but has '
+                f'{PCs.shape[1]:,}')
+            raise ValueError(error_message)
         if PCs.dtype != np.float32:
             error_message = \
                 f'obsm[{PC_key!r}].dtype is {PCs.dtype!r}, but must be float32'
             raise TypeError(error_message)
-        if not PCs.flags['C_CONTIGUOUS']:
-            error_message = (
-                f'obsm[{PC_key!r}] is not C-contiguous; make it C-contiguous '
-                f'with pipe_obsm_key({PC_key!r}, np.ascontiguousarray)')
-            raise ValueError(error_message)
 
         # Get the nearest-neighbor indices and distances, and check that they
-        # are uint32 and float32, respectively, C-contiguous, and have the same
-        # width
+        # are 2D uint32 and float32 NumPy arrays, respectively, and have the
+        # same width
         check_type(neighbors_key, 'neighbors_key', str, 'a string')
         if neighbors_key not in self._obsm:
             error_message = \
@@ -17310,17 +17828,13 @@ class SingleCell:
                     '; did you forget to run neighbors() before localmap()?')
             raise ValueError(error_message)
         neighbors = self._obsm[neighbors_key]
+        check_type(neighbors, f'obsm[{neighbors_key!r}]', np.ndarray,
+                   'a NumPy array')
         if neighbors.dtype != np.uint32:
             error_message = (
                 f'obsm[{neighbors_key!r}] must have uint32 data type, but '
                 f'has data type {str(neighbors.dtype)!r}')
             raise TypeError(error_message)
-        if not neighbors.flags['C_CONTIGUOUS']:
-            error_message = (
-                f'obsm[{neighbors_key!r}] is not C-contiguous; make it '
-                f'C-contiguous with '
-                f'pipe_obsm_key({neighbors_key!r}, np.ascontiguousarray)')
-            raise ValueError(error_message)
         check_type(distances_key, 'distances_key', str, 'a string')
         if distances_key not in self._obsm:
             error_message = \
@@ -17330,17 +17844,13 @@ class SingleCell:
                     '; did you forget to run neighbors() before localmap()?')
             raise ValueError(error_message)
         distances = self._obsm[distances_key]
+        check_type(distances, f'obsm[{distances_key!r}]', np.ndarray,
+                   'a NumPy array')
         if distances.dtype != np.float32:
             error_message = (
                 f'obsm[{distances_key!r}] must have float32 data type, but '
                 f'has data type {str(distances.dtype)!r}')
             raise TypeError(error_message)
-        if not distances.flags['C_CONTIGUOUS']:
-            error_message = (
-                f'obsm[{distances_key!r}] is not C-contiguous; make it '
-                f'C-contiguous with '
-                f'pipe_obsm_key({distances_key!r}, np.ascontiguousarray)')
-            raise ValueError(error_message)
         if neighbors.shape[1] != distances.shape[1]:
             error_message = (
                 f'obsm[{neighbors_key!r}] and obsm[{distances_key!r}] have '
@@ -17389,11 +17899,12 @@ class SingleCell:
                      left_open=True)
 
         # Check that `seed` is an integer
-        check_type(seed, 'seed', int, 'an integer')
+        check_seed(seed)
 
         # Check that `num_threads` is a positive integer, -1 or `None`; if
         # `None`, set to `self.num_threads`, and if -1, set to `os.cpu_count()`
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
 
         # Check that `match_parallel` is Boolean, and `False` unless
         # `num_threads=1`
@@ -17479,7 +17990,7 @@ class SingleCell:
                 f'must be less than the number of cells ({num_cells:,})')
             raise ValueError(error_message)
 
-        # Check that `neighbors` and `distances` contain at most
+        # Check that `neighbors` and `distances` contain at least
         # `num_total_neighbors` nearest neighbors
         if num_total_neighbors > neighbors.shape[1]:
             error_message = (
@@ -17494,6 +18005,21 @@ class SingleCell:
                 f'({num_extra_neighbors:,}) is {num_total_neighbors:,}, but '
                 f'obsm[{distances_key!r}] has only {distances.shape[1]} '
                 f'columns')
+            raise ValueError(error_message)
+
+        # Check that `PCs` and `distances` contain no NaN or infinite values
+        if not np.isfinite(PCs).all():
+            error_message = (
+                f'obsm[{PC_key!r}] contains NaN or infinite values; if you '
+                f'computed {PC_key!r} with pca() using a QC_column, make sure '
+                f'to pass the same QC_column to localmap()')
+            raise ValueError(error_message)
+        if not np.isfinite(distances).all():
+            error_message = (
+                f'obsm[{distances_key!r}] contains NaN or infinite values; if '
+                f'you computed {distances_key!r} with neighbors() using a '
+                f'QC_column, make sure to pass the same QC_column to '
+                f'localmap()')
             raise ValueError(error_message)
 
         # Run LocalMAP
@@ -17629,7 +18155,8 @@ class SingleCell:
         if QC_column is not None:
             QC_column = self._get_column(
                 'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=QC_column == 'passed_QC')
+                allow_missing=isinstance(QC_column, str) and
+                              QC_column == 'passed_QC')
             if QC_column is not None and not QC_column.any():
                 error_message = 'no cells pass QC: QC_column is all-False'
                 raise ValueError(error_message)
@@ -17644,15 +18171,11 @@ class SingleCell:
                     'before umap()?')
             raise ValueError(error_message)
         PCs = self._obsm[PC_key]
+        check_type(PCs, f'obsm[{PC_key!r}]', np.ndarray, 'a NumPy array')
         if PCs.dtype != np.float32:
             error_message = \
                 f'obsm[{PC_key!r}].dtype is {PCs.dtype!r}, but must be float32'
             raise TypeError(error_message)
-        if not PCs.flags['C_CONTIGUOUS']:
-            error_message = (
-                f'obsm[{PC_key!r}] is not C-contiguous; make it C-contiguous '
-                f'with pipe_obsm_key({PC_key!r}, np.ascontiguousarray)')
-            raise ValueError(error_message)
 
         # Check that `neighbors_key` is a string, and get nearest-neighbor
         # indices
@@ -17666,17 +18189,13 @@ class SingleCell:
                     'umap()?')
             raise ValueError(error_message)
         neighbors = self._obsm[neighbors_key]
+        check_type(neighbors, f'obsm[{neighbors_key!r}]', np.ndarray,
+                   'a NumPy array')
         if neighbors.dtype != np.uint32:
             error_message = (
                 f'obsm[{neighbors_key!r}] must have uint32 data type, but '
                 f'has data type {str(neighbors.dtype)!r}')
             raise TypeError(error_message)
-        if not neighbors.flags['C_CONTIGUOUS']:
-            error_message = (
-                f'obsm[{neighbors_key!r}] is not C-contiguous; make it '
-                f'C-contiguous with '
-                f'pipe_obsm_key({neighbors_key!r}, np.ascontiguousarray)')
-            raise ValueError(error_message)
 
         # Check that `distances_key` is a string, and get nearest-neighbor
         # distances
@@ -17690,17 +18209,13 @@ class SingleCell:
                     'umap()?')
             raise ValueError(error_message)
         distances = self._obsm[distances_key]
+        check_type(distances, f'obsm[{distances_key!r}]', np.ndarray,
+                   'a NumPy array')
         if distances.dtype != np.float32:
             error_message = (
                 f'obsm[{distances_key!r}] must have float32 data type, but '
                 f'has data type {str(distances.dtype)!r}')
             raise TypeError(error_message)
-        if not distances.flags['C_CONTIGUOUS']:
-            error_message = (
-                f'obsm[{distances_key!r}] is not C-contiguous; make it '
-                f'C-contiguous with '
-                f'pipe_obsm_key({distances_key!r}, np.ascontiguousarray)')
-            raise ValueError(error_message)
         if neighbors.shape[1] != distances.shape[1]:
             error_message = (
                 f'obsm[{neighbors_key!r}] and obsm[{distances_key!r}] have '
@@ -17751,8 +18266,9 @@ class SingleCell:
                        'a non-negative number')
             check_bounds(min_dist, 'min_dist', 0)
 
-        # Check that `hogwild` is Boolean
+        # Check that `hogwild` is Boolean and `seed` is a valid integer
         check_type(hogwild, 'hogwild', bool, 'Boolean')
+        check_seed(seed, allow_negative=False)
 
         # Check that `num_threads` is valid. When `hogwild=False`,
         # `num_threads` cannot be specified and defaults to 1. When
@@ -17774,7 +18290,8 @@ class SingleCell:
                 raise ValueError(error_message)
             num_threads = self._num_threads
         else:
-            num_threads = self._process_num_threads(num_threads)
+            num_threads = process_num_threads(
+                num_threads, default=self._num_threads)
             if num_threads == 1:
                 error_message = \
                     'num_threads must be greater than 1 when hogwild=True'
@@ -17788,12 +18305,47 @@ class SingleCell:
             neighbors = neighbors[QC_column_NumPy]
             distances = distances[QC_column_NumPy]
 
+        # Check that `PCs` and `distances` contain no NaN or infinite values
+        if not np.isfinite(PCs).all():
+            error_message = (
+                f'obsm[{PC_key!r}] contains NaN or infinite values; if you '
+                f'computed {PC_key!r} with pca() using a QC_column, make sure '
+                f'to pass the same QC_column to umap()')
+            raise ValueError(error_message)
+        if not np.isfinite(distances).all():
+            error_message = (
+                f'obsm[{distances_key!r}] contains NaN or infinite values; if '
+                f'you computed {distances_key!r} with neighbors() using a '
+                f'QC_column, make sure to pass the same QC_column to umap()')
+            raise ValueError(error_message)
+
         # Check that there are at least 4 cells (for `eigsh(k=3)` below)
         num_cells = len(PCs)
         if num_cells < 4:
             error_message = (
                 f'there are fewer than 4 cells, so the embedding cannot be '
                 f'calculated')
+            raise ValueError(error_message)
+
+        # Check that all nearest-neighbor indices are in [0, num_cells) and
+        # no cell is its own neighbor
+        if neighbors.size > 0 and neighbors.max() >= num_cells:
+            error_message = (
+                f'some nearest-neighbor indices in obsm[{neighbors_key!r}] '
+                f'are ≥ the total number of cells, {num_cells:,}. This may '
+                f'happen if you subset this SingleCell dataset between '
+                f'neighbors() and umap() or used a different QC_column; if '
+                f'so, make sure to run neighbors() after subsetting with the '
+                f'same QC_column.')
+            raise ValueError(error_message)
+        if np.any(neighbors == np.arange(num_cells, dtype=np.uint32)[:, None]):
+            error_message = (
+                f'some nearest-neighbor indices in obsm[{neighbors_key!r}] '
+                f'indicate that a cell is its own neighbor, i.e. '
+                f'obsm[{neighbors_key!r}][i, j] == i for some i and j. This '
+                f'may happen if you created obsm[{neighbors_key!r}] manually '
+                f'rather than following the recommended approach of running '
+                f'neighbors().')
             raise ValueError(error_message)
 
         # If `a` and `b` are `None`, select them based on `spread` and
@@ -17830,7 +18382,7 @@ class SingleCell:
                    graph.data.max() / num_pruning_iterations] = 0
         graph.eliminate_zeros()
 
-        def spectral_layout(data, graph, random_state):
+        def spectral_layout(data, graph, rng):
             from scipy.linalg import eigh
             from scipy.sparse.csgraph import connected_components
             from scipy.sparse.linalg import eigsh
@@ -17880,14 +18432,13 @@ class SingleCell:
                     data_range = distances[distances > 0].min() / 2
                     if component_graph.shape[0] < 4:
                         result[component_labels == label] = \
-                            random_state.uniform(
+                            rng.uniform(
                                 low=-data_range, high=data_range,
                                 size=(component_graph.shape[0], 2)) + \
                                      meta_embedding[label]
                     else:
                         component_embedding = spectral_layout(
-                            data=None, graph=component_graph,
-                            random_state=random_state)
+                            data=None, graph=component_graph, rng=rng)
                         expansion = \
                             data_range / np.abs(component_embedding).max()
                         component_embedding *= expansion
@@ -17916,7 +18467,7 @@ class SingleCell:
             return np.ascontiguousarray(eigenvectors[:, [1, 0]])
 
         embedding = spectral_layout(
-            PCs, graph, random_state=np.random.RandomState(seed))
+            PCs, graph, rng=np.random.default_rng(seed))
 
         # Optimize the embedding via stochastic gradient descent, in parallel
         # without locks if `hogwild=True`
@@ -18009,7 +18560,7 @@ class SingleCell:
                                   Series, a 1D NumPy array, or a function that
                                   takes in this SingleCell dataset and returns
                                   a polars Series or 1D NumPy array. Set to
-                                  `None` to plot all cells passing QC.
+                                  `None` to plot all cells.
             ax: the Matplotlib axes to save the plot onto; if `None`, create a
                 new figure with Matpotlib's constrained layout and plot onto it
             figure_kwargs: a dictionary of keyword arguments to be passed to
@@ -18065,7 +18616,8 @@ class SingleCell:
                       `color_column` is continous, or the colors from a
                       maximally perceptually distinct colormap if
                       `color_column` is discrete (with colors assigned in
-                      decreasing order of frequency). Cannot be specified if
+                      natural sort order, or in decreasing order of frequency
+                      if `sort_by_frequency=True`). Cannot be specified if
                       `color_column` is `None`.
             lightness_range: a two-element tuple with the lightness range of
                              colors to generate, or `None` to take the full
@@ -18087,8 +18639,8 @@ class SingleCell:
             first_color: the first color of the palette. Can be any valid
                          Matplotlib color, like a hex string (e.g.
                          `'#FF0000'`), a named color (e.g. 'red'), a 3- or
-                         4-element RGB/RGBA tuple of integers 0-255 or floats
-                         0-1, or a single float 0-1 for grayscale.
+                         4-element RGB/RGBA tuple of floats 0-1, or a single
+                         float 0-1 for grayscale.
             stride: as an optimization, consider only RGB colors where R, G,
                     and B are all multiples of this value. Must be a small
                     divisor of 255: 1, 3, 5, 15, or 17. Set to 1 for the best
@@ -18101,9 +18653,8 @@ class SingleCell:
                            values of `color_column` that are not in the
                            dictionary. Can be any valid Matplotlib color, like
                            a hex string (e.g. `'#FF0000'`), a named color (e.g.
-                           'red'), a 3- or 4-element RGB/RGBA tuple of integers
-                           0-255 or floats 0-1, or a single float 0-1 for
-                           grayscale.
+                           'red'), a 3- or 4-element RGB/RGBA tuple of floats
+                           0-1, or a single float 0-1 for grayscale.
             scatter_kwargs: a dictionary of keyword arguments to be passed to
                             [`ax.scatter()`](https://matplotlib.org/stable/api/_as_gen/matplotlib.axes.Axes.scatter.html),
                             such as:
@@ -18339,7 +18890,7 @@ class SingleCell:
                                   Series, a 1D NumPy array, or a function that
                                   takes in this SingleCell dataset and returns
                                   a polars Series or 1D NumPy array. Set to
-                                  `None` to plot all cells passing QC.
+                                  `None` to plot all cells.
             ax: the Matplotlib axes to save the plot onto; if `None`, create a
                 new figure with Matpotlib's constrained layout and plot onto it
             figure_kwargs: a dictionary of keyword arguments to be passed to
@@ -18394,7 +18945,8 @@ class SingleCell:
                       `color_column` is continous, or the colors from a
                       maximally perceptually distinct colormap if
                       `color_column` is discrete (with colors assigned in
-                      decreasing order of frequency). Cannot be specified if
+                      natural sort order, or in decreasing order of frequency
+                      if `sort_by_frequency=True`). Cannot be specified if
                       `color_column` is `None`.
             lightness_range: a two-element tuple with the lightness range of
                              colors to generate, or `None` to take the full
@@ -18416,8 +18968,8 @@ class SingleCell:
             first_color: the first color of the palette. Can be any valid
                          Matplotlib color, like a hex string (e.g.
                          `'#FF0000'`), a named color (e.g. 'red'), a 3- or
-                         4-element RGB/RGBA tuple of integers 0-255 or floats
-                         0-1, or a single float 0-1 for grayscale.
+                         4-element RGB/RGBA tuple of floats 0-1, or a single
+                         float 0-1 for grayscale.
             stride: as an optimization, consider only RGB colors where R, G,
                     and B are all multiples of this value. Must be a small
                     divisor of 255: 1, 3, 5, 15, or 17. Set to 1 for the best
@@ -18430,9 +18982,8 @@ class SingleCell:
                            values of `color_column` that are not in the
                            dictionary. Can be any valid Matplotlib color, like
                            a hex string (e.g. `'#FF0000'`), a named color (e.g.
-                           'red'), a 3- or 4-element RGB/RGBA tuple of integers
-                           0-255 or floats 0-1, or a single float 0-1 for
-                           grayscale.
+                           'red'), a 3- or 4-element RGB/RGBA tuple of floats
+                           0-1, or a single float 0-1 for grayscale.
             scatter_kwargs: a dictionary of keyword arguments to be passed to
                             [`ax.scatter()`](https://matplotlib.org/stable/api/_as_gen/matplotlib.axes.Axes.scatter.html),
                             such as:
@@ -18669,7 +19220,7 @@ class SingleCell:
                                   Series, a 1D NumPy array, or a function that
                                   takes in this SingleCell dataset and returns
                                   a polars Series or 1D NumPy array. Set to
-                                  `None` to plot all cells passing QC.
+                                  `None` to plot all cells.
             ax: the Matplotlib axes to save the plot onto; if `None`, create a
                 new figure with Matpotlib's constrained layout and plot onto it
             figure_kwargs: a dictionary of keyword arguments to be passed to
@@ -18724,7 +19275,8 @@ class SingleCell:
                       `color_column` is continous, or the colors from a
                       maximally perceptually distinct colormap if
                       `color_column` is discrete (with colors assigned in
-                      decreasing order of frequency). Cannot be specified if
+                      natural sort order, or in decreasing order of frequency
+                      if `sort_by_frequency=True`). Cannot be specified if
                       `color_column` is `None`.
             lightness_range: a two-element tuple with the lightness range of
                              colors to generate, or `None` to take the full
@@ -18746,8 +19298,8 @@ class SingleCell:
             first_color: the first color of the palette. Can be any valid
                          Matplotlib color, like a hex string (e.g.
                          `'#FF0000'`), a named color (e.g. 'red'), a 3- or
-                         4-element RGB/RGBA tuple of integers 0-255 or floats
-                         0-1, or a single float 0-1 for grayscale.
+                         4-element RGB/RGBA tuple of floats 0-1, or a single
+                         float 0-1 for grayscale.
             stride: as an optimization, consider only RGB colors where R, G,
                     and B are all multiples of this value. Must be a small
                     divisor of 255: 1, 3, 5, 15, or 17. Set to 1 for the best
@@ -18760,9 +19312,8 @@ class SingleCell:
                            values of `color_column` that are not in the
                            dictionary. Can be any valid Matplotlib color, like
                            a hex string (e.g. `'#FF0000'`), a named color (e.g.
-                           'red'), a 3- or 4-element RGB/RGBA tuple of integers
-                           0-255 or floats 0-1, or a single float 0-1 for
-                           grayscale.
+                           'red'), a 3- or 4-element RGB/RGBA tuple of floats
+                           0-1, or a single float 0-1 for grayscale.
             scatter_kwargs: a dictionary of keyword arguments to be passed to
                             [`ax.scatter()`](https://matplotlib.org/stable/api/_as_gen/matplotlib.axes.Axes.scatter.html),
                             such as:
@@ -19080,8 +19631,8 @@ class SingleCell:
             first_color: the first color of the palette. Can be any valid
                          Matplotlib color, like a hex string (e.g.
                          `'#FF0000'`), a named color (e.g. 'red'), a 3- or
-                         4-element RGB/RGBA tuple of integers 0-255 or floats
-                         0-1, or a single float 0-1 for grayscale.
+                         4-element RGB/RGBA tuple of floats 0-1, or a single
+                         float 0-1 for grayscale.
             stride: as an optimization, consider only RGB colors where R, G,
                     and B are all multiples of this value. Must be a small
                     divisor of 255: 1, 3, 5, 15, or 17. Set to 1 for the best
@@ -19094,9 +19645,8 @@ class SingleCell:
                            values of `color_column` that are not in the
                            dictionary. Can be any valid Matplotlib color, like
                            a hex string (e.g. `'#FF0000'`), a named color (e.g.
-                           'red'), a 3- or 4-element RGB/RGBA tuple of integers
-                           0-255 or floats 0-1, or a single float 0-1 for
-                           grayscale.
+                           'red'), a 3- or 4-element RGB/RGBA tuple of floats
+                           0-1, or a single float 0-1 for grayscale.
             scatter_kwargs: a dictionary of keyword arguments to be passed to
                             [`ax.scatter()`](https://matplotlib.org/stable/api/_as_gen/matplotlib.axes.Axes.scatter.html),
                             such as:
@@ -19246,11 +19796,8 @@ class SingleCell:
                             Can only be specified when `filename` is specified.
         """
         # Import matplotlib
-        original_sigint_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
-        try:
+        with ignore_sigint():
             import matplotlib.pyplot as plt
-        finally:
-            signal.signal(signal.SIGINT, original_sigint_handler)
 
         # Get `cells_to_plot_column`, if not `None`
         original_cells_to_plot_column = cells_to_plot_column
@@ -19278,7 +19825,8 @@ class SingleCell:
                 (pl.String, pl.Enum, pl.Categorical, 'integer',
                  'floating-point'), allow_null=True,
                 QC_column=cells_to_plot_column)
-            unique_color_column = color_column.unique().drop_nulls()
+            unique_color_column = \
+                color_column.unique(maintain_order=True).drop_nulls()
             dtype = color_column.dtype
             discrete = dtype in (pl.String, pl.Enum, pl.Categorical)
             if discrete and len(unique_color_column) == 1:
@@ -19325,13 +19873,15 @@ class SingleCell:
                     f'; did you forget to run {embedding_key}()?')
             raise ValueError(error_message)
 
-        # Check that the embedding `embedding_key` references is 2D.
+        # Check that the embedding `embedding_key` references is a 2-column 2D
+        # NumPy array.
         embedding = self._obsm[embedding_key]
+        check_type(embedding, f'obsm[{embedding_key!r}]', np.ndarray,
+                   'a NumPy array')
         if embedding.shape[1] != 2:
             error_message = (
-                f'the embedding at obsm[{embedding_key!r}] is '
-                f'{embedding.shape[1]:,}-dimensional, but must be '
-                f'2-dimensional to be plotted')
+                f'the embedding at obsm[{embedding_key!r}] must have 2 '
+                f'columns to be plotted, but has {embedding.shape[1]:,}')
             raise ValueError(error_message)
 
         # If `cells_to_plot_column` was specified, subset to these cells
@@ -19339,7 +19889,8 @@ class SingleCell:
             embedding = embedding[cells_to_plot_column.to_numpy()]
             if color_column is not None:
                 color_column = color_column.filter(cells_to_plot_column)
-                unique_color_column = color_column.unique().drop_nulls()
+                unique_color_column = \
+                    color_column.unique(maintain_order=True).drop_nulls()
 
         # Check that the embedding does not contain NaNs
         if np.isnan(embedding).any():
@@ -19400,14 +19951,17 @@ class SingleCell:
             point_size, point_size_name = \
                 relative_point_size, 'relative_point_size'
         else:
-            if not isinstance(relative_point_size, (int, float)) or \
+            if not (isinstance(relative_point_size,
+                               (int, float, np.integer, np.floating)) and
+                    not isinstance(relative_point_size, (bool, np.bool_))) or \
                     relative_point_size != 1:
                 error_message = (
                     'point_size and relative_point_size cannot both be '
                     'specified')
                 raise ValueError(error_message)
             point_size_name = 'point_size'
-        if isinstance(point_size, (int, float)):
+        if isinstance(point_size, (int, float, np.integer, np.floating)) and \
+                not isinstance(point_size, (bool, np.bool_)):
             check_bounds(point_size, point_size_name, 0, left_open=True)
         else:
             original_point_size = point_size
@@ -19533,14 +20087,14 @@ class SingleCell:
             # colors in natural sort order, or decreasing order of frequency
             # if `sort_by_frequency=True`.
             color_order = color_column\
-                .value_counts(sort=True)\
+                .value_counts(sort=True, name='_SingleCell_count')\
                 .to_series()\
                 .drop_nulls() if sort_by_frequency else \
                     sorted(unique_color_column,
                            key=lambda color_label: [
-                               int(text) if text.isdigit() else
-                               text.lower() for text in
-                               re.split('([0-9]+)', color_label)])
+                               int(text) if text.isascii() and text.isdigit()
+                               else text.lower()
+                               for text in re.split('([0-9]+)', color_label)])
             colormap = generate_palette(num_colors=len(color_order),
                                         lightness_range=lightness_range,
                                         chroma_range=chroma_range,
@@ -19734,7 +20288,7 @@ class SingleCell:
                         color=default_color, **scatter_kwargs)
                     scatters.append(scatter)
                 ordered_labels = color_column\
-                    .value_counts(sort=True)\
+                    .value_counts(sort=True, name='_SingleCell_count')\
                     .to_series()\
                     .drop_nulls()
                 for color_label in ordered_labels:
@@ -19747,10 +20301,15 @@ class SingleCell:
                           if point_size_per_cell else point_size,
                         color=colormap[color_label], **scatter_kwargs)
                     scatters.append(scatter)
+            elif color_column is None:
+                scatter = ax.scatter(embedding[:, 0], embedding[:, 1],
+                                     s=point_size, color=default_color,
+                                     **scatter_kwargs)
+                scatters.append(scatter)
             else:
                 scatter = ax.scatter(embedding[:, 0], embedding[:, 1],
                                      s=point_size, c=c, cmap=cmap,
-                                     **scatter_kwargs)
+                                     plotnonfinite=True, **scatter_kwargs)
                 scatters.append(scatter)
             ax.set_aspect('equal')
 

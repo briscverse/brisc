@@ -320,7 +320,7 @@ def harmony(const float[:, ::1] PCs,
             const float alpha,
             const float sigma,
             const unsigned chunk_size,
-            const unsigned long long seed,
+            const long long seed,
             const bint verbose,
             const unsigned num_threads):
 
@@ -371,7 +371,7 @@ def harmony(const float[:, ::1] PCs,
             <unsigned long long> num_batches * num_clusters))), \
         max_pieces = num_chunks + min(
             <unsigned long long> num_slabs * num_batches, num_cells)
-    cdef float base, kmeans_error, entropy_term, norm, Rij, \
+    cdef float base, kmeans_error, entropy_term, norm, max_distance, Rij, \
         diversity_penalty, prev_objective, total, Pr_bi, Eij, Oij, Rkj, \
         objective, last_two, old, new, ridge_lambda, factor, beta, \
         two_over_sigma = <float> 2 / sigma, half_sigma = sigma / <float> 2
@@ -561,10 +561,14 @@ def harmony(const float[:, ::1] PCs,
                             O_slab[slab, batch_label, j] = 0
                     for i in range(end_row - start_row):
                         k = batch_order[start_row + i]
+                        max_distance = distances[thread_index, i, 0]
+                        for j in range(1, num_clusters):
+                            if distances[thread_index, i, j] > max_distance:
+                                max_distance = distances[thread_index, i, j]
                         norm = 0
                         for j in range(num_clusters):
                             Rij = exp(distances[thread_index, i, j] -
-                                      two_over_sigma)
+                                      max_distance)
                             R[k, j] = Rij
                             norm = norm + Rij
                         norm = <float> 1 / norm
@@ -676,12 +680,12 @@ def harmony(const float[:, ::1] PCs,
                 # then chunkwise within each block. Note that the full formula
                 # for `R` is: `((E + 1) / (O + E + 1)) ** theta *
                 #              exp(-2 / sigma * (1 - Z @ Y.T))`
-                # which we calculate as `ratio * exp(distances - 2 / sigma)`
-                # where `ratio = ((E + 1) / (O + E + 1)) ** theta` and
-                # `distances = 2 / sigma * Z @ Y.T`. Since the rows of `Z` and
-                # `Y` have unit norm, the exponent is never positive, so
-                # `exp()` can underflow but never overflow, even when `sigma`
-                # is small.
+                # which we calculate as `ratio * exp(distances - max_distance)`
+                # where `ratio = ((E + 1) / (O + E + 1)) ** theta`,
+                # `distances = 2 / sigma * Z @ Y.T`, and `max_distance` is each
+                # cell's maximum over clusters (so the largest exponent is 0,
+                # avoiding both overflow and all-zero underflow even when
+                # `sigma` is small).
                 #
                 # If we are done clustering or `early_stopping=True`, also
                 # compute the first two components of the objective function,
@@ -763,11 +767,17 @@ def harmony(const float[:, ::1] PCs,
                             for i in range(chunk_end - chunk_start):
                                 k = cell_order[block_start + chunk_start + i]
                                 batch_label = batch_labels[k]
+                                max_distance = distances[thread_index, i, 0]
+                                for j in range(1, num_clusters):
+                                    if distances[thread_index, i, j] > \
+                                            max_distance:
+                                        max_distance = \
+                                            distances[thread_index, i, j]
                                 norm = 0
                                 for j in range(num_clusters):
                                     R[k, j] = exp(distances[
                                         thread_index, i, j] -
-                                        two_over_sigma) * \
+                                        max_distance) * \
                                         ratio[chunk_index, batch_label, j]
                                     norm += R[k, j]
                                 norm = <float> 1 / norm
@@ -1048,10 +1058,16 @@ def harmony(const float[:, ::1] PCs,
                                     O_slab[slab, batch_label, j] = 0
                             for i in range(end_row - start_row):
                                 k = batch_order[start_row + i]
+                                max_distance = distances[thread_index, i, 0]
+                                for j in range(1, num_clusters):
+                                    if distances[thread_index, i, j] > \
+                                            max_distance:
+                                        max_distance = \
+                                            distances[thread_index, i, j]
                                 norm = 0
                                 for j in range(num_clusters):
                                     Rij = exp(distances[thread_index, i, j] -
-                                              two_over_sigma)
+                                              max_distance)
                                     R[k, j] = Rij
                                     norm = norm + Rij
                                 norm = <float> 1 / norm

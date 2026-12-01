@@ -11,6 +11,14 @@ from .cyutils cimport min_heap_replace_top, min_heap_sort, numa_vector, \
     uninitialized_vector, unsigned_
 
 
+cdef inline void raise_insufficient_distinct(
+        const unsigned num_clusters) except *:
+    error_message = (
+        f'num_clusters ({num_clusters:,}) is greater than the number of cells '
+        f'with distinct principal component loadings; decrease num_clusters')
+    raise ValueError(error_message)
+
+
 cdef inline void kmeans_random_init(const float[:, ::1] X,
                                     float[:, ::1] centroids,
                                     const unsigned long long num_cells,
@@ -50,16 +58,16 @@ cdef inline void kmeans_barbar_init(
         const unsigned num_dimensions,
         const unsigned chunk_size,
         const unsigned long long seed):
-    cdef unsigned i, j, k, random_cell, c0, c1, iteration, \
+    cdef unsigned i, j, random_cell, iteration, \
         num_newly_selected_cells, num_previously_selected_cells, \
         selected_cell, chunk_index, start, chunk_num_cells, \
-        num_selected_cells, end, cluster_index, selected_centroid, \
+        num_selected_cells, cluster_index, \
         num_chunks = (num_cells + chunk_size - 1) / chunk_size
     cdef int best_selected_cell
     cdef unsigned long long state
-    cdef float cost, difference, distance, norm, l_over_cost, chunk_cost, \
-        min_distance, inverse_cost, probability, alpha = -2, beta = 1, \
-        l = oversampling_factor * num_clusters
+    cdef float cost, sampling_cost, difference, distance, norm, l_over_cost, \
+        chunk_cost, min_distance, inverse_cost, probability, alpha = -2, \
+        beta = 1, l = oversampling_factor * num_clusters
     cdef char transA = b'T', transB = b'N'
     cdef uninitialized_vector[float] newly_selected_X_buffer, \
         distances_buffer, chunk_costs_buffer
@@ -73,7 +81,8 @@ cdef inline void kmeans_barbar_init(
         centroid_indices
 
     # Reserve 25% more than the expected number to be safe
-    selected_cells.reserve(<unsigned>(<float> 1.25 * num_init_iterations * l))
+    selected_cells.reserve(<unsigned> min(
+        <double> num_cells, 1.25 * num_init_iterations * <double> l))
 
     # Sample a random cell from `X`, and add it to our list of selected cells.
     # This will constitute a shortlist from which we will select the final
@@ -113,10 +122,11 @@ cdef inline void kmeans_barbar_init(
     # each sampled cell's nearest centroid candidate is now itself.
     l_over_cost = l / cost
     for i in range(num_cells):
-        state = srand(seed + i)
-        if l_over_cost * min_distances[i] >= random_uniform(&state):
-            selected_cells.push_back(i)
-            min_distances[i] = 0
+        if min_distances[i] > <float> 0:
+            state = srand(seed + i)
+            if l_over_cost * min_distances[i] >= random_uniform(&state):
+                selected_cells.push_back(i)
+                min_distances[i] = 0
 
     # Keep track of how many cells were selected, newly selected on this past
     # iteration (for this first iteration, all cells except the first random
@@ -145,12 +155,12 @@ cdef inline void kmeans_barbar_init(
     iteration = 1
     while True:
         # For very small datasets, it's possible no cells are selected on a
-        # given iteration. In that case, skip the distance and cost
-        # calculations and go straight to sampling more cells.
-        if num_newly_selected_cells > 0:
+        # given iteration (or every cell has already been selected). In that
+        # case, skip the distance and cost calculations.
+        if num_newly_selected_cells > 0 and num_selected_cells < num_cells:
             # Copy newly selected cells into a temporary buffer
             newly_selected_X_buffer.resize(
-                num_newly_selected_cells * num_dimensions)
+                <unsigned long long> num_newly_selected_cells * num_dimensions)
             newly_selected_X = \
                 <float[:num_newly_selected_cells, :num_dimensions]> \
                 newly_selected_X_buffer.data()
@@ -168,7 +178,8 @@ cdef inline void kmeans_barbar_init(
             # ||X - C||² = ||X||² - 2 * X.dot(C.T) + ||C||²
             # but add the ||X||² at the end since the minimum distance for a
             # given cell doesn't depend on ||X||².
-            distances_buffer.resize(chunk_size * num_newly_selected_cells)
+            distances_buffer.resize(
+                <unsigned long long> chunk_size * num_newly_selected_cells)
             distances = <float[:chunk_size, :num_newly_selected_cells]> \
                 distances_buffer.data()
             for chunk_index in range(num_chunks):
@@ -200,6 +211,8 @@ cdef inline void kmeans_barbar_init(
                 # start and add them back at the end. (`best_selected_cell` is
                 # declared as a signed integer to allow for underflow.)
                 for i in range(chunk_num_cells):
+                    if min_distances[start + i] == <float> 0:
+                        continue
                     min_distance = \
                         min_distances[start + i] - X_norms[start + i]
                     best_selected_cell = best_selected_cells[start + i] - \
@@ -210,6 +223,8 @@ cdef inline void kmeans_barbar_init(
                             min_distance = distance
                             best_selected_cell = j
                     min_distance += X_norms[start + i]
+                    if min_distance < <float> 0:
+                        min_distance = 0
                     min_distances[start + i] = min_distance
                     best_selected_cells[start + i] = best_selected_cell + \
                         num_previously_selected_cells
@@ -222,6 +237,24 @@ cdef inline void kmeans_barbar_init(
             for chunk_index in range(num_chunks):
                 cost += chunk_costs[chunk_index]
 
+        # Stop if every cell has already been selected as a centroid candidate
+        if num_selected_cells == num_cells:
+            cost = 0
+            break
+
+        # If cost is 0, every distinct cell is already covered by a selected
+        # candidate; stop if we have enough candidates, otherwise raise.
+        if cost <= <float> 0:
+            if num_selected_cells < num_clusters:
+                raise_insufficient_distinct(num_clusters)
+            break
+
+        # Stop after `num_init_iterations` iterations, once we have found at
+        # least `num_clusters` centroid candidates.
+        if iteration >= num_init_iterations and \
+                num_selected_cells >= num_clusters:
+            break
+
         # Sample each cell `i` with probability `l * min_distances[i] / cost`.
         # Note that since we set `min_distances` to 0 for cells that were
         # sampled, we will avoid sampling them twice. As before, set
@@ -229,12 +262,12 @@ cdef inline void kmeans_barbar_init(
         # sampled cell's nearest centroid candidate is now itself.
         l_over_cost = l / cost
         for i in range(num_cells):
-            state = srand(seed + iteration * num_cells + i)
-            probability = random_uniform(&state)
-            if l_over_cost * min_distances[i] >= probability:
-                selected_cells.push_back(i)
-                min_distances[i] = 0
-                best_selected_cells[i] = i
+            if min_distances[i] > <float> 0:
+                state = srand(seed + iteration * num_cells + i)
+                probability = random_uniform(&state)
+                if l_over_cost * min_distances[i] >= probability:
+                    selected_cells.push_back(i)
+                    min_distances[i] = 0
 
         # Update the number of selected, previously selected and newly selected
         # cells
@@ -252,26 +285,9 @@ cdef inline void kmeans_barbar_init(
 
         # Check for KeyboardInterrupts after each iteration
         PyErr_CheckSignals()
-
-        # Check if progress has frozen (i.e. `num_newly_selected_cells == 0`
-        # when `cost == 0`), indicating there are fewer distinct cells than
-        # clusters requested
-        if num_newly_selected_cells == 0 and not cost:
-            error_message = (
-                f'num_clusters ({num_clusters:,}) is greater than the number '
-                f'of cells with distinct principal component loadings; '
-                f'decrease num_clusters')
-            raise ValueError(error_message)
-
-        # Stop after `num_init_iterations` iterations, unless we have found
-        # fewer than `num_clusters` centroid candidates so far. Also stop if we
-        # have already selected every cell as a centroid candidate, which can
-        # happen if the dataset is very small.
         iteration += 1
-        if iteration == num_init_iterations and \
-                num_selected_cells >= num_clusters or \
-                num_selected_cells == num_cells:
-            break
+
+    sampling_cost = cost
 
     # Now we are done selecting cells as candidate centroids and need to
     # whittle down to the final centroids. Get the weight for each selected
@@ -323,12 +339,22 @@ cdef inline void kmeans_barbar_init(
         # Sample a single cell `i` with probability `min_distances[i] / cost`.
         # Set `min_distances` to 0 for the sampled cell, to avoid sampling it
         # twice.
-        inverse_cost = <float> 1 / cost
-        probability = random_uniform(&state)
-        for i in range(num_selected_cells):
-            probability -= min_distances[i] * inverse_cost
-            if probability < <float> 0:
-                break
+        if cost <= <float> 0:
+            if sampling_cost <= <float> 0:
+                raise_insufficient_distinct(num_clusters)
+            for i in range(num_selected_cells):
+                for j in range(cluster_index):
+                    if selected_cells[i] == centroid_indices[j]:
+                        break
+                else:
+                    break
+        else:
+            inverse_cost = <float> 1 / cost
+            probability = random_uniform(&state)
+            for i in range(num_selected_cells):
+                probability -= min_distances[i] * inverse_cost
+                if probability < <float> 0:
+                    break
         min_distances[i] = 0
         centroid_indices[cluster_index] = selected_cells[i]
         centroids[cluster_index] = X[selected_cells[i]]
@@ -373,16 +399,17 @@ cdef inline void kmeans_barbar_init_parallel(
         const unsigned long long seed,
         const unsigned chunk_size,
         const unsigned num_threads):
-    cdef unsigned i, j, k, random_cell, thread_index, c0, c1, iteration, \
+    cdef unsigned i, j, random_cell, thread_index, c0, c1, iteration, \
         num_newly_selected_cells, num_previously_selected_cells, \
         selected_cell, chunk_index, start, chunk_num_cells, chunk_size_2, \
-        num_selected_cells, end, cluster_index, selected_centroid, \
+        num_selected_cells, end, cluster_index, \
         num_chunks = (num_cells + chunk_size - 1) / chunk_size
     cdef int best_selected_cell
+    cdef bint insufficient_distinct = False
     cdef unsigned long long state
-    cdef float cost, difference, distance, norm, l_over_cost, chunk_cost, \
-        min_distance, inverse_cost, probability, alpha = -2, beta = 1, \
-        l = oversampling_factor * num_clusters
+    cdef float cost, sampling_cost, difference, distance, norm, l_over_cost, \
+        chunk_cost, min_distance, inverse_cost, probability, alpha = -2, \
+        beta = 1, l = oversampling_factor * num_clusters
     cdef char transA = b'T', transB = b'N'
     cdef uninitialized_vector[float] newly_selected_X, chunk_costs_buffer
     cdef numa_vector[float] X_norms_buffer
@@ -398,7 +425,8 @@ cdef inline void kmeans_barbar_init_parallel(
     cdef float* distance_pointer
 
     # Reserve 25% more than the expected number to be safe
-    selected_cells.reserve(<unsigned>(<float> 1.25 * num_init_iterations * l))
+    selected_cells.reserve(<unsigned> min(
+        <double> num_cells, 1.25 * num_init_iterations * <double> l))
 
     # Sample a random cell from `X`, and add it to our list of selected cells.
     # This will constitute a shortlist from which we will select the final
@@ -442,15 +470,17 @@ cdef inline void kmeans_barbar_init_parallel(
     thread_selected_cells.resize(num_threads)
     with nogil, parallel(num_threads=num_threads):
         thread_index = threadid()
-        thread_selected_cells[thread_index].reserve(
-            <unsigned>(<float> 1.25 * l / num_threads))
         c0 = num_cells * thread_index / num_threads
         c1 = num_cells * (thread_index + 1) / num_threads
+        thread_selected_cells[thread_index].reserve(
+            <unsigned> min(<double> (c1 - c0),
+                           1.25 * <double> l / num_threads))
         for i in range(c0, c1):
-            state = srand(seed + i)
-            if l_over_cost * min_distances[i] >= random_uniform(&state):
-                thread_selected_cells[thread_index].push_back(i)
-                min_distances[i] = 0
+            if min_distances[i] > <float> 0:
+                state = srand(seed + i)
+                if l_over_cost * min_distances[i] >= random_uniform(&state):
+                    thread_selected_cells[thread_index].push_back(i)
+                    min_distances[i] = 0
 
     # Aggregate each thread's selected cells into a single vector
     for thread_index in range(num_threads):
@@ -487,21 +517,24 @@ cdef inline void kmeans_barbar_init_parallel(
     thread_distances.resize(num_threads)
     iteration = 1
     while True:
-        with nogil:
-            # For very small datasets, it's possible no cells are selected on a
-            # given iteration. In that case, skip the distance and cost
-            # calculations and go straight to sampling more cells.
-            if num_newly_selected_cells > 0:
+        # For very small datasets, it's possible no cells are selected on a
+        # given iteration (or every cell has already been selected). In that
+        # case, skip the distance and cost calculations.
+        if num_newly_selected_cells > 0 and num_selected_cells < num_cells:
+            with nogil:
                 # Copy newly selected cells into a temporary buffer
                 newly_selected_X.resize(
-                    num_newly_selected_cells * num_dimensions)
+                    <unsigned long long> num_newly_selected_cells *
+                    num_dimensions)
                 for i in prange(num_newly_selected_cells,
                                 num_threads=num_threads):
                     selected_cell = selected_cells[
                         num_previously_selected_cells + i]
-                    memcpy(newly_selected_X.data() + i * num_dimensions,
-                           &X[selected_cell, 0],
-                           num_dimensions * sizeof(float))
+                    memcpy(
+                        newly_selected_X.data() +
+                        <unsigned long long> i * num_dimensions,
+                        &X[selected_cell, 0],
+                        num_dimensions * sizeof(float))
 
                 # Update each cell's nearest candidate centroid selected so far
                 # (`best_selected_cells`) and distance to this candidate
@@ -515,7 +548,8 @@ cdef inline void kmeans_barbar_init_parallel(
                 with parallel(num_threads=num_threads):
                     thread_index = threadid()
                     thread_distances[thread_index].resize(
-                        chunk_size * num_newly_selected_cells)
+                        <unsigned long long> chunk_size *
+                        num_newly_selected_cells)
                     distance_pointer = thread_distances[thread_index].data()
                     for chunk_index in prange(num_chunks):
                         chunk_cost = 0
@@ -528,7 +562,8 @@ cdef inline void kmeans_barbar_init_parallel(
                                 selected_cell = selected_cells[
                                     num_previously_selected_cells + j]
                                 distance_pointer[
-                                    i * num_newly_selected_cells + j] = \
+                                    <unsigned long long> i *
+                                    num_newly_selected_cells + j] = \
                                     X_norms[selected_cell]
 
                         # distances -= 2 * X.dot(C.T)
@@ -549,6 +584,8 @@ cdef inline void kmeans_barbar_init_parallel(
                         # add them back at the end. (`best_selected_cell` is
                         # declared as a signed integer to allow for underflow.)
                         for i in range(chunk_num_cells):
+                            if min_distances[start + i] == <float> 0:
+                                continue
                             min_distance = \
                                 min_distances[start + i] - X_norms[start + i]
                             best_selected_cell = \
@@ -556,11 +593,14 @@ cdef inline void kmeans_barbar_init_parallel(
                                 num_previously_selected_cells
                             for j in range(num_newly_selected_cells):
                                 distance = distance_pointer[
-                                    i * num_newly_selected_cells + j]
+                                    <unsigned long long> i *
+                                    num_newly_selected_cells + j]
                                 if distance < min_distance:
                                     min_distance = distance
                                     best_selected_cell = j
                             min_distance = min_distance + X_norms[start + i]
+                            if min_distance < <float> 0:
+                                min_distance = 0
                             min_distances[start + i] = min_distance
                             best_selected_cells[start + i] = \
                                 best_selected_cell + \
@@ -574,25 +614,43 @@ cdef inline void kmeans_barbar_init_parallel(
                 for chunk_index in range(num_chunks):
                     cost += chunk_costs[chunk_index]
 
-            # Sample each cell `i` with probability
-            # `l * min_distances[i] / cost`. Note that since we set
-            # `min_distances` to 0 for cells that were sampled, we will avoid
-            # sampling them twice. As before, set `min_distances` to zero for
-            # newly sampled cells, to reflect that each sampled cell's nearest
-            # centroid candidate is now itself.
-            l_over_cost = l / cost
-            with parallel(num_threads=num_threads):
-                thread_index = threadid()
-                thread_selected_cells[thread_index].clear()  # reset
-                c0 = num_cells * thread_index / num_threads
-                c1 = num_cells * (thread_index + 1) / num_threads
-                for i in range(c0, c1):
+        # Stop if every cell has already been selected as a centroid candidate
+        if num_selected_cells == num_cells:
+            cost = 0
+            break
+
+        # If cost is 0, every distinct cell is already covered by a selected
+        # candidate; stop if we have enough candidates, otherwise raise.
+        if cost <= <float> 0:
+            if num_selected_cells < num_clusters:
+                raise_insufficient_distinct(num_clusters)
+            break
+
+        # Stop after `num_init_iterations` iterations, once we have found at
+        # least `num_clusters` centroid candidates.
+        if iteration >= num_init_iterations and \
+                num_selected_cells >= num_clusters:
+            break
+
+        # Sample each cell `i` with probability
+        # `l * min_distances[i] / cost`. Note that since we set
+        # `min_distances` to 0 for cells that were sampled, we will avoid
+        # sampling them twice. As before, set `min_distances` to zero for
+        # newly sampled cells, to reflect that each sampled cell's nearest
+        # centroid candidate is now itself.
+        l_over_cost = l / cost
+        with nogil, parallel(num_threads=num_threads):
+            thread_index = threadid()
+            thread_selected_cells[thread_index].clear()  # reset
+            c0 = num_cells * thread_index / num_threads
+            c1 = num_cells * (thread_index + 1) / num_threads
+            for i in range(c0, c1):
+                if min_distances[i] > <float> 0:
                     state = srand(seed + iteration * num_cells + i)
                     probability = random_uniform(&state)
                     if l_over_cost * min_distances[i] >= probability:
                         thread_selected_cells[thread_index].push_back(i)
                         min_distances[i] = 0
-                        best_selected_cells[i] = i
 
         # Aggregate each thread's selected cells into a single vector. Update
         # the number of selected, previously selected and newly selected cells.
@@ -615,27 +673,9 @@ cdef inline void kmeans_barbar_init_parallel(
 
         # Check for KeyboardInterrupts after each iteration
         PyErr_CheckSignals()
-
-        # Check if progress has frozen (i.e. `num_newly_selected_cells == 0`
-        # when `cost == 0`), indicating there are fewer distinct cells than
-        # clusters requested
-        if num_newly_selected_cells == 0 and not cost:
-            error_message = (
-                f'num_clusters ({num_clusters:,}) is greater than the number '
-                f'of cells with distinct principal component loadings; '
-                f'decrease num_clusters')
-            raise ValueError(error_message)
-
-        # Stop after `num_init_iterations` iterations, unless we have found
-        # fewer than `num_clusters` centroid candidates so far. Also stop if we
-        # have already selected every cell as a centroid candidate, which can
-        # happen if the dataset is very small.
         iteration += 1
-        if iteration == num_init_iterations and \
-                num_selected_cells >= num_clusters or \
-                num_selected_cells == num_cells:
-            break
 
+    sampling_cost = cost
     centroid_indices_buffer.resize(num_clusters)
     centroid_indices = <unsigned[:num_clusters]> centroid_indices_buffer.data()
     with nogil:
@@ -708,12 +748,23 @@ cdef inline void kmeans_barbar_init_parallel(
             # Sample a single cell `i` with probability
             # `min_distances[i] / cost`. Set `min_distances` to 0 for the
             # sampled cell, to avoid sampling it twice.
-            inverse_cost = <float> 1 / cost
-            probability = random_uniform(&state)
-            for i in range(num_selected_cells):
-                probability -= min_distances[i] * inverse_cost
-                if probability < <float> 0:
+            if cost <= <float> 0:
+                if sampling_cost <= <float> 0:
+                    insufficient_distinct = True
                     break
+                for i in range(num_selected_cells):
+                    for j in range(cluster_index):
+                        if selected_cells[i] == centroid_indices[j]:
+                            break
+                    else:
+                        break
+            else:
+                inverse_cost = <float> 1 / cost
+                probability = random_uniform(&state)
+                for i in range(num_selected_cells):
+                    probability -= min_distances[i] * inverse_cost
+                    if probability < <float> 0:
+                        break
             min_distances[i] = 0
             centroid_indices[cluster_index] = selected_cells[i]
             centroids[cluster_index] = X[selected_cells[i]]
@@ -725,7 +776,6 @@ cdef inline void kmeans_barbar_init_parallel(
             # Update each selected cell's weighted distance to its nearest
             # centroid, if it is closer to this new centroid than to any we
             # have selected so far.
-            cost = 0
             for i in prange(num_selected_cells, num_threads=num_threads):
                 selected_cell = selected_cells[i]
                 difference = X[selected_cell, 0] - centroids[cluster_index, 0]
@@ -746,6 +796,9 @@ cdef inline void kmeans_barbar_init_parallel(
 
             # Increment the centroid counter
             cluster_index += 1
+
+    if insufficient_distinct:
+        raise_insufficient_distinct(num_clusters)
 
 
 cdef inline void relocate_empty_clusters(
@@ -902,10 +955,10 @@ def kmeans(const float[:, ::1] X,
            const float tolerance,
            const float oversampling_factor,
            const unsigned chunk_size,
-           const unsigned long long seed,
+           const long long seed,
            const bint is_mac,
            unsigned num_threads):
-    cdef unsigned long long num_cells = X.shape[0], state = srand(seed)
+    cdef unsigned long long num_cells = X.shape[0]
     cdef unsigned i, j, k, l, cluster_tile_size, iteration, best_cluster, \
         thread_index, chunk_index, start, chunk_num_cells, num_empty, \
         tile_start, current_tile_size, num_clusters = centroids.shape[0], \

@@ -17,8 +17,7 @@
 # were bit-for-bit identical to scikit-misc on x86-64 Linux when compiling
 # without fast-math semantics or fused multiply-adds.)
 #
-# Behavior that intentionally differs from scikit-misc, all in cases where
-# scikit-misc reads or writes out of bounds:
+# Behavior that intentionally differs from scikit-misc:
 # - fitting with a `span` so small that neighborhoods contain no points (or
 #   needing a workspace of over INT_MAX elements) raises ValueError, where
 #   scikit-misc dereferences a stale or null pointer and usually segfaults
@@ -30,14 +29,25 @@
 # - predicting with `surface='interpolate'` from a model whose k-d tree was
 #   never built raises ValueError, where scikit-misc reads uninitialized
 #   memory
+# - rebuilding the k-d tree in `loess_grow()` allocates one spare vertex row so
+#   `ehg125` cannot overwrite past `v` into `vval`
+# - `predict()` does not multiply `outputs.robust` by the prior weights in
+#   place (so repeated calls with `surface='direct'` agree), does not allocate
+#   the `n * m` `L` matrix when `stderror=False`, and computes prediction
+#   variances with `L^2 / weights` (using 0 where `weights == 0`) instead of
+#   `(L / weights)^2`
+# - `lowesp()` returns finite pseudovalues instead of NaN when the residuals
+#   have zero MAD or the weight sum vanishes under `family='symmetric'`
+# - `loess_model.family` stores the lowercased family name, so mixed-case
+#   inputs (e.g. `'Gaussian'`) behave the same as lowercase
 # - `loess_outputs.divisor` has length p, not n (scikit-misc reads past the
 #   end of the length-p array), and `loess_model.parametric` and
 #   `loess_model.drop_square` return the values that were set (scikit-misc
 #   reinterprets their int storage as doubles, so e.g. `[False, True]` reads
 #   back as `[True, False]`)
 # - an error is raised in the cases where scikit-misc loops forever computing
-#   the t quantile, which happens for some negative or infinite degrees of
-#   freedom (e.g. for small fits with `surface='direct'`)
+#   the t quantile, which happens for some negative, zero, or non-finite
+#   degrees of freedom (e.g. for small fits with `surface='direct'`)
 # - warning messages are always intact; scikit-misc builds them in a stack
 #   buffer that is no longer live when Python reads it, so they are
 #   occasionally garbage
@@ -53,8 +63,6 @@
 #   makes `fit()` and `predict()` raise ValueError, with the last warning or
 #   error (as bytes, without a trailing newline) as the message, after the
 #   computation has run to completion
-# - `predict()` multiplies `outputs.robust` by the prior weights in place each
-#   time it is called, which affects later predictions with `surface='direct'`
 # - `loess_confidence_intervals` rounds `alpha` to single precision
 #
 # Original copyright notices:
@@ -102,6 +110,7 @@
 # `x * x` and `x * x * x`, which is how gfortran evaluates them.
 
 cimport cython
+import math
 from libc.float cimport DBL_EPSILON, DBL_MAX, DBL_MIN
 from libc.limits cimport INT_MAX
 from libc.stdio cimport snprintf
@@ -109,6 +118,7 @@ from libc.stdlib cimport calloc, free, malloc, qsort
 from libcpp.cmath cimport abs, ceil, copysign, exp, floor, lgamma, log, pow, \
     sqrt
 from scipy.linalg cimport cython_blas, cython_lapack
+from scipy.special import stdtrit
 import numpy as np
 
 ###############################################################################
@@ -1572,20 +1582,23 @@ cdef void lowesp(int n, const double* y, const double* yhat,
         mad = ytilde[pi[m - 1] - 1]
     # Magic constant
     c = (6 * mad) * (6 * mad) / 5
-    for i in range(1, n + 1):
-        tmp = y[i - 1] - yhat[i - 1]
-        ytilde[i - 1] = 1 - ((tmp * tmp) * pwgts[i - 1]) / c
-    for i in range(1, n + 1):
-        ytilde[i - 1] = ytilde[i - 1] * sqrt(rwgts[i - 1])
-    if n <= 0:
-        i4 = 0.0
+    if c < DBL_MIN:
+        c = 1.0
     else:
-        i3 = n
-        i1 = ytilde[i3 - 1]
-        for i2 in range(i3 - 1, 0, -1):
-            i1 = ytilde[i2 - 1] + i1
-        i4 = i1
-    c = n / i4
+        for i in range(1, n + 1):
+            tmp = y[i - 1] - yhat[i - 1]
+            ytilde[i - 1] = 1 - ((tmp * tmp) * pwgts[i - 1]) / c
+        for i in range(1, n + 1):
+            ytilde[i - 1] = ytilde[i - 1] * sqrt(rwgts[i - 1])
+        if n <= 0:
+            i4 = 0.0
+        else:
+            i3 = n
+            i1 = ytilde[i3 - 1]
+            for i2 in range(i3 - 1, 0, -1):
+                i1 = ytilde[i2 - 1] + i1
+            i4 = i1
+        c = 1.0 if abs(i4) < DBL_MIN else n / i4
     # Pseudovalues
     for i in range(1, n + 1):
         ytilde[i - 1] = yhat[i - 1] + \
@@ -1847,7 +1860,7 @@ cdef bint loess_grow(Workspace* ws, int D, const int* parameter,
                      const double* vval) noexcept nogil:
     # Rebuild a workspace containing the k-d tree. Returns whether it
     # succeeded.
-    cdef int d, vc, nc, nv, a1, v1, xi1, vv1, i, k
+    cdef int d, vc, nc, nv, nvmax, a1, v1, xi1, vv1, i, k
     cdef int* iv
     cdef double* v
     ws.iv = NULL
@@ -1864,6 +1877,10 @@ cdef bint loess_grow(Workspace* ws, int D, const int* parameter,
         ehg182(173)
         set_fatal_error(error_message)
         return False
+    # Give `v` one spare row (leading dimension `nv + 1`) so ehg125 can stage
+    # redundant trailing candidate vertices without overwriting `v` or `vval`
+    nvmax = nv + 1
+    ws.lv = max(ws.lv, 50 + nvmax * d + (d + 1) * nv + nc)
     ws.iv = <int*> calloc(ws.liv, sizeof(int))
     ws.v = <double*> calloc(ws.lv, sizeof(double))
     if ws.iv == NULL or ws.v == NULL:
@@ -1876,7 +1893,7 @@ cdef bint loess_grow(Workspace* ws, int D, const int* parameter,
     iv[1] = d
     iv[2] = parameter[1]
     iv[3] = vc
-    iv[13] = nv
+    iv[13] = nvmax
     iv[5] = nv
     iv[16] = nc
     iv[4] = nc
@@ -1885,7 +1902,7 @@ cdef bint loess_grow(Workspace* ws, int D, const int* parameter,
     iv[8] = iv[7] + vc * nc
     iv[9] = iv[8] + nc
     iv[10] = 50
-    iv[12] = iv[10] + nv * d
+    iv[12] = iv[10] + nvmax * d
     iv[11] = iv[12] + (d + 1) * nv
     iv[27] = 173
 
@@ -1895,7 +1912,7 @@ cdef bint loess_grow(Workspace* ws, int D, const int* parameter,
     vv1 = iv[12] - 1
 
     for i in range(d):
-        k = nv * i
+        k = nvmax * i
         v[v1 + k] = vert[i]
         v[v1 + vc - 1 + k] = vert[i + d]
     for i in range(nc):
@@ -1905,7 +1922,7 @@ cdef bint loess_grow(Workspace* ws, int D, const int* parameter,
     for i in range(k):
         v[vv1 + i] = vval[i]
 
-    ehg169(d, vc, nc, nc, nv, nv, v + v1, iv + a1, v + xi1, iv + iv[7] - 1,
+    ehg169(d, vc, nc, nc, nv, nvmax, v + v1, iv + a1, v + xi1, iv + iv[7] - 1,
            iv + iv[8] - 1, iv + iv[9] - 1)
     return True
 
@@ -2111,6 +2128,7 @@ cdef void loess_(const double* y, const double* x_, int D, int N,
     cdef double* x = NULL
     cdef double* x_tmp = NULL
     cdef double* temp = NULL
+    cdef double* w_robust = NULL
     cdef double* xi_tmp = NULL
     cdef double* vert_tmp = NULL
     cdef double* vval_tmp = NULL
@@ -2135,6 +2153,7 @@ cdef void loess_(const double* y, const double* x_, int D, int N,
     x = <double*> malloc(ND * sizeof(double))
     x_tmp = <double*> malloc(ND * sizeof(double))
     temp = <double*> malloc(N * sizeof(double))
+    w_robust = <double*> malloc(N * sizeof(double))
     a_tmp = <int*> malloc(max_kd * sizeof(int))
     xi_tmp = <double*> malloc(max_kd * sizeof(double))
     vert_tmp = <double*> malloc(D * 2 * sizeof(double))
@@ -2147,11 +2166,11 @@ cdef void loess_(const double* y, const double* x_, int D, int N,
     pi_tmp = <int*> malloc(N * sizeof(int))
     order_parametric = <int*> malloc(D * sizeof(int))
     order_drop_sqr = <int*> malloc(D * sizeof(int))
-    if (x == NULL or x_tmp == NULL or temp == NULL or a_tmp == NULL or
-            xi_tmp == NULL or vert_tmp == NULL or vval_tmp == NULL or
-            diag_tmp == NULL or param_tmp == NULL or pi_tmp == NULL or
-            order_parametric == NULL or order_drop_sqr == NULL) and N > 0 \
-            and D > 0:
+    if (x == NULL or x_tmp == NULL or temp == NULL or w_robust == NULL or
+            a_tmp == NULL or xi_tmp == NULL or vert_tmp == NULL or
+            vval_tmp == NULL or diag_tmp == NULL or param_tmp == NULL or
+            pi_tmp == NULL or order_parametric == NULL or
+            order_drop_sqr == NULL) and N > 0 and D > 0:
         set_fatal_error("out of memory")
     else:
         new_cell = span * cell
@@ -2215,11 +2234,11 @@ cdef void loess_(const double* y, const double* x_, int D, int N,
             # Start the iterations
             for j in range(iterations + 1):
                 for i in range(N):
-                    robust[i] = weights[i] * robust[i]
+                    w_robust[i] = weights[i] * robust[i]
                 surf_stat = condition(surface_direct, j != 0,
                                       statistics_exact, trace_hat_exact)
                 setLf = surf_stat == INTERPOLATE_EXACT
-                loess_raw(y, x, weights, robust, D, N, span, degree,
+                loess_raw(y, x, weights, w_robust, D, N, span, degree,
                           nonparametric, order_drop_sqr, sum_drop_sqr,
                           new_cell, surf_stat, fitted_values, parameter, a,
                           xi, vert, vval, diagonal, &trL, &delta1, &delta2,
@@ -2259,6 +2278,7 @@ cdef void loess_(const double* y, const double* x_, int D, int N,
     free(x)
     free(x_tmp)
     free(temp)
+    free(w_robust)
     free(xi_tmp)
     free(vert_tmp)
     free(vval_tmp)
@@ -2275,7 +2295,7 @@ cdef void loess_(const double* y, const double* x_, int D, int N,
 
 cdef void pred_(const double* y, const double* x_, double* new_x, int D,
                 int N, int M, double residual_scale, const double* weights,
-                double* robust, double span, int degree,
+                const double* robust, double span, int degree,
                 const int* parametric, const int* drop_square,
                 bint direct_surface, double cell, bint gaussian_family,
                 const int* parameter, const int* a, const double* xi,
@@ -2285,6 +2305,7 @@ cdef void pred_(const double* y, const double* x_, double* new_x, int D,
     cdef double* x = NULL
     cdef double* x_tmp = NULL
     cdef double* x_evaluate = NULL
+    cdef double* w_robust = NULL
     cdef double* L = NULL
     cdef double* fit_tmp = NULL
     cdef int* order_parametric = NULL
@@ -2299,10 +2320,13 @@ cdef void pred_(const double* y, const double* x_, double* new_x, int D,
     x = <double*> malloc(ND * sizeof(double))
     x_tmp = <double*> malloc(ND * sizeof(double))
     x_evaluate = <double*> malloc(MD * sizeof(double))
-    L = <double*> malloc(NM * sizeof(double))
+    w_robust = <double*> malloc(N * sizeof(double))
+    if se:
+        L = <double*> malloc(NM * sizeof(double))
     order_parametric = <int*> malloc(D * sizeof(int))
     order_drop_sqr = <int*> malloc(D * sizeof(int))
-    if x == NULL or x_tmp == NULL or x_evaluate == NULL or L == NULL or \
+    if x == NULL or x_tmp == NULL or x_evaluate == NULL or \
+            w_robust == NULL or (se and L == NULL) or \
             order_parametric == NULL or order_drop_sqr == NULL:
         set_fatal_error("out of memory")
     else:
@@ -2340,15 +2364,15 @@ cdef void pred_(const double* y, const double* x_, double* new_x, int D,
             for j in range(N):
                 x[k + <size_t> j] = x_tmp[p + <size_t> j]
         for i in range(N):
-            robust[i] = weights[i] * robust[i]
+            w_robust[i] = weights[i] * robust[i]
 
         if direct_surface:
             if se:
-                loess_dfitse(y, x, x_evaluate, weights, robust,
+                loess_dfitse(y, x, x_evaluate, weights, w_robust,
                              gaussian_family, span, degree, nonparametric,
                              order_drop_sqr, sum_drop_sqr, D, N, M, fit, L)
             else:
-                loess_dfit(y, x, x_evaluate, robust, span, degree,
+                loess_dfit(y, x, x_evaluate, w_robust, span, degree,
                            nonparametric, order_drop_sqr, sum_drop_sqr, D, N,
                            M, fit)
         else:
@@ -2366,10 +2390,14 @@ cdef void pred_(const double* y, const double* x_, double* new_x, int D,
         if se and not fatal:
             for i in range(N):
                 k = <size_t> i * M
-                for j in range(M):
-                    p = k + <size_t> j
-                    L[p] = L[p] / weights[i]
-                    L[p] = L[p] * L[p]
+                if weights[i] != 0:
+                    for j in range(M):
+                        p = k + <size_t> j
+                        L[p] = (L[p] * L[p]) / weights[i]
+                else:
+                    for j in range(M):
+                        p = k + <size_t> j
+                        L[p] = 0
             for i in range(M):
                 tmp = 0
                 for j in range(N):
@@ -2378,6 +2406,7 @@ cdef void pred_(const double* y, const double* x_, double* new_x, int D,
     free(x)
     free(x_tmp)
     free(x_evaluate)
+    free(w_robust)
     free(L)
     free(order_parametric)
     free(order_drop_sqr)
@@ -2386,122 +2415,11 @@ cdef void pred_(const double* y, const double* x_, double* new_x, int D,
 # Statistical distributions (misc.c)
 ###############################################################################
 
-cdef double invigauss_quick(double p) noexcept nogil:
-    # Rational approximation to inverse Gaussian distribution. Absolute error
-    # is bounded by 4.5e-4. Reference: Abramowitz and Stegun, page 933.
-    # Assumption: 0 < p < 1.
-    cdef bint lower
-    cdef double t, n, d, q
-    if p == 0.5:
-        return 0
-    lower = p < 0.5
-    p = p if lower else 1 - p
-    t = sqrt(-2 * log(p))
-    n = (0.010328 * t + 0.802853) * t + 2.515517
-    d = ((0.001308 * t + 0.189269) * t + 1.432788) * t + 1.000000
-    q = n / d - t if lower else t - n / d
-    return q
-
-
-cdef double invibeta_quick(double p, double a, double b) noexcept nogil:
-    # Quick approximation to inverse incomplete beta function, by matching
-    # first two moments with the Gaussian distribution. Assumption: 0 < p < 1,
-    # a, b > 0.
-    cdef double x, m, s, value
-    x = a + b
-    m = a / x
-    s = sqrt((a * b) / (x * x * (x + 1)))
-    value = invigauss_quick(p) * s + m
-    value = 1.0 if 1.0 < value else value
-    return 0.0 if 0.0 > value else value
-
-
-cdef double invibeta(double p, double a, double b) noexcept nogil:
-    # Inverse incomplete beta function. Assumption: 0 <= p <= 1, a, b > 0.
-    cdef int i
-    cdef double ql, qr, qm, qdiff, pl, pr, pm, pdiff
-    qm = 0
-    if p == 0 or p == 1:
-        return p
-
-    # Initialize [ql, qr] containing the root
-    ql = qr = invibeta_quick(p, a, b)
-    if ql != ql:
-        # The original's bracketing loops below never terminate when the
-        # initial guess is NaN, e.g. when the degrees of freedom are negative
-        # (which can happen when fitting a few points with surface='direct')
-        return ql
-    pl = pr = ibeta(ql, a, b)
-    if pl == p:
-        return ql
-    if pl < p:
-        while True:
-            qr += 0.05
-            if qr >= 1:
-                pr = qr = 1
-                break
-            pr = ibeta(qr, a, b)
-            if pr == p:
-                return pr
-            if pr > p:
-                break
-    else:
-        while True:
-            ql -= 0.05
-            if ql <= 0:
-                pl = ql = 0
-                break
-            pl = ibeta(ql, a, b)
-            if pl == p:
-                return pl
-            if pl < p:
-                break
-
-    # A few steps of bisection
-    for i in range(5):
-        qm = (ql + qr) / 2
-        pm = ibeta(qm, a, b)
-        qdiff = qr - ql
-        pdiff = pm - p
-        if abs(qdiff) < DBL_EPSILON * qm or abs(pdiff) < DBL_EPSILON:
-            return qm
-        if pdiff < 0:
-            ql = qm
-            pl = pm
-        else:
-            qr = qm
-            pr = pm
-
-    # A few steps of secant
-    for i in range(40):
-        qm = ql + (p - pl) * (qr - ql) / (pr - pl)
-        pm = ibeta(qm, a, b)
-        qdiff = qr - ql
-        pdiff = pm - p
-        if abs(qdiff) < 2 * DBL_EPSILON * qm or abs(pdiff) < 2 * DBL_EPSILON:
-            return qm
-        if pdiff < 0:
-            ql = qm
-            pl = pm
-        else:
-            qr = qm
-            pr = pm
-
-    # No convergence
-    return qm
-
-
-cdef double qt(double p, double df) noexcept nogil:
-    cdef double t
-    t = invibeta(abs(2 * p - 1), 0.5, df / 2)
-    return (1 if p > 0.5 else -1) * sqrt(t * df / (1 - t))
-
-
-cdef double pf(double q, double df1, double df2) noexcept nogil:
+cdef double pf(double q, double df1, double df2) except -1.0 nogil:
     return ibeta(q * df1 / (df2 + q * df1), df1 / 2, df2 / 2)
 
 
-cdef double ibeta(double x, double a, double b) noexcept nogil:
+cdef double ibeta(double x, double a, double b) except -1.0 nogil:
     # Incomplete beta function. Reference: Abramowitz and Stegun, 26.5.8.
     # Assumptions: 0 <= x <= 1; a, b > 0.
     cdef bint flipped = False
@@ -2713,7 +2631,7 @@ cdef class loess_control:
         Maximum cell size of the kd-tree. Suppose k = floor(n*cell*span),
         where n is the number of observations, and span the smoothing
         parameter. Then, a cell is further divided if the number of
-        observations within it is greater than or equal to k. This
+        observations within it is greater than k. This
         option is only used if the surface is interpolated.
     """
     cdef str _surface
@@ -2927,11 +2845,11 @@ cdef class loess_model:
 
     @family.setter
     def family(self, value):
-        if value.lower()  not in ('symmetric', 'gaussian'):
+        if value.lower() not in ('symmetric', 'gaussian'):
             raise ValueError(
                 "Invalid value for the 'family' argument: "
                 "should be in ('symmetric', 'gaussian').")
-        self._family = value.encode('utf-8').decode('utf-8')
+        self._family = value.lower()
 
     @property
     def parametric(self):
@@ -3174,13 +3092,18 @@ cdef class loess_confidence_intervals:
             raise ValueError("Cannot compute confidence intervals "
                              "without standard errors.")
 
+        if not (math.isfinite(pred._df) and pred._df > 0):
+            raise ValueError(
+                f'degrees of freedom ({pred._df:,}) must be finite and '
+                f'positive to compute confidence intervals')
+
         # `pointwise` in misc.c
         pred_fit = pred._fit
         pred_se_fit = pred._se_fit
         ci_fit = self._fit = np.empty(pred._m, dtype=np.float64)
         ci_upper = self._upper = np.empty(pred._m, dtype=np.float64)
         ci_lower = self._lower = np.empty(pred._m, dtype=np.float64)
-        t_dist = qt(1 - (1 - coverage) / 2, pred._df)
+        t_dist = stdtrit(pred._df, 1 - (1 - coverage) / 2)
         for i in range(pred._m):
             limit = pred_se_fit[i] * t_dist
             fit = pred_fit[i]

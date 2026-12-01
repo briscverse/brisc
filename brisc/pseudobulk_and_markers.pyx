@@ -22,15 +22,15 @@ def get_detection_rate(const unsigned[:, ::1] detection_count,
         for cell_type in range(num_cell_types):
             num_cells = num_cells_per_cell_type[cell_type]
             for gene in range(num_genes):
-                detection_rate[cell_type, gene] = \
-                    <float> detection_count[cell_type, gene] / num_cells
+                detection_rate[cell_type, gene] = <float>(
+                    <double> detection_count[cell_type, gene] / num_cells)
     else:
         for cell_type in prange(num_cell_types, nogil=True,
                                 num_threads=num_threads):
             num_cells = num_cells_per_cell_type[cell_type]
             for gene in range(num_genes):
-                detection_rate[cell_type, gene] = \
-                    <float> detection_count[cell_type, gene] / num_cells
+                detection_rate[cell_type, gene] = <float>(
+                    <double> detection_count[cell_type, gene] / num_cells)
 
 
 def get_detection_rate_and_fold_change(
@@ -57,10 +57,11 @@ def get_detection_rate_and_fold_change(
         background_num_cells = total_num_cells - num_cells
         for gene in range(num_genes):
             count = detection_count[cell_type, gene]
-            pair_detection_rate = <float> count / num_cells
+            pair_detection_rate = <float>(<double> count / num_cells)
             background_count = total_detection_count[gene] - count
-            pair_fold_change = pair_detection_rate * \
-                background_num_cells / background_count
+            pair_fold_change = <float>(
+                (<double> count * background_num_cells) /
+                (num_cells * background_count))
             detection_rate[cell_type, gene] = pair_detection_rate
             fold_change[cell_type, gene] = pair_fold_change
 
@@ -92,10 +93,11 @@ def get_detection_rate_and_fold_change_and_pareto_candidates(
         background_num_cells = total_num_cells - num_cells
         for gene in range(num_genes):
             count = detection_count[cell_type, gene]
-            pair_detection_rate = <float> count / num_cells
+            pair_detection_rate = <float>(<double> count / num_cells)
             background_count = total_detection_count[gene] - count
-            pair_fold_change = pair_detection_rate * \
-                background_num_cells / background_count
+            pair_fold_change = <float>(
+                (<double> count * background_num_cells) /
+                (num_cells * background_count))
             detection_rate[cell_type, gene] = pair_detection_rate
             fold_change[cell_type, gene] = pair_fold_change
             is_pareto[cell_type, gene] = \
@@ -336,7 +338,8 @@ def groupby_getnnz_csr(const signed_integer[::1] indices,
                     nnz[group, indices[gene]] += 1
     elif num_threads <= num_groups:
         # Enough groups to keep all threads busy: parallelize over groups
-        for group in prange(num_groups, nogil=True, num_threads=num_threads):
+        for group in prange(num_groups, nogil=True, num_threads=num_threads,
+                            schedule='static', chunksize=1):
             nnz[group, :] = 0
             for cell in range(0 if group == 0 else group_ends[group - 1],
                               group_ends[group]):
@@ -425,7 +428,8 @@ def groupby_getnnz_csr_for_gene_subset(const signed_integer[::1] indices,
                     nnz[group, column] += 1
     elif num_threads <= num_groups:
         # Enough groups to keep all threads busy: parallelize over groups
-        for group in prange(num_groups, nogil=True, num_threads=num_threads):
+        for group in prange(num_groups, nogil=True, num_threads=num_threads,
+                            schedule='static', chunksize=1):
             nnz[group, :] = 0
             for cell in range(0 if group == 0 else group_ends[group - 1],
                               group_ends[group]):
@@ -531,7 +535,8 @@ def groupby_getnnz_and_total_csr_for_gene_subset(
                     total[group, column] += <double> data[gene]
     elif num_threads <= num_groups:
         # Enough groups to keep all threads busy: parallelize over groups
-        for group in prange(num_groups, nogil=True, num_threads=num_threads):
+        for group in prange(num_groups, nogil=True, num_threads=num_threads,
+                            schedule='static', chunksize=1):
             nnz[group, :] = 0
             total[group, :] = 0
             for cell in range(0 if group == 0 else group_ends[group - 1],
@@ -604,7 +609,7 @@ def groupby_sum_csr(const numeric[::1] data,
                     const signed_integer[::1] indptr,
                     const unsigned[::1] group_indices,
                     const unsigned[::1] group_ends,
-                    unsigned[:, ::1] result,
+                    unsigned long long[:, ::1] result,
                     unsigned num_threads):
     cdef unsigned group, cell, row, num_groups = group_ends.shape[0], \
         num_genes = result.shape[1]
@@ -630,10 +635,11 @@ def groupby_sum_csr(const numeric[::1] data,
                                   <unsigned long long> indptr[row + 1]):
                     # Add the value at this cell and gene to
                     # the total for this group and gene
-                    result[group, indices[gene]] += <unsigned> data[gene]
+                    result[group, indices[gene]] += \
+                        <unsigned long long> data[gene]
     else:
-        for group in prange(num_groups, nogil=True,
-                            num_threads=num_threads):
+        for group in prange(num_groups, nogil=True, num_threads=num_threads,
+                            schedule='static', chunksize=1):
             result[group, :] = 0
             for cell in range(
                     0 if group == 0 else group_ends[group - 1],
@@ -641,7 +647,8 @@ def groupby_sum_csr(const numeric[::1] data,
                 row = group_indices[cell]
                 for gene in range(<unsigned long long> indptr[row],
                                   <unsigned long long> indptr[row + 1]):
-                    result[group, indices[gene]] += <unsigned> data[gene]
+                    result[group, indices[gene]] += \
+                        <unsigned long long> data[gene]
 
 
 def groupby_sum_csc(const numeric[::1] data,
@@ -649,7 +656,7 @@ def groupby_sum_csc(const numeric[::1] data,
                     const signed_integer[::1] indptr,
                     const int[::1] group_map,
                     const bint has_missing,
-                    unsigned[:, ::1] result,
+                    unsigned long long[:, ::1] result,
                     unsigned num_threads):
     cdef unsigned gene, thread_index, num_genes = result.shape[1]
     cdef int group
@@ -672,13 +679,13 @@ def groupby_sum_csc(const numeric[::1] data,
 
                     # Add the value at this cell and gene to the total for this
                     # group and gene
-                    result[group, gene] += <unsigned> data[cell]
+                    result[group, gene] += <unsigned long long> data[cell]
         else:
             for gene in range(num_genes):
                 for cell in range(<unsigned long long> indptr[gene],
                                   <unsigned long long> indptr[gene + 1]):
                     group = group_map[indices[cell]]
-                    result[group, gene] += <unsigned> data[cell]
+                    result[group, gene] += <unsigned long long> data[cell]
     else:
         if has_missing:
             with nogil, parallel(num_threads=num_threads):
@@ -691,7 +698,7 @@ def groupby_sum_csc(const numeric[::1] data,
                         group = group_map[indices[cell]]
                         if group == -1:
                             continue
-                        result[group, gene] += <unsigned> data[cell]
+                        result[group, gene] += <unsigned long long> data[cell]
         else:
             with nogil, parallel(num_threads=num_threads):
                 thread_index = threadid()
@@ -701,7 +708,7 @@ def groupby_sum_csc(const numeric[::1] data,
                     for cell in range(<unsigned long long> indptr[gene],
                                       <unsigned long long> indptr[gene + 1]):
                         group = group_map[indices[cell]]
-                        result[group, gene] += <unsigned> data[cell]
+                        result[group, gene] += <unsigned long long> data[cell]
 
 
 def pareto_front(float[:, ::1] detection_rate,

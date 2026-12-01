@@ -2,16 +2,23 @@
 
 from cython.parallel cimport parallel, prange, threadid
 from libc.float cimport FLT_MAX
+from libc.math cimport INFINITY
 from libcpp.algorithm cimport nth_element, sort
-from libcpp.cmath cimport abs, erfc, exp, floor, log, log1p, sqrt
+from libcpp.cmath cimport abs, exp, log, log1p, sqrt
 from .cyutils cimport get_thread_offset, max_heap_pop, max_heap_replace_top, \
     numeric, signed_integer, srand, rand, randint
+
+
+ctypedef fused sim_signed_integer:
+    int
+    long long
 
 
 cdef double log_one_half = -0.6931471805599453
 cdef double log_sqrt_2_pi = 0.91893853320467274
 cdef double one_over_sqrt_2 = 0.70710678118654752
 cdef double one_over_sqrt_pi = 0.5641895835477563
+cdef double one_over_sqrt_2_pi = 0.39894228040143268
 cdef double[5] gamma_A = [
     8.11614167470508450300E-4, -5.95061904284301438324E-4,
     7.93650340457716943945E-4, -2.77777777730099687205E-3,
@@ -24,20 +31,20 @@ cdef double[6] gamma_C = [
     -3.51815701436523470549E2, -1.70642106651881159223E4,
     -2.20528590553854454839E5, -1.13933444367982507207E6,
     -2.53252307177582951285E6, -2.01889141433532773231E6]
-cdef double[6] P = [
-    0.5641895835477550741253201704,
-    1.275366644729965952479585264,
-    5.019049726784267463450058,
-    6.1602098531096305440906,
-    7.409740605964741794425,
-    2.97886562639399288862]
-cdef double[6] Q = [
-    2.260528520767326969591866945,
-    9.396034016235054150430579648,
-    12.0489519278551290360340491,
-    17.08144074746600431571095,
-    9.608965327192787870698,
-    3.3690752069827527677]
+# Degree-10 Chebyshev approximation to erfcx(x) / t for t = 3.75 / (3.75 + x),
+# x >= 0 (max relative error 2.5e-8)
+cdef double[11] erfcx_coef = [
+    -0.070918736986816944,
+    0.24665835140170073,
+    -0.2505712652429285,
+    0.27356384247988774,
+    -0.023667310554798489,
+    0.13092691145822899,
+    0.11296493483929962,
+    0.13508050456999735,
+    0.14506067790863006,
+    0.15045152832819303,
+    0.15045055162645429]
 
 
 cdef inline double p1evl(const double x,
@@ -62,36 +69,6 @@ cdef inline double polevl(const double x,
     for i in range(1, N):
         ans = ans * x + coef[i]
     return ans
-
-
-cdef inline double log_erfc(const double x) noexcept nogil:
-    # Based on GSL's gsl_sf_log_erfc_e at
-    # github.com/ampl/gsl/blob/master/specfunc/erfc.c#L306
-
-    cdef double y, series
-
-    if x * x < 0.02460783300575925:
-        y = x * one_over_sqrt_pi
-        series = 0.00048204
-        series = y * series - 0.00142906
-        series = y * series + 0.0013200243174
-        series = y * series + 0.0009461589032
-        series = y * series - 0.0045563339802
-        series = y * series + 0.00556964649138
-        series = y * series + 0.00125993961762116
-        series = y * series - 0.01621575378835404
-        series = y * series + 0.02629651521057465
-        series = y * series - 0.001829764677455021
-        series = y * series - 0.09439510239319526
-        series = y * series + 0.28613578213673563
-        series = y * series + 1
-        series = y * series + 1
-        return -2 * y * series
-    elif x > 8:
-        return log(polevl(x, &P[0], 6) / p1evl(x, &Q[0], 6)) - \
-            x * x
-    else:
-        return log(erfc(x))
 
 
 cdef inline double gammaln(double x) noexcept nogil:
@@ -137,60 +114,132 @@ cdef inline double gammaln(double x) noexcept nogil:
         return q + polevl(p, &gamma_A[0], 5) / x
 
 
-cdef inline double binom_logsf_term(
-        const unsigned j,
-        const unsigned n,
-        const double log_p,
-        const double log1p_q,
-        const double gammaln_n_plus_1) noexcept nogil:
-    return gammaln_n_plus_1 - gammaln(j + 1) - \
-        gammaln(n - j + 1) + j * log_p + (n - j) * log1p_q
+cdef inline double betacf(const double a,
+                          const double b,
+                          const double x) noexcept nogil:
+    # Modified Lentz's method for the continued fraction of the regularized
+    # incomplete beta function I_x(a, b) (DLMF 8.17.22). Caller guarantees
+    # 0 < x < 1 and x < (a + 1) / (a + b + 2).
+    cdef double qab = a + b, qap = a + 1.0, qam = a - 1.0
+    cdef double c = 1.0, d = 1.0 - qab * x / qap, h, aa, delta, m2
+    cdef int m
+
+    if abs(d) < 1e-30:
+        d = 1e-30
+    d = 1.0 / d
+    h = d
+    for m in range(1, 100_000):
+        m2 = 2.0 * m
+        # Even step
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < 1e-30:
+            d = 1e-30
+        c = 1.0 + aa / c
+        if abs(c) < 1e-30:
+            c = 1e-30
+        d = 1.0 / d
+        h *= d * c
+        # Odd step
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < 1e-30:
+            d = 1e-30
+        c = 1.0 + aa / c
+        if abs(c) < 1e-30:
+            c = 1e-30
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 1e-7:
+            break
+    return h
+
+
+cdef inline double erfcx_fast(const double x) noexcept nogil:
+    cdef double t = 3.75 / (3.75 + x)
+    return t * polevl(t, &erfcx_coef[0], 11)
+
+
+cdef inline double log_erfc_small(const double x) noexcept nogil:
+    # Small-|x| Taylor series for log(erfc(x)) from GSL (valid for |x| < 0.15)
+    cdef double y = x * one_over_sqrt_pi
+    cdef double series = 0.02629651521057465
+    series = y * series - 0.001829764677455021
+    series = y * series - 0.09439510239319526
+    series = y * series + 0.28613578213673563
+    series = y * series + 1.0
+    series = y * series + 1.0
+    return -2.0 * y * series
+
+
+cdef inline double lr_logsf_upper(const double m,
+                                  const double n,
+                                  const double p,
+                                  const double q,
+                                  const bint complement) noexcept nogil:
+    # Lugannani-Rice discrete saddlepoint approximation to
+    # log P(Binomial(n, p) >= m) (or log(1 - P(...)) when `complement=True`)
+    # for m > n * p (O(1) time, ~5e-4 max rel err for n * p * q > 100).
+    cdef double inv_n = 1.0 / n, phat = m * inv_n, qhat = (n - m) * inv_n
+    cdef double D = m * log(phat / p) + (n - m) * log(qhat / q)
+    cdef double w = sqrt(2.0 * D)
+    cdef double inv_u = (q * phat) / ((phat - p) * sqrt(m * qhat))
+    cdef double val = 0.5 * erfcx_fast(w * one_over_sqrt_2) + \
+        one_over_sqrt_2_pi * (inv_u - 1.0 / w)
+    cdef double q_tail
+    if not complement:
+        return -D + log(val)
+    q_tail = exp(-D) * val
+    if q_tail < 1e-3:
+        return -q_tail * (1.0 + q_tail * (0.5 + q_tail / 3.0))
+    return log(1.0 - q_tail)
 
 
 cdef inline double binom_logsf(const unsigned k,
                                const unsigned n,
                                const double p) noexcept nogil:
-    cdef unsigned j, j_max
-    cdef double mu, sigma, z
-    cdef double sum_exp, max_term, term, log_p, log1p_q, \
-        gammaln_n_plus_1
+    # Log survival function: log P(Binomial(n, p) > k) = log I_p(k + 1, n - k).
+    # Uses the O(1) Lugannani-Rice saddlepoint approximation (with an
+    # Edgeworth-corrected normal right at the mean) when n * p * (1 - p) is
+    # large and k is away from the endpoints (where betacf takes O(sqrt(n))
+    # iterations), and exact betacf otherwise (which converges in <= ~25
+    # iterations there).
+    cdef double a, b, q, npq, mu, diff, sigma, z, z_corr, log_bt, log_q
 
-    # Use the normal approximation when n * p and n * (1 - p) are
-    # both greater than 10; add 0.5 for continuity correction
-    if n * p > 10 and n * (1 - p) > 10:
-        mu = n * p
-        sigma = sqrt(mu * (1 - p))
-        z = (k + 0.5 - mu) / sigma
-        return log_erfc(z * one_over_sqrt_2) + log_one_half
+    if k >= n or p <= 0.0:
+        return -INFINITY
+    if p >= 1.0:
+        return 0.0
 
-    # Otherwise, compute the exact binomial p-value
-    log_p = log(p)
-    log1p_q = log1p(-p)
-    gammaln_n_plus_1 = gammaln(n + 1)
+    q = 1.0 - p
+    npq = n * p * q
+    mu = n * p
+    diff = k + 0.5 - mu
+    # Lower tail: by Bernstein's inequality, P(Binomial(n, p) <= k) <=
+    # exp(-d^2 / (2 * (npq + d / 3))) for d = mu - (k + 0.5) > 0, so
+    # -log(1 - P(<= k)) < 2e-48 < 0.5 * FLT_TRUE_MIN, rounding to 0.0f
+    if diff < 0.0 and diff * diff > 220.0 * (npq - diff / 3.0):
+        return 0.0
+    if npq > 100.0 and k >= 10 and n - k >= 10:
+        if diff * diff < 0.0025 * npq:
+            sigma = sqrt(npq)
+            z = diff / sigma
+            z_corr = z + (1.0 - 2.0 * p) / (6.0 * sigma) * (1.0 - z * z)
+            return log_erfc_small(z_corr * one_over_sqrt_2) + log_one_half
+        if k + 1 > mu:
+            return lr_logsf_upper(k + 1, n, p, q, False)
+        return lr_logsf_upper(n - k, n, q, p, True)
 
-    # Find `j_max`, the value of `j` with the largest binomial term
-    # (the `term` variabel below). For a binomial distribution, the
-    # mode (maximum probability) occurs at `floor((n + 1) * p)`.
-    # However, since we are summing from `k + 1` to `n`, not 0 to
-    # `n`, we need to ensure `j_max` is at least `k + 1`.
-    j_max = <unsigned> floor((n + 1) * p)
-    if j_max <= k:
-        j_max = k + 1
-
-    max_term = binom_logsf_term(j_max, n, log_p, log1p_q,
-                                gammaln_n_plus_1)
-
-    # Sum the terms of the binomial via the logsumexp trick. This
-    # improves numerical stability by subtracting off the max term
-    # from each term before exponentiation, then adding back the
-    # max term at the end.
-    sum_exp = 0
-    for j in range(k + 1, n + 1):
-        term = binom_logsf_term(j, n, log_p, log1p_q,
-                                gammaln_n_plus_1)
-        sum_exp += exp(term - max_term)
-
-    return log(sum_exp) + max_term
+    a = k + 1
+    b = n - k
+    log_bt = gammaln(a + b) - gammaln(a) - gammaln(b) + \
+        a * log(p) + b * log1p(-p)
+    if p < (a + 1.0) / (a + b + 2.0):
+        return log_bt - log(a) + log(betacf(a, b, p))
+    else:
+        log_q = log_bt - log(b) + log(betacf(b, a, q))
+        return log1p(-exp(log_q))
 
 
 cdef extern from * nogil:
@@ -274,10 +323,9 @@ def compute_obs(const unsigned[::1] detection_counts,
     # - (2) as the number of cells where gene j is expressed
     # - (3) as the number of cells where both genes i and j are expressed
     # then obs[i, j] = (1) + (2) - 2 * (3)
-    cdef unsigned detection_counts_i, cell, gene_i, gene_j, thread_index, \
+    cdef unsigned detection_counts_i, cell, thread_index, \
         num_genes = detection_counts.shape[0]
-    cdef unsigned long long i, j, i_start, i_end, j_end, \
-        num_cells = indptr.shape[0] - 1
+    cdef unsigned long long i, j, num_cells = indptr.shape[0] - 1
     cdef signed_integer indices_i
 
     num_threads = min(num_threads, min(num_cells, num_genes))
@@ -300,7 +348,8 @@ def compute_obs(const unsigned[::1] detection_counts,
                     obs[indices_i, indices[j]] -= 2
     else:
         with nogil:
-            for i in prange(num_genes, num_threads=num_threads):
+            for i in prange(num_genes, num_threads=num_threads,
+                            schedule='static', chunksize=1):
                 detection_counts_i = detection_counts[i]
                 for j in range(i + 1, num_genes):
                     obs[i, j] = detection_counts_i + detection_counts[j]
@@ -345,8 +394,8 @@ def compute_S(const unsigned[:, ::1] obs,
                     p=(c_i * (num_cells - c_j) + (num_cells - c_i) * c_j) *
                     inverse_num_cells_squared)
     else:
-        for i in prange(num_genes, nogil=True,
-                        num_threads=num_threads):
+        for i in prange(num_genes, nogil=True, num_threads=num_threads,
+                        schedule='static', chunksize=1):
             c_i = detection_counts[i]
             for j in range(i + 1, num_genes):
                 c_j = detection_counts[j]
@@ -363,8 +412,8 @@ def compute_cxds(
         float[::1] cxds_scores,
         unsigned num_threads):
 
-    cdef unsigned cell, gene_i, gene_j, thread_index
-    cdef unsigned long long i, j, i_start, i_end, j_end, \
+    cdef unsigned cell, thread_index
+    cdef unsigned long long i, j, gene_i, gene_j, \
         num_cells = indptr.shape[0] - 1
     cdef float cxds_score
     cdef unsigned start_row, end_row
@@ -402,7 +451,7 @@ def compute_cxds(
 
 def get_simulated_doublets_max_nnz(const signed_integer[::1] indptr,
                                    const unsigned long long num_cells,
-                                   const unsigned long long seed):
+                                   const long long seed):
     cdef unsigned long long max_nnz = 0, state = srand(seed)
     cdef unsigned sim_index, cell_i, cell_j
 
@@ -419,13 +468,13 @@ def get_simulated_doublets_max_nnz(const signed_integer[::1] indptr,
 def simulate_doublets(const numeric[::1] data,
                       const signed_integer[::1] indices,
                       const signed_integer[::1] indptr,
-                      signed_integer[::1] sim_indices,
-                      signed_integer[::1] sim_indptr,
+                      sim_signed_integer[::1] sim_indices,
+                      sim_signed_integer[::1] sim_indptr,
                       const unsigned long long num_cells,
-                      const unsigned long long seed):
+                      const long long seed):
 
     cdef unsigned long long i, j, i_end, j_end, nnz = 0, state = srand(seed), \
-        coinflip_state = srand(seed + 1)
+        coinflip_state = srand(<unsigned long long> seed + 1)
     cdef unsigned sim_index, cell_i, cell_j
 
     sim_indptr[0] = 0
@@ -436,17 +485,12 @@ def simulate_doublets(const numeric[::1] data,
         i_end = indptr[cell_i + 1]
         j = indptr[cell_j]
         j_end = indptr[cell_j + 1]
-        if i == i_end or j == j_end:
-            sim_indptr[sim_index] = nnz
-            continue
-        while True:
+        while i < i_end and j < j_end:
             if indices[i] == indices[j]:
                 sim_indices[nnz] = indices[i]
                 nnz = nnz + 1
                 i = i + 1
                 j = j + 1
-                if i == i_end or j == j_end:
-                    break
             elif indices[i] < indices[j]:
                 # `rand(&coinflip_state) & 1` gives a random Boolean; only
                 # coin-flip if `data[i] == 1`
@@ -454,15 +498,11 @@ def simulate_doublets(const numeric[::1] data,
                     sim_indices[nnz] = indices[i]
                     nnz = nnz + 1
                 i = i + 1
-                if i == i_end:
-                    break
             else:
                 if data[j] > <numeric> 1 or rand(&coinflip_state) & 1:
                     sim_indices[nnz] = indices[j]
                     nnz = nnz + 1
                 j = j + 1
-                if j == j_end:
-                    break
         # Process the tails
         while i < i_end:
             if data[i] > <numeric> 1 or rand(&coinflip_state) & 1:
@@ -497,11 +537,11 @@ def call_doublets(const float[::1] cxds_scores,
         if batch_indices.shape[0] == 0:  # `batch_column is None`
             if num_threads <= 1 or num_cells < parallel_threshold:
                 for i in range(num_cells):
-                    singlets[i] = cxds_scores[i] < median_cxds_score_sim
+                    singlets[i] = cxds_scores[i] <= median_cxds_score_sim
             else:
                 for i in prange(num_cells, nogil=True,
                                 num_threads=num_threads):
-                    singlets[i] = cxds_scores[i] < median_cxds_score_sim
+                    singlets[i] = cxds_scores[i] <= median_cxds_score_sim
         else:  # `batch_column is not None`
             # Same as when `batch_column is None`, but use `batch_indices[i]`
             # instead of `i` on the left, and also assign `doublet_scores`
@@ -510,23 +550,23 @@ def call_doublets(const float[::1] cxds_scores,
                 if num_threads <= 1 or num_cells < parallel_threshold:
                     for i in range(num_cells):
                         singlets[batch_indices[i]] = \
-                            cxds_scores[i] < median_cxds_score_sim
+                            cxds_scores[i] <= median_cxds_score_sim
                 else:
                     for i in prange(num_cells, nogil=True,
                                     num_threads=num_threads):
                         singlets[batch_indices[i]] = \
-                            cxds_scores[i] < median_cxds_score_sim
+                            cxds_scores[i] <= median_cxds_score_sim
             else:  # `return scores`
                 if num_threads <= 1 or num_cells < parallel_threshold:
                     for i in range(num_cells):
                         singlets[batch_indices[i]] = \
-                            cxds_scores[i] < median_cxds_score_sim
+                            cxds_scores[i] <= median_cxds_score_sim
                         doublet_scores[batch_indices[i]] = cxds_scores[i]
                 else:
                     for i in prange(num_cells, nogil=True,
                                     num_threads=num_threads):
                         singlets[batch_indices[i]] = \
-                            cxds_scores[i] < median_cxds_score_sim
+                            cxds_scores[i] <= median_cxds_score_sim
                         doublet_scores[batch_indices[i]] = cxds_scores[i]
     else:  # `doublet_fraction is not None`
         # Call a fixed fraction of cells as doublets; `median_cxds_score_sim`

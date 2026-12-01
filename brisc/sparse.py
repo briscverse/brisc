@@ -8,8 +8,8 @@ import operator
 from scipy import sparse
 from scipy.sparse._compressed import _cs_matrix
 from typing import Any
-from .utils import bitview, check_type, import_cython, sparse_equal, \
-    X_DTYPES
+from .utils import bitview, import_cython, max_threads, \
+    process_num_threads, sparse_equal, X_DTYPES
 import_cython({'cysparse': (
     'cast', 'check_bounds_only', 'check_bounds_and_negative_indices',
     'check_bounds_and_wrap_around', 'csr_column_index1', 'csr_column_index2',
@@ -109,9 +109,18 @@ def _process_slice(sl, num):
 
 
 class cs_matrix(_cs_matrix):
-    _num_threads = os.cpu_count()
+    _num_threads = max_threads()
     _has_sorted_indices = None
     _has_canonical_format = None
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if not self.data.flags.c_contiguous:
+            self.data = np.ascontiguousarray(self.data)
+        if not self.indices.flags.c_contiguous:
+            self.indices = np.ascontiguousarray(self.indices)
+        if not self.indptr.flags.c_contiguous:
+            self.indptr = np.ascontiguousarray(self.indptr)
 
     def __getitem__(self, key):
         index, new_shape = self._validate_indices(key)
@@ -178,7 +187,9 @@ class cs_matrix(_cs_matrix):
             elif row.ndim == 2 and row.shape[1] == 1 and \
                     (col.ndim == 1 or col.shape[0] == 1):
                 # outer indexing
-                res = self._get_columnXarray(row[:, 0], col.ravel())
+                res = self._get_columnXarray(
+                    np.ascontiguousarray(row[:, 0]),
+                    np.ascontiguousarray(col.ravel()))
             else:
                 # inner indexing
                 row, col = self._broadcast_arrays(row, col)
@@ -233,8 +244,8 @@ class cs_matrix(_cs_matrix):
         cast(self.indices, indices, self._num_threads)
         cast(self.indptr, indptr, self._num_threads)
         if copy:
-            result = \
-                self.__class__((self.data, indices, indptr), shape=self.shape)
+            result = self.__class__(
+                (self.data.copy(), indices, indptr), shape=self.shape)
             result._num_threads = self._num_threads
             result._has_sorted_indices = self._has_sorted_indices
             result._has_canonical_format = self._has_canonical_format
@@ -410,10 +421,18 @@ class cs_matrix(_cs_matrix):
                 index.extend(ix.nonzero())
                 array_indices.extend(range(index_ndim, tmp_ndim))
                 index_ndim = tmp_ndim
-            # (u)int32/64 integer array
-            elif idx.dtype == np.int32 or idx.dtype == np.int64 or \
-                    idx.dtype == np.uint32 or idx.dtype == np.uint64:
+            # Integer array, or empty array (e.g. `np.asarray([])` is float64)
+            elif idx.dtype.kind in 'iu' or \
+                    idx.size == 0 and idx.dtype.kind == 'f':
                 N = self._shape[index_ndim]
+                if idx.size == 0:
+                    idx = idx.astype(np.intp)
+                elif idx.dtype.itemsize < 4:
+                    if idx.dtype.kind == 'u':
+                        idx = idx.astype(np.uint32)
+                    else:
+                        idx = idx.astype(
+                            np.int64 if N > 2_147_483_647 else np.int32)
                 idx = self._asindices(idx, N)
                 index.append(idx)
                 array_indices.append(index_ndim)
@@ -466,23 +485,7 @@ class cs_matrix(_cs_matrix):
                          operations. Set `num_threads=-1` to use all available
                          cores, as determined by `os.cpu_count()`.
         """
-        check_type(num_threads, 'num_threads', int, 'a positive integer or -1')
-        cpu_count = os.cpu_count()
-        if num_threads == -1:
-            num_threads = cpu_count
-        else:
-            num_threads = int(num_threads)
-            if num_threads <= 0:
-                error_message = (
-                    f'num_threads is {num_threads:,}, but must be a positive '
-                    f'integer or -1')
-                raise ValueError(error_message)
-            if num_threads > cpu_count:
-                error_message = (
-                    f'num_threads is {num_threads:,}, but must be at most '
-                    f'os.cpu_count() ({cpu_count})')
-                raise ValueError(error_message)
-        self._num_threads = num_threads
+        self._num_threads = process_num_threads(num_threads)
 
     def _get_intXint(self, row, col):
         major, minor = self._swap((row, col))
@@ -564,7 +567,7 @@ class cs_matrix(_cs_matrix):
                          res_indptr, self._num_threads)
 
         # pass 2: copy indices/data for selected column indices
-        col_order = np.argsort(col)
+        col_order = np.argsort(col, kind='stable')
         nnz = res_indptr[-1]
         res_indices = np.empty(nnz, dtype=index_dtype)
         res_data = np.empty(nnz, dtype=self.dtype)
@@ -574,14 +577,20 @@ class cs_matrix(_cs_matrix):
         result = self.__class__((res_data, res_indices, res_indptr),
                                 shape=new_shape)
         result._num_threads = self._num_threads
-        # `result` is sorted only if `col` is sorted, and canonical only if
-        # strictly monotonically increasing
+        # With a stable sort, `result` preserves sortedness/canonicalness when
+        # `col` is strictly increasing, and is both sorted and canonical when
+        # `col` is sorted (with repeats) and the parent is canonical
         col_sorted = (col[:-1] <= col[1:]).all()
         col_strictly_increasing = col_sorted and (col[:-1] < col[1:]).all()
-        result._has_sorted_indices = \
-            self._has_sorted_indices if col_sorted else False
-        result._has_canonical_format = \
-            self._has_canonical_format if col_strictly_increasing else False
+        if col_strictly_increasing:
+            result._has_sorted_indices = self._has_sorted_indices
+            result._has_canonical_format = self._has_canonical_format
+        elif col_sorted and self._has_canonical_format:
+            result._has_sorted_indices = True
+            result._has_canonical_format = True
+        else:
+            result._has_sorted_indices = None
+            result._has_canonical_format = None
         return result
 
     def _major_index_fancy(self, idx):
@@ -632,14 +641,8 @@ class cs_matrix(_cs_matrix):
         result = self.__class__((res_data, res_indices, res_indptr),
                                 shape=new_shape)
         result._num_threads = self._num_threads
-        # `result` is sorted only if `idx` is sorted, and canonical only if
-        # strictly monotonically increasing
-        idx_sorted = (idx[:-1] <= idx[1:]).all()
-        idx_strictly_increasing = idx_sorted and (idx[:-1] < idx[1:]).all()
-        result._has_sorted_indices = \
-            self._has_sorted_indices if idx_sorted else False
-        result._has_canonical_format = \
-            self._has_canonical_format if idx_strictly_increasing else False
+        result._has_sorted_indices = has_sorted_indices
+        result._has_canonical_format = has_canonical_format
         return result
 
     def _major_slice(self, idx, copy=False):
@@ -680,18 +683,20 @@ class cs_matrix(_cs_matrix):
             has_canonical_format = self._has_canonical_format
             has_sorted_indices = self._has_sorted_indices
         else:
+            if M == 1:
+                step = 1
             nnz = res_indptr[-1]
             res_indices = np.empty(nnz, dtype=index_dtype)
             res_data = np.empty(nnz, dtype=self.dtype)
             if self._has_canonical_format:
-                csr_row_slice(start, stop, step, self.indptr, self.indices,
+                csr_row_slice(start, step, M, self.indptr, self.indices,
                               bitview(self.data), res_indptr, res_indices,
                               bitview(res_data), self._num_threads)
                 has_canonical_format = True
                 has_sorted_indices = True
             elif self._has_canonical_format is None:
                 has_canonical_format, has_sorted_indices = csr_row_slice_check(
-                    start, stop, step, self.indptr, self.indices,
+                    start, step, M, self.indptr, self.indices,
                     bitview(self.data), res_indptr, res_indices,
                     bitview(res_data), self._num_threads)
                 # Propagate non-canonicalness to parent
@@ -700,7 +705,7 @@ class cs_matrix(_cs_matrix):
                 if has_sorted_indices is False:
                     self._has_sorted_indices = False
             else:
-                csr_row_slice(start, stop, step, self.indptr, self.indices,
+                csr_row_slice(start, step, M, self.indptr, self.indices,
                               bitview(self.data), res_indptr, res_indices,
                               bitview(res_data), self._num_threads)
                 has_canonical_format = False
@@ -738,7 +743,7 @@ class cs_matrix(_cs_matrix):
                           res_indptr, self._num_threads)
 
         # pass 2: copy indices/data for selected idxs
-        col_order = np.argsort(idx)
+        col_order = np.argsort(idx, kind='stable')
         nnz = res_indptr[-1]
         res_indices = np.empty(nnz, dtype=index_dtype)
         res_data = np.empty(nnz, dtype=self.dtype)
@@ -748,14 +753,20 @@ class cs_matrix(_cs_matrix):
         result = self.__class__((res_data, res_indices, res_indptr),
                                 shape=new_shape)
         result._num_threads = self._num_threads
-        # `result` is sorted only if `idx` is sorted, and canonical only if
-        # strictly monotonically increasing
+        # With a stable sort, `result` preserves sortedness/canonicalness when
+        # `idx` is strictly increasing, and is both sorted and canonical when
+        # `idx` is sorted (with repeats) and the parent is canonical
         idx_sorted = (idx[:-1] <= idx[1:]).all()
         idx_strictly_increasing = idx_sorted and (idx[:-1] < idx[1:]).all()
-        result._has_sorted_indices = \
-            self._has_sorted_indices if idx_sorted else False
-        result._has_canonical_format = \
-            self._has_canonical_format if idx_strictly_increasing else False
+        if idx_strictly_increasing:
+            result._has_sorted_indices = self._has_sorted_indices
+            result._has_canonical_format = self._has_canonical_format
+        elif idx_sorted and self._has_canonical_format:
+            result._has_sorted_indices = True
+            result._has_canonical_format = True
+        else:
+            result._has_sorted_indices = None
+            result._has_canonical_format = None
         return result
 
     def _minor_slice(self, idx, copy=False):
@@ -826,7 +837,8 @@ class cs_matrix(_cs_matrix):
         This is an *in place* operation.
         """
         M, N = self._swap(self._shape_as_2d)
-        csr_eliminate_zeros(M, N, self.indptr, self.indices, self.data)
+        csr_eliminate_zeros(M, N, self.indptr, self.indices,
+                            bitview(self.data), self.dtype.kind == 'f')
         self.indices = self.indices[:self.nnz]
         self.data = self.data[:self.nnz]
 

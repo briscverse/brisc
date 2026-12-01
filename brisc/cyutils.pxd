@@ -1,6 +1,7 @@
 from cython.parallel cimport parallel, threadid
 from libc.limits cimport UINT_MAX
 from libc.math cimport M_PI
+from libc.signal cimport SIGINT
 from libcpp.algorithm cimport lower_bound
 from libcpp.cmath cimport cos, log, sqrt
 from libcpp.vector cimport vector
@@ -381,6 +382,15 @@ cdef extern from * nogil:
 # template arguments inside an expression, e.g. `numa_vector[unsigned_](...)`
 ctypedef unsigned unsigned_
 ctypedef unsigned long long unsigned_long_long_
+
+
+cdef inline bint check_sigint(const int read_fd, bint& interrupted) \
+        noexcept nogil:
+    cdef unsigned char signal_byte
+    while recv(read_fd, &signal_byte, 1, 0) > 0:
+        if signal_byte == SIGINT:
+            atomic_or(interrupted, True)
+    return interrupted
 
 
 cdef inline (unsigned, unsigned) get_thread_offset(

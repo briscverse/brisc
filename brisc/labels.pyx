@@ -318,6 +318,7 @@ cdef void declutter(float[:, ::1] centers,
                     const float[:, ::1] anchors,
                     const float[::1] half_width,
                     const float[::1] half_height,
+                    const float box_padding,
                     const float x0,
                     const float y0,
                     const float x1,
@@ -349,11 +350,13 @@ cdef void declutter(float[:, ::1] centers,
     for r in range(rounds):
         changed = False
 
-        # Uncross lines by swapping the two labels' centers
+        # Uncross lines by swapping the two labels' centers. Compute line ends
+        # against the unpadded glyph box so the crossing and piercing checks
+        # match the segments drawn by `label()`.
         for i in range(n):
             line_end(anchors[i, 0], anchors[i, 1], centers[i, 0],
-                     centers[i, 1], half_width[i], half_height[i],
-                     ex_px[i], ey_px[i])
+                     centers[i, 1], half_width[i] - box_padding,
+                     half_height[i] - box_padding, ex_px[i], ey_px[i])
         for i in range(n):
             for j in range(i + 1, n):
                 if cross(anchors[i, 0], anchors[i, 1], ex_px[i], ey_px[i],
@@ -362,11 +365,11 @@ cdef void declutter(float[:, ::1] centers,
                     swap(centers[i, 1], centers[j, 1])
                     changed = True
                     line_end(anchors[i, 0], anchors[i, 1], centers[i, 0],
-                             centers[i, 1], half_width[i], half_height[i],
-                             ex_px[i], ey_px[i])
+                             centers[i, 1], half_width[i] - box_padding,
+                             half_height[i] - box_padding, ex_px[i], ey_px[i])
                     line_end(anchors[j, 0], anchors[j, 1], centers[j, 0],
-                             centers[j, 1], half_width[j], half_height[j],
-                             ex_px[j], ey_px[j])
+                             centers[j, 1], half_width[j] - box_padding,
+                             half_height[j] - box_padding, ex_px[j], ey_px[j])
 
         # Lines through boxes
         for i in range(n):
@@ -563,8 +566,7 @@ def label(ax,
         linecolor: the color of the connecting lines. Can be any valid
                    Matplotlib color, like a hex string (e.g. `'#FF0000'`), a
                    named color (e.g. 'red'), a 3- or 4-element RGB/RGBA tuple
-                   of integers 0-255 or floats 0-1, or a single float 0-1 for
-                   grayscale.
+                   of floats 0-1, or a single float 0-1 for grayscale.
     """
     cdef unsigned i, n = len(texts)
     cdef float bx0, by0, bw, bh, S, min_sep2, mx, my, ptp
@@ -644,8 +646,9 @@ def label(ax,
     PyErr_CheckSignals()
 
     # Clean up, still in pixels
-    declutter(centers_px, xy_px, half_width, half_height, bx0, by0,
-              bx0 + bw, by0 + bh, scatter_px, <float> padding, ex_px, ey_px)
+    declutter(centers_px, xy_px, half_width, half_height, <float> box_padding,
+              bx0, by0, bx0 + bw, by0 + bh, scatter_px, <float> padding, ex_px,
+              ey_px)
 
     PyErr_CheckSignals()
 
