@@ -2,7 +2,7 @@ from __future__ import annotations
 from typing import Iterable
 from .single_cell import SingleCell
 from .pseudobulk import Pseudobulk
-from .utils import check_type, to_tuple
+from .utils import check_type
 
 
 def concat_obs(datasets: SingleCell | Iterable[SingleCell] |

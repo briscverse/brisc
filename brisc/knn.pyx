@@ -28,15 +28,15 @@ def knn_self(const float[:, ::1] X,
     # distances in `distances`. The caller must have grouped `X` by cluster;
     # this avoids the need for an explicit inverted-file index.
 
-    cdef unsigned long long num_X = X.shape[0]
+    cdef unsigned long long num_X = X.shape[0], num_pairs, pair_index, \
+        next_pair_index
     cdef unsigned i, j, k, cluster_tile_size, thread_index, chunk_index, \
         start, end, chunk_num_X, cluster_index, cluster_label, neighbor, \
         tile_start, current_tile_size, block_index, block_start, \
-        num_cells_in_block, query_index_in_block, query_sorted, num_pairs, \
-        pair_index, next_pair_index, query_in_cluster_index, \
-        num_queries_in_cluster, max_cluster_size, cluster_start, \
-        cluster_size, neighbor_offset, block_offset, block_end, \
-        num_dimensions = X.shape[1], \
+        num_cells_in_block, query_index_in_block, query_sorted, \
+        query_in_cluster_index, num_queries_in_cluster, max_cluster_size, \
+        cluster_start, cluster_size, neighbor_offset, block_offset, \
+        block_end, num_dimensions = X.shape[1], \
         num_clusters = centroids.shape[0], \
         num_chunks = (num_X + chunk_size_kmeans - 1) / chunk_size_kmeans, \
         num_blocks = (num_X + chunk_size_search - 1) / chunk_size_search
@@ -185,15 +185,19 @@ def knn_self(const float[:, ::1] X,
 
         # Process queries block by block, sharing cluster loads across the
         # block via a cluster-sorted pair list
-        pairs_buffer.resize(chunk_size_search * num_clusters_searched)
-        pairs = \
-            <unsigned long long[:chunk_size_search * num_clusters_searched]> \
+        pairs_buffer.resize(
+            <unsigned long long> chunk_size_search * num_clusters_searched)
+        pairs = <unsigned long long[
+            :<unsigned long long> chunk_size_search * num_clusters_searched]> \
             pairs_buffer.data()
-        query_X_buffer.resize(chunk_size_search * num_dimensions)
+        query_X_buffer.resize(
+            <unsigned long long> chunk_size_search * num_dimensions)
         query_X = <float[:chunk_size_search, :num_dimensions]> \
             query_X_buffer.data()
-        block_distances_buffer.resize(chunk_size_search * max_cluster_size)
-        block_distances = <float[:chunk_size_search * max_cluster_size]> \
+        block_distances_buffer.resize(
+            <unsigned long long> chunk_size_search * max_cluster_size)
+        block_distances = <float[
+            :<unsigned long long> chunk_size_search * max_cluster_size]> \
             block_distances_buffer.data()
         for block_index in range(num_blocks):
             block_start = block_index * chunk_size_search
@@ -260,7 +264,8 @@ def knn_self(const float[:, ::1] X,
                     query_norm = cell_norms[query_sorted]
                     worst_distance = distances[query_sorted, 0]
                     row = &block_distances[
-                        query_in_cluster_index * cluster_size]
+                        <unsigned long long> query_in_cluster_index *
+                        cluster_size]
                     # Skip blocks of 64 cells where even the nearest one
                     # does not beat the current worst neighbor
                     for block_offset in range(0, cluster_size, 64):
@@ -289,11 +294,16 @@ def knn_self(const float[:, ::1] X,
                 pair_index = next_pair_index
 
             # Sort each query's heap to get neighbors in ascending order of
-            # distance
+            # distance, clamping tiny negative rounding noise to 0
             for query_index_in_block in range(num_cells_in_block):
                 query_sorted = block_start + query_index_in_block
                 max_heap_sort(&neighbors[query_sorted, 0],
                               &distances[query_sorted, 0], num_neighbors)
+                for j in range(num_neighbors):
+                    if distances[query_sorted, j] < <float> 0:
+                        distances[query_sorted, j] = 0
+                    else:
+                        break
 
             # Check for KeyboardInterrupts
             if block_index % 128 == 127:
@@ -386,11 +396,12 @@ def knn_self(const float[:, ::1] X,
             with parallel(num_threads=num_threads):
                 thread_index = threadid()
                 thread_pairs[thread_index].resize(
-                    chunk_size_search * num_clusters_searched)
+                    <unsigned long long> chunk_size_search *
+                    num_clusters_searched)
                 thread_query_X[thread_index].resize(
-                    chunk_size_search * num_dimensions)
+                    <unsigned long long> chunk_size_search * num_dimensions)
                 thread_block_distances[thread_index].resize(
-                    chunk_size_search * max_cluster_size)
+                    <unsigned long long> chunk_size_search * max_cluster_size)
                 for block_index in prange(num_blocks):
                     block_start = block_index * chunk_size_search
                     num_cells_in_block = num_X - block_start \
@@ -447,6 +458,7 @@ def knn_self(const float[:, ::1] X,
                                 pair_index + query_in_cluster_index]
                             query_sorted = block_start + query_index_in_block
                             memcpy(thread_query_X[thread_index].data() +
+                                   <unsigned long long>
                                    query_in_cluster_index * num_dimensions,
                                    &X[query_sorted, 0],
                                    num_dimensions * sizeof(float))
@@ -468,7 +480,8 @@ def knn_self(const float[:, ::1] X,
                             worst_distance = distances[query_sorted, 0]
                             row = \
                                 thread_block_distances[thread_index].data() + \
-                                query_in_cluster_index * cluster_size
+                                <unsigned long long> query_in_cluster_index * \
+                                cluster_size
                             for block_offset in range(0, cluster_size, 64):
                                 block_end = \
                                     min(block_offset + 64, cluster_size)
@@ -500,12 +513,18 @@ def knn_self(const float[:, ::1] X,
                         pair_index = next_pair_index
 
                     # Sort each query's heap to get neighbors in ascending
-                    # order of distance
+                    # order of distance, clamping tiny negative rounding noise
+                    # to 0
                     for query_index_in_block in range(num_cells_in_block):
                         query_sorted = block_start + query_index_in_block
                         max_heap_sort(&neighbors[query_sorted, 0],
                                       &distances[query_sorted, 0],
                                       num_neighbors)
+                        for j in range(num_neighbors):
+                            if distances[query_sorted, j] < <float> 0:
+                                distances[query_sorted, j] = 0
+                            else:
+                                break
 
                     # Check for KeyboardInterrupts
                     if block_index % 128 == 127:
@@ -533,15 +552,15 @@ def knn_cross(const float[:, ::1] Y,
     # holds ||X||² (precomputed in `kmeans()`); `query_norms` is a scratch
     # buffer that this function fills with ||Y||².
 
-    cdef unsigned long long num_Y = Y.shape[0], num_X = X.shape[0]
+    cdef unsigned long long num_Y = Y.shape[0], num_X = X.shape[0], \
+        num_pairs, pair_index, next_pair_index
     cdef unsigned i, j, k, cluster_tile_size, thread_index, chunk_index, \
         start, end, chunk_num_Y, cluster_index, cluster_label, neighbor, \
         tile_start, current_tile_size, block_index, block_start, \
-        num_cells_in_block, query_index_in_block, query_sorted, num_pairs, \
-        pair_index, next_pair_index, query_in_cluster_index, \
-        num_queries_in_cluster, max_cluster_size, cluster_start, \
-        cluster_size, neighbor_offset, block_offset, block_end, \
-        num_dimensions = X.shape[1], \
+        num_cells_in_block, query_index_in_block, query_sorted, \
+        query_in_cluster_index, num_queries_in_cluster, max_cluster_size, \
+        cluster_start, cluster_size, neighbor_offset, block_offset, \
+        block_end, num_dimensions = X.shape[1], \
         num_clusters = centroids.shape[0], \
         num_chunks = (num_Y + chunk_size_kmeans - 1) / \
             chunk_size_kmeans, \
@@ -688,15 +707,19 @@ def knn_cross(const float[:, ::1] Y,
 
         # Process queries block by block, sharing cluster loads across the
         # block via a cluster-sorted pair list
-        pairs_buffer.resize(chunk_size_search * num_clusters_searched)
-        pairs = \
-            <unsigned long long[:chunk_size_search * num_clusters_searched]> \
+        pairs_buffer.resize(
+            <unsigned long long> chunk_size_search * num_clusters_searched)
+        pairs = <unsigned long long[
+            :<unsigned long long> chunk_size_search * num_clusters_searched]> \
             pairs_buffer.data()
-        query_Y_buffer.resize(chunk_size_search * num_dimensions)
+        query_Y_buffer.resize(
+            <unsigned long long> chunk_size_search * num_dimensions)
         query_Y = <float[:chunk_size_search, :num_dimensions]> \
             query_Y_buffer.data()
-        block_distances_buffer.resize(chunk_size_search * max_cluster_size)
-        block_distances = <float[:chunk_size_search * max_cluster_size]> \
+        block_distances_buffer.resize(
+            <unsigned long long> chunk_size_search * max_cluster_size)
+        block_distances = <float[
+            :<unsigned long long> chunk_size_search * max_cluster_size]> \
             block_distances_buffer.data()
         for block_index in range(num_blocks):
             block_start = block_index * chunk_size_search
@@ -763,7 +786,8 @@ def knn_cross(const float[:, ::1] Y,
                     query_norm = query_norms[query_sorted]
                     worst_distance = distances[query_sorted, 0]
                     row = &block_distances[
-                        query_in_cluster_index * cluster_size]
+                        <unsigned long long> query_in_cluster_index *
+                        cluster_size]
                     # Skip blocks of 64 cells where even the nearest one
                     # does not beat the current worst neighbor
                     for block_offset in range(0, cluster_size, 64):
@@ -789,11 +813,16 @@ def knn_cross(const float[:, ::1] Y,
                 pair_index = next_pair_index
 
             # Sort each query's heap to get neighbors in ascending order of
-            # distance
+            # distance, clamping tiny negative rounding noise to 0
             for query_index_in_block in range(num_cells_in_block):
                 query_sorted = block_start + query_index_in_block
                 max_heap_sort(&neighbors[query_sorted, 0],
                               &distances[query_sorted, 0], num_neighbors)
+                for j in range(num_neighbors):
+                    if distances[query_sorted, j] < <float> 0:
+                        distances[query_sorted, j] = 0
+                    else:
+                        break
 
             # Check for KeyboardInterrupts
             if block_index % 128 == 127:
@@ -893,11 +922,12 @@ def knn_cross(const float[:, ::1] Y,
             with parallel(num_threads=num_threads):
                 thread_index = threadid()
                 thread_pairs[thread_index].resize(
-                    chunk_size_search * num_clusters_searched)
+                    <unsigned long long> chunk_size_search *
+                    num_clusters_searched)
                 thread_query_Y[thread_index].resize(
-                    chunk_size_search * num_dimensions)
+                    <unsigned long long> chunk_size_search * num_dimensions)
                 thread_block_distances[thread_index].resize(
-                    chunk_size_search * max_cluster_size)
+                    <unsigned long long> chunk_size_search * max_cluster_size)
                 for block_index in prange(num_blocks):
                     block_start = block_index * chunk_size_search
                     num_cells_in_block = num_Y - block_start \
@@ -955,6 +985,7 @@ def knn_cross(const float[:, ::1] Y,
                                 pair_index + query_in_cluster_index]
                             query_sorted = block_start + query_index_in_block
                             memcpy(thread_query_Y[thread_index].data() +
+                                   <unsigned long long>
                                    query_in_cluster_index * num_dimensions,
                                    &Y[query_sorted, 0],
                                    num_dimensions * sizeof(float))
@@ -976,7 +1007,8 @@ def knn_cross(const float[:, ::1] Y,
                             worst_distance = distances[query_sorted, 0]
                             row = \
                                 thread_block_distances[thread_index].data() + \
-                                query_in_cluster_index * cluster_size
+                                <unsigned long long> query_in_cluster_index * \
+                                cluster_size
                             for block_offset in range(0, cluster_size, 64):
                                 block_end = \
                                     min(block_offset + 64, cluster_size)
@@ -1006,12 +1038,18 @@ def knn_cross(const float[:, ::1] Y,
                         pair_index = next_pair_index
 
                     # Sort each query's heap to get neighbors in ascending
-                    # order of distance
+                    # order of distance, clamping tiny negative rounding noise
+                    # to 0
                     for query_index_in_block in range(num_cells_in_block):
                         query_sorted = block_start + query_index_in_block
                         max_heap_sort(&neighbors[query_sorted, 0],
                                       &distances[query_sorted, 0],
                                       num_neighbors)
+                        for j in range(num_neighbors):
+                            if distances[query_sorted, j] < <float> 0:
+                                distances[query_sorted, j] = 0
+                            else:
+                                break
 
                     # Check for KeyboardInterrupts
                     if block_index % 128 == 127:

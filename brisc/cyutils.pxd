@@ -1,6 +1,7 @@
 from cython.parallel cimport parallel, threadid
 from libc.limits cimport UINT_MAX
 from libc.math cimport M_PI
+from libc.signal cimport SIGINT
 from libcpp.algorithm cimport lower_bound
 from libcpp.cmath cimport cos, log, sqrt
 from libcpp.vector cimport vector
@@ -8,6 +9,7 @@ from scipy.linalg.cython_blas cimport sgemm as sgemm_, sgemv as sgemv_
 
 
 ctypedef fused bit_width:
+    unsigned short
     unsigned
     unsigned long long
 
@@ -20,6 +22,8 @@ ctypedef fused integer:
 
 
 ctypedef fused numeric:
+    short
+    unsigned short
     int
     unsigned
     long long
@@ -380,6 +384,15 @@ cdef extern from * nogil:
 ctypedef unsigned unsigned_
 ctypedef long long long_long_
 ctypedef unsigned long long unsigned_long_long_
+
+
+cdef inline bint check_sigint(const int read_fd, bint& interrupted) \
+        noexcept nogil:
+    cdef unsigned char signal_byte
+    while recv(read_fd, &signal_byte, 1, 0) > 0:
+        if signal_byte == SIGINT:
+            atomic_or(interrupted, True)
+    return interrupted
 
 
 cdef inline (unsigned, unsigned) get_thread_offset(

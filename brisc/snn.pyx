@@ -60,6 +60,15 @@ def snn(const unsigned[:, ::1] neighbors,
                     f'shared_neighbors(); if so, make sure to run neighbors() '
                     f'after, not before, subsetting.')
                 raise ValueError(error_message)
+            elif j == i:
+                error_message = (
+                    f'some nearest-neighbor indices in '
+                    f'obsm[{neighbors_key!r}] indicate that a cell is its own '
+                    f'neighbor, i.e. obsm[{neighbors_key!r}][i, j] == i for '
+                    f'some i and j. This may happen if you created '
+                    f'obsm[{neighbors_key!r}] manually rather than following '
+                    f'the recommended approach of running neighbors().')
+                raise ValueError(error_message)
             reverse_indptr[j] += 1
             num_reverse_neighbors += 1
     # Cumsum `reverse_indptr`, shifting right by 1, to convert it from an array

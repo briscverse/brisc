@@ -22,12 +22,12 @@ cdef inline void get_neighbor_pairs(const float[:, ::1] X,
                                     const float[:, ::1] distances,
                                     unsigned[:, ::1] neighbor_pairs,
                                     float[::1] total_distances,
+                                    const unsigned num_total_neighbors,
                                     unsigned num_threads,
                                     bint& too_large,
                                     bint& self_neighbors,
                                     const bint match_parallel):
     cdef unsigned i, j, k, neighbor, thread_index, \
-        num_total_neighbors = distances.shape[1], \
         num_neighbors = neighbor_pairs.shape[1], num_PCs = X.shape[1]
     cdef unsigned long long num_cells = X.shape[0]
     cdef float worst_distance, scaled_distance
@@ -352,14 +352,15 @@ cdef inline void sample_further_pairs_nearby(
 cdef inline void reformat_for_parallel(
         const unsigned[:, ::1] pairs,
         unsigned[::1] pair_indices,
-        unsigned[::1] pair_indptr,
+        unsigned long long[::1] pair_indptr,
         const unsigned num_threads) noexcept nogil:
     cdef unsigned i, j, k, t, r, own, num_pairs_per_cell = pairs.shape[1]
     cdef unsigned long long index, p, start, end, chunk_size, total, \
         num_cells = pairs.shape[0], stride = num_threads + 16
-    cdef numa_vector[unsigned] dest_indices, bucket_sources, bucket_targets
+    cdef numa_vector[unsigned long long] dest_indices
+    cdef numa_vector[unsigned] bucket_sources, bucket_targets
     cdef uninitialized_vector[unsigned long long] cursors, range_offsets
-    dest_indices = numa_vector[unsigned_](num_threads)
+    dest_indices = numa_vector[unsigned_long_long_](num_threads)
     dest_indices.resize(num_cells)
 
     # Each pair (i, j) appears in two cells' lists: i's, as part of
@@ -379,7 +380,7 @@ cdef inline void reformat_for_parallel(
         for i in range(2, pair_indptr.shape[0]):
             pair_indptr[i] += pair_indptr[i - 1]
         memcpy(dest_indices.data(), &pair_indptr[0],
-               num_cells * sizeof(unsigned))
+               num_cells * sizeof(unsigned long long))
         for i in range(num_cells):
             for k in range(num_pairs_per_cell):
                 j = pairs[i, k]
@@ -635,16 +636,16 @@ cdef inline void get_scaled_gradients_fast(
 cdef inline (float, float) get_gradient(
         const float[:, ::1] embedding,
         const unsigned[::1] neighbor_pair_indices,
-        const unsigned[::1] neighbor_pair_indptr,
+        const unsigned long long[::1] neighbor_pair_indptr,
         const unsigned[::1] mid_near_pair_indices,
-        const unsigned[::1] mid_near_pair_indptr,
+        const unsigned long long[::1] mid_near_pair_indptr,
         const unsigned[::1] further_pair_indices,
-        const unsigned[::1] further_pair_indptr,
+        const unsigned long long[::1] further_pair_indptr,
         const float w_neighbors,
         const float w_mid_near,
         const unsigned i) noexcept nogil:
-    cdef unsigned j, k
-    cdef unsigned long long num_cells = embedding.shape[0]
+    cdef unsigned j
+    cdef unsigned long long k
     cdef float embedding_ij_0, embedding_ij_1, distance_ij, w, \
         embedding_i0 = embedding[i, 0], embedding_i1 = embedding[i, 1], \
         gradient_i0 = 0, gradient_i1 = 0
@@ -652,7 +653,7 @@ cdef inline (float, float) get_gradient(
     # Nearest-neighbor pairs
     for k in range(neighbor_pair_indptr[i],
                    neighbor_pair_indptr[i + 1]):
-        if k + 8 < neighbor_pair_indices.shape[0]:
+        if k + 8 < <unsigned long long> neighbor_pair_indices.shape[0]:
             PREFETCH(&embedding[neighbor_pair_indices[k + 8], 0])
         j = neighbor_pair_indices[k]
         embedding_ij_0 = embedding_i0 - embedding[j, 0]
@@ -668,7 +669,7 @@ cdef inline (float, float) get_gradient(
     if w_mid_near:
         for k in range(mid_near_pair_indptr[i],
                        mid_near_pair_indptr[i + 1]):
-            if k + 8 < mid_near_pair_indices.shape[0]:
+            if k + 8 < <unsigned long long> mid_near_pair_indices.shape[0]:
                 PREFETCH(&embedding[mid_near_pair_indices[k + 8], 0])
             j = mid_near_pair_indices[k]
             embedding_ij_0 = embedding_i0 - embedding[j, 0]
@@ -683,7 +684,7 @@ cdef inline (float, float) get_gradient(
     # Further pairs
     for k in range(further_pair_indptr[i],
                    further_pair_indptr[i + 1]):
-        if k + 8 < further_pair_indices.shape[0]:
+        if k + 8 < <unsigned long long> further_pair_indices.shape[0]:
             PREFETCH(&embedding[further_pair_indices[k + 8], 0])
         j = further_pair_indices[k]
         embedding_ij_0 = embedding_i0 - embedding[j, 0]
@@ -700,11 +701,11 @@ cdef inline (float, float) get_gradient(
 cdef inline void update_embedding_parallel(
         const float[:, ::1] embedding,
         const unsigned[::1] neighbor_pair_indices,
-        const unsigned[::1] neighbor_pair_indptr,
+        const unsigned long long[::1] neighbor_pair_indptr,
         const unsigned[::1] mid_near_pair_indices,
-        const unsigned[::1] mid_near_pair_indptr,
+        const unsigned long long[::1] mid_near_pair_indptr,
         const unsigned[::1] further_pair_indices,
-        const unsigned[::1] further_pair_indptr,
+        const unsigned long long[::1] further_pair_indptr,
         const float w_neighbors,
         const float w_mid_near,
         float[:, ::1] new_embedding,
@@ -741,16 +742,16 @@ cdef inline void update_embedding_parallel(
 cdef inline (float, float) get_scaled_gradient(
         const float[:, ::1] embedding,
         const unsigned[::1] neighbor_pair_indices,
-        const unsigned[::1] neighbor_pair_indptr,
+        const unsigned long long[::1] neighbor_pair_indptr,
         const unsigned[::1] further_pair_indices,
-        const unsigned[::1] further_pair_indptr,
+        const unsigned long long[::1] further_pair_indptr,
         const float half_max_distance,
         const unsigned i) noexcept nogil:
     # LocalMAP's phase-3 gradients, where `w_neighbors` is 1 and `w_mid_near`
     # is 0 (so mid-near pairs are skipped), and nearest-neighbor forces are
     # scaled by `half_max_distance / sqrt(distance_ij)`
-    cdef unsigned j, k
-    cdef unsigned long long num_cells = embedding.shape[0]
+    cdef unsigned j
+    cdef unsigned long long k
     cdef float embedding_ij_0, embedding_ij_1, distance_ij, w, \
         embedding_i0 = embedding[i, 0], embedding_i1 = embedding[i, 1], \
         gradient_i0 = 0, gradient_i1 = 0
@@ -758,7 +759,7 @@ cdef inline (float, float) get_scaled_gradient(
     # Nearest-neighbor pairs
     for k in range(neighbor_pair_indptr[i],
                    neighbor_pair_indptr[i + 1]):
-        if k + 8 < neighbor_pair_indices.shape[0]:
+        if k + 8 < <unsigned long long> neighbor_pair_indices.shape[0]:
             PREFETCH(&embedding[neighbor_pair_indices[k + 8], 0])
         j = neighbor_pair_indices[k]
         embedding_ij_0 = embedding_i0 - embedding[j, 0]
@@ -774,7 +775,7 @@ cdef inline (float, float) get_scaled_gradient(
     # Further pairs
     for k in range(further_pair_indptr[i],
                    further_pair_indptr[i + 1]):
-        if k + 8 < further_pair_indices.shape[0]:
+        if k + 8 < <unsigned long long> further_pair_indices.shape[0]:
             PREFETCH(&embedding[further_pair_indices[k + 8], 0])
         j = further_pair_indices[k]
         embedding_ij_0 = embedding_i0 - embedding[j, 0]
@@ -791,9 +792,9 @@ cdef inline (float, float) get_scaled_gradient(
 cdef inline void update_embedding_scaled_parallel(
         const float[:, ::1] embedding,
         const unsigned[::1] neighbor_pair_indices,
-        const unsigned[::1] neighbor_pair_indptr,
+        const unsigned long long[::1] neighbor_pair_indptr,
         const unsigned[::1] further_pair_indices,
-        const unsigned[::1] further_pair_indptr,
+        const unsigned long long[::1] further_pair_indptr,
         const float half_max_distance,
         float[:, ::1] new_embedding,
         float[:, ::1] momentum,
@@ -922,11 +923,13 @@ cdef inline void pacmap_parallel(const float[:, ::1] PCs,
                                  float[:, ::1] velocity,
                                  float[:, ::1] embedding_buffer,
                                  const unsigned[::1] neighbor_pair_indices,
-                                 const unsigned[::1] neighbor_pair_indptr,
+                                 const unsigned long long[::1]
+                                     neighbor_pair_indptr,
                                  const unsigned[::1] mid_near_pair_indices,
-                                 const unsigned[::1] mid_near_pair_indptr,
+                                 const unsigned long long[::1]
+                                     mid_near_pair_indptr,
                                  unsigned[::1] further_pair_indices,
-                                 unsigned[::1] further_pair_indptr,
+                                 unsigned long long[::1] further_pair_indptr,
                                  const unsigned num_phase_1_iterations,
                                  const unsigned num_phase_2_iterations,
                                  const unsigned num_phase_3_iterations,
@@ -995,26 +998,28 @@ def pacmap(const float[:, ::1] PCs,
            const unsigned num_phase_2_iterations,
            const unsigned num_phase_3_iterations,
            const float learning_rate,
-           const unsigned long long seed,
+           const long long seed,
            const bint match_parallel,
            str neighbors_key,
            unsigned num_threads):
-    cdef unsigned i, num_cells = PCs.shape[0]
+    cdef unsigned num_cells = PCs.shape[0]
     cdef bint too_large = False, self_neighbors = False
     cdef str error_message
     cdef numa_vector[float] momentum_buffer, velocity_buffer, \
         total_distances_buffer
     cdef numa_vector[unsigned] neighbor_pairs_buffer, mid_near_pairs_buffer, \
         further_pairs_buffer, neighbor_pair_indices_buffer, \
-        neighbor_pair_indptr_buffer, mid_near_pair_indices_buffer, \
-        mid_near_pair_indptr_buffer, further_pair_indices_buffer, \
-        further_pair_indptr_buffer
+        mid_near_pair_indices_buffer, further_pair_indices_buffer
+    cdef numa_vector[unsigned long long] neighbor_pair_indptr_buffer, \
+        mid_near_pair_indptr_buffer, further_pair_indptr_buffer
     cdef float[:, ::1] momentum, velocity
     cdef float[::1] total_distances
     cdef unsigned[:, ::1] neighbor_pairs, mid_near_pairs, further_pairs
-    cdef unsigned[::1] neighbor_pair_indices, neighbor_pair_indptr, \
-        mid_near_pair_indices, mid_near_pair_indptr, further_pair_indices, \
+    cdef unsigned[::1] neighbor_pair_indices, mid_near_pair_indices, \
+        further_pair_indices
+    cdef unsigned long long[::1] neighbor_pair_indptr, mid_near_pair_indptr, \
         further_pair_indptr
+
 
     momentum_buffer = numa_vector[float](num_threads)
     momentum_buffer.resize(2 * num_cells)
@@ -1041,11 +1046,11 @@ def pacmap(const float[:, ::1] PCs,
     further_pairs = <unsigned[:num_cells, :num_further_pairs]> \
         further_pairs_buffer.data()
 
-    # Select the `num_neighbors` of the `num_total_neighbors`
+    # Select the `num_neighbors` of the `num_neighbors + num_extra_neighbors`
     # nearest-neighbor pairs with the lowest scaled distances
     get_neighbor_pairs(PCs, neighbors, distances, neighbor_pairs,
-                       total_distances, num_threads, too_large,
-                       self_neighbors, match_parallel)
+                       total_distances, num_neighbors + num_extra_neighbors,
+                       num_threads, too_large, self_neighbors, match_parallel)
 
     # If any nearest-neighbor indices were out of bounds or equal to the
     # cell's own index, raise an error
@@ -1100,9 +1105,10 @@ def pacmap(const float[:, ::1] PCs,
         neighbor_pair_indices_buffer.resize(2ULL * num_cells * num_neighbors)
         neighbor_pair_indices = <unsigned[:2ULL * num_cells * num_neighbors]> \
             neighbor_pair_indices_buffer.data()
-        neighbor_pair_indptr_buffer = numa_vector[unsigned_](num_threads)
+        neighbor_pair_indptr_buffer = \
+            numa_vector[unsigned_long_long_](num_threads)
         neighbor_pair_indptr_buffer.resize(num_cells + 1)
-        neighbor_pair_indptr = <unsigned[:num_cells + 1]> \
+        neighbor_pair_indptr = <unsigned long long[:num_cells + 1]> \
             neighbor_pair_indptr_buffer.data()
         mid_near_pair_indices_buffer = numa_vector[unsigned_](num_threads)
         mid_near_pair_indices_buffer.resize(
@@ -1110,9 +1116,10 @@ def pacmap(const float[:, ::1] PCs,
         mid_near_pair_indices = \
             <unsigned[:2ULL * num_cells * num_mid_near_pairs]> \
             mid_near_pair_indices_buffer.data()
-        mid_near_pair_indptr_buffer = numa_vector[unsigned_](num_threads)
+        mid_near_pair_indptr_buffer = \
+            numa_vector[unsigned_long_long_](num_threads)
         mid_near_pair_indptr_buffer.resize(num_cells + 1)
-        mid_near_pair_indptr = <unsigned[:num_cells + 1]> \
+        mid_near_pair_indptr = <unsigned long long[:num_cells + 1]> \
             mid_near_pair_indptr_buffer.data()
         further_pair_indices_buffer = numa_vector[unsigned_](num_threads)
         further_pair_indices_buffer.resize(
@@ -1120,9 +1127,10 @@ def pacmap(const float[:, ::1] PCs,
         further_pair_indices = \
             <unsigned[:2ULL * num_cells * num_further_pairs]> \
             further_pair_indices_buffer.data()
-        further_pair_indptr_buffer = numa_vector[unsigned_](num_threads)
+        further_pair_indptr_buffer = \
+            numa_vector[unsigned_long_long_](num_threads)
         further_pair_indptr_buffer.resize(num_cells + 1)
-        further_pair_indptr = <unsigned[:num_cells + 1]> \
+        further_pair_indptr = <unsigned long long[:num_cells + 1]> \
             further_pair_indptr_buffer.data()
 
         reformat_for_parallel(neighbor_pairs, neighbor_pair_indices,
@@ -1223,12 +1231,14 @@ cdef inline void localmap_parallel(const float[:, ::1] PCs,
                                    float[:, ::1] embedding_buffer,
                                    const unsigned[:, ::1] neighbor_pairs,
                                    const unsigned[::1] neighbor_pair_indices,
-                                   const unsigned[::1] neighbor_pair_indptr,
+                                   const unsigned long long[::1]
+                                       neighbor_pair_indptr,
                                    const unsigned[::1] mid_near_pair_indices,
-                                   const unsigned[::1] mid_near_pair_indptr,
+                                   const unsigned long long[::1]
+                                       mid_near_pair_indptr,
                                    unsigned[:, ::1] further_pairs,
                                    unsigned[::1] further_pair_indices,
-                                   unsigned[::1] further_pair_indptr,
+                                   unsigned long long[::1] further_pair_indptr,
                                    const unsigned num_phase_1_iterations,
                                    const unsigned num_phase_2_iterations,
                                    const unsigned num_phase_3_iterations,
@@ -1316,26 +1326,28 @@ def localmap(const float[:, ::1] PCs,
              const unsigned num_phase_3_iterations,
              const float learning_rate,
              const float max_distance,
-             const unsigned long long seed,
+             const long long seed,
              const bint match_parallel,
              str neighbors_key,
              unsigned num_threads):
-    cdef unsigned i, num_cells = PCs.shape[0]
+    cdef unsigned num_cells = PCs.shape[0]
     cdef bint too_large = False, self_neighbors = False
     cdef str error_message
     cdef numa_vector[float] momentum_buffer, velocity_buffer, \
         total_distances_buffer
     cdef numa_vector[unsigned] neighbor_pairs_buffer, mid_near_pairs_buffer, \
         further_pairs_buffer, neighbor_pair_indices_buffer, \
-        neighbor_pair_indptr_buffer, mid_near_pair_indices_buffer, \
-        mid_near_pair_indptr_buffer, further_pair_indices_buffer, \
-        further_pair_indptr_buffer
+        mid_near_pair_indices_buffer, further_pair_indices_buffer
+    cdef numa_vector[unsigned long long] neighbor_pair_indptr_buffer, \
+        mid_near_pair_indptr_buffer, further_pair_indptr_buffer
     cdef float[:, ::1] momentum, velocity
     cdef float[::1] total_distances
     cdef unsigned[:, ::1] neighbor_pairs, mid_near_pairs, further_pairs
-    cdef unsigned[::1] neighbor_pair_indices, neighbor_pair_indptr, \
-        mid_near_pair_indices, mid_near_pair_indptr, further_pair_indices, \
+    cdef unsigned[::1] neighbor_pair_indices, mid_near_pair_indices, \
+        further_pair_indices
+    cdef unsigned long long[::1] neighbor_pair_indptr, mid_near_pair_indptr, \
         further_pair_indptr
+
 
     momentum_buffer = numa_vector[float](num_threads)
     momentum_buffer.resize(2 * num_cells)
@@ -1362,11 +1374,11 @@ def localmap(const float[:, ::1] PCs,
     further_pairs = <unsigned[:num_cells, :num_further_pairs]> \
         further_pairs_buffer.data()
 
-    # Select the `num_neighbors` of the `num_total_neighbors`
+    # Select the `num_neighbors` of the `num_neighbors + num_extra_neighbors`
     # nearest-neighbor pairs with the lowest scaled distances
     get_neighbor_pairs(PCs, neighbors, distances, neighbor_pairs,
-                       total_distances, num_threads, too_large,
-                       self_neighbors, match_parallel)
+                       total_distances, num_neighbors + num_extra_neighbors,
+                       num_threads, too_large, self_neighbors, match_parallel)
 
     # If any nearest-neighbor indices were out of bounds or equal to the
     # cell's own index, raise an error
@@ -1422,9 +1434,10 @@ def localmap(const float[:, ::1] PCs,
         neighbor_pair_indices_buffer.resize(2ULL * num_cells * num_neighbors)
         neighbor_pair_indices = <unsigned[:2ULL * num_cells * num_neighbors]> \
             neighbor_pair_indices_buffer.data()
-        neighbor_pair_indptr_buffer = numa_vector[unsigned_](num_threads)
+        neighbor_pair_indptr_buffer = \
+            numa_vector[unsigned_long_long_](num_threads)
         neighbor_pair_indptr_buffer.resize(num_cells + 1)
-        neighbor_pair_indptr = <unsigned[:num_cells + 1]> \
+        neighbor_pair_indptr = <unsigned long long[:num_cells + 1]> \
             neighbor_pair_indptr_buffer.data()
         mid_near_pair_indices_buffer = numa_vector[unsigned_](num_threads)
         mid_near_pair_indices_buffer.resize(
@@ -1432,9 +1445,10 @@ def localmap(const float[:, ::1] PCs,
         mid_near_pair_indices = \
             <unsigned[:2ULL * num_cells * num_mid_near_pairs]> \
             mid_near_pair_indices_buffer.data()
-        mid_near_pair_indptr_buffer = numa_vector[unsigned_](num_threads)
+        mid_near_pair_indptr_buffer = \
+            numa_vector[unsigned_long_long_](num_threads)
         mid_near_pair_indptr_buffer.resize(num_cells + 1)
-        mid_near_pair_indptr = <unsigned[:num_cells + 1]> \
+        mid_near_pair_indptr = <unsigned long long[:num_cells + 1]> \
             mid_near_pair_indptr_buffer.data()
         further_pair_indices_buffer = numa_vector[unsigned_](num_threads)
         further_pair_indices_buffer.resize(
@@ -1442,9 +1456,10 @@ def localmap(const float[:, ::1] PCs,
         further_pair_indices = \
             <unsigned[:2ULL * num_cells * num_further_pairs]> \
             further_pair_indices_buffer.data()
-        further_pair_indptr_buffer = numa_vector[unsigned_](num_threads)
+        further_pair_indptr_buffer = \
+            numa_vector[unsigned_long_long_](num_threads)
         further_pair_indptr_buffer.resize(num_cells + 1)
-        further_pair_indptr = <unsigned[:num_cells + 1]> \
+        further_pair_indptr = <unsigned long long[:num_cells + 1]> \
             further_pair_indptr_buffer.data()
 
         reformat_for_parallel(neighbor_pairs, neighbor_pair_indices,
@@ -3116,7 +3131,7 @@ def umap(float[:, ::1] embedding,
          const float gamma,
          const unsigned negative_sample_rate,
          const unsigned negative_window,
-         const unsigned long long seed,
+         const long long seed,
          const unsigned chunk_size,
          str neighbors_key,
          unsigned num_threads):

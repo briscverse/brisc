@@ -3,13 +3,14 @@
 import threading
 cimport numpy as np
 np.import_array()
+from cpython.exc cimport PyErr_CheckSignals
 from cython.parallel cimport parallel, threadid
 from libc.string cimport memcpy
 from libcpp.algorithm cimport sort
 from libcpp.vector cimport vector
 from signal import set_wakeup_fd
 from socket import socketpair
-from .cyutils cimport atomic_or, recv, uninitialized_vector
+from .cyutils cimport check_sigint, uninitialized_vector
 
 
 cdef extern from * nogil:
@@ -112,8 +113,7 @@ cdef inline void pread_all(int fd,
                            unsigned long long offset,
                            atomic_int& error,
                            bint& interrupted,
-                           int read_fd,
-                           char* signal_byte) noexcept nogil:
+                           int read_fd) noexcept nogil:
     cdef unsigned long long chunk_size, total = 0
     cdef long long n
     cdef unsigned eagain_retries = 0, eio_retries = 0
@@ -154,9 +154,7 @@ cdef inline void pread_all(int fd,
             error.exchange(-1)
             return
         total += n
-        if recv(read_fd, signal_byte, 1, 0) > 0:
-            atomic_or(interrupted, True)
-        if interrupted:
+        if check_sigint(read_fd, interrupted):
             return
 
 
@@ -172,11 +170,13 @@ def read_all_datasets(
         unsigned long long[::1] vlen_num_strings,
         const unsigned length_size,
         const unsigned offset_size,
-        const unsigned num_threads):
+        const unsigned num_threads,
+        const unsigned long long base_address):
 
     cdef unsigned dataset_index, thread_index, collection_start, \
         collection_end, collection_index, object_index, vlen_index, \
-        small_start, small_end, \
+        small_start, small_end, collection_tag, chunk_bin, \
+        num_chunk_bins = chunk_thread_boundaries.shape[0] - 1, \
         num_large_fixed = large_fixed_file_offsets.shape[0], \
         num_vlen_datasets = vlen_file_offsets.shape[0], \
         max_object_index = 0
@@ -184,10 +184,9 @@ def read_all_datasets(
         num_strings, num_collections, string_index, original_index, position, \
         object_size, padded_size, lookup_stride, task_index, i, total, \
         address_val, dim, length, ref_size = 8 + offset_size, \
-        header_size = 8 + length_size
+        header_size = (8 + length_size + 7) & ~7ULL
     cdef unsigned short object_index16
     cdef int read_fd, old_fd
-    cdef char signal_byte
     cdef np.ndarray array, output_offsets, output_data
     cdef unsigned long long* addresses_data
     cdef unsigned* sorted_order_data
@@ -199,6 +198,7 @@ def read_all_datasets(
     cdef vector[unsigned long long] vlen_num_collections, \
         vlen_collection_buffer_totals, object_offset_lookup_buffer, \
         object_length_lookup_buffer
+    cdef vector[unsigned] object_tag_lookup_buffer
     cdef vector[long long*] vlen_output_offsets
     cdef vector[unsigned char*] vlen_output_data
     cdef vector[uninitialized_vector[unsigned char]] vlen_raw_references, \
@@ -209,6 +209,7 @@ def read_all_datasets(
     cdef vector[uninitialized_vector[unsigned]] vlen_object_indices, \
         vlen_sorted_orders
     cdef unsigned long long[::1] object_offset_lookup, object_length_lookup
+    cdef unsigned[::1] object_tag_lookup
     cdef list vlen_offsets_out, vlen_data_out
     cdef bint interrupted = False, \
         main_thread = threading.current_thread() is threading.main_thread()
@@ -279,22 +280,27 @@ def read_all_datasets(
                         large_fixed_destinations[dataset_index] + byte_start,
                         byte_end - byte_start,
                         large_fixed_file_offsets[dataset_index] + byte_start,
-                        error, interrupted, read_fd, &signal_byte)
+                        error, interrupted, read_fd)
                 if interrupted or error.load():
                     break
 
             # Small fixed-width datasets: specific threads read specific
             # pre-assigned chunks from the bin-packing
             if not (interrupted or error.load()):
-                for task_index in range(
-                        chunk_thread_boundaries[thread_index],
-                        chunk_thread_boundaries[thread_index + 1]):
-                    pread_all(fd, <char*> chunk_destinations[task_index],
-                              chunk_byte_sizes[task_index],
-                              chunk_file_offsets[task_index],
-                              error, interrupted, read_fd, &signal_byte)
+                chunk_bin = thread_index
+                while chunk_bin < num_chunk_bins:
+                    for task_index in range(
+                            chunk_thread_boundaries[chunk_bin],
+                            chunk_thread_boundaries[chunk_bin + 1]):
+                        pread_all(fd, <char*> chunk_destinations[task_index],
+                                  chunk_byte_sizes[task_index],
+                                  chunk_file_offsets[task_index],
+                                  error, interrupted, read_fd)
+                        if interrupted or error.load():
+                            break
                     if interrupted or error.load():
                         break
+                    chunk_bin = chunk_bin + num_threads
 
             # Large vlen reference arrays: every thread reads and parses its
             # 1 / num_threads fraction of every large vlen dataset
@@ -311,7 +317,7 @@ def read_all_datasets(
                         (string_end - string_start) * ref_size,
                         vlen_file_offsets[dataset_index]
                             + string_start * ref_size,
-                        error, interrupted, read_fd, &signal_byte)
+                        error, interrupted, read_fd)
                     if interrupted or error.load():
                         break
                     for i in range(string_start, string_end):
@@ -340,7 +346,7 @@ def read_all_datasets(
                         <char*> vlen_raw_references[dataset_index].data(),
                         num_strings * ref_size,
                         vlen_file_offsets[dataset_index],
-                        error, interrupted, read_fd, &signal_byte)
+                        error, interrupted, read_fd)
                     if interrupted or error.load():
                         break
                     for i in range(num_strings):
@@ -355,6 +361,7 @@ def read_all_datasets(
                                4)
 
         if interrupted:
+            PyErr_CheckSignals()
             raise KeyboardInterrupt
         if error.load():
             if error.load() == -1:
@@ -439,14 +446,15 @@ def read_all_datasets(
                             fd,
                             <char*> &vlen_collection_sizes[
                                 dataset_index][collection_index],
-                            length_size, address_val + 8,
-                            error, interrupted, read_fd, &signal_byte)
+                            length_size, address_val + base_address + 8,
+                            error, interrupted, read_fd)
                     if interrupted or error.load():
                         break
                 if interrupted or error.load():
                     break
 
         if interrupted:
+            PyErr_CheckSignals()
             raise KeyboardInterrupt
         if error.load():
             if error.load() == -1:
@@ -464,7 +472,7 @@ def read_all_datasets(
                 total = total + vlen_collection_sizes[dataset_index][i]
             vlen_collection_buffer_totals[dataset_index] = total
 
-        # Allocate dynamic arrays and output variables
+        # Allocate dynamic arrays and output offsets
         vlen_offsets_out = []
         vlen_data_out = []
         for dataset_index in range(num_vlen_datasets):
@@ -475,19 +483,12 @@ def read_all_datasets(
             output_offsets = \
                 np.PyArray_ZEROS(1, <np.npy_intp*> &dim, np.NPY_LONGLONG, 0)
 
-            dim = vlen_collection_buffer_totals[dataset_index]
-            # output_data = np.empty(dim, dtype=np.uint8)
-            output_data = \
-                np.PyArray_EMPTY(1, <np.npy_intp*> &dim, np.NPY_UINT8, 0)
-
             vlen_offsets_out.append(output_offsets)
-            vlen_data_out.append(output_data)
             vlen_output_offsets.push_back(
                 <long long*> np.PyArray_DATA(output_offsets))
-            vlen_output_data.push_back(
-                <unsigned char*> np.PyArray_DATA(output_data))
             vlen_string_offsets[dataset_index].resize(num_strings)
-            vlen_collection_buffers[dataset_index].resize(dim)
+            vlen_collection_buffers[dataset_index].resize(
+                vlen_collection_buffer_totals[dataset_index])
 
         lookup_stride = max_object_index + 1
         object_offset_lookup_buffer.resize(num_threads * lookup_stride)
@@ -498,11 +499,16 @@ def read_all_datasets(
         object_length_lookup = \
             <unsigned long long[:num_threads * lookup_stride]> \
             object_length_lookup_buffer.data()
+        object_tag_lookup_buffer.resize(num_threads * lookup_stride)
+        object_tag_lookup = \
+            <unsigned[:num_threads * lookup_stride]> \
+            object_tag_lookup_buffer.data()
 
         # Third parallel region: pread collection bodies, walk heap
         # objects, and record per-string info
         with nogil, parallel(num_threads=num_threads):
             thread_index = threadid()
+            collection_tag = 0
 
             for dataset_index in range(num_vlen_datasets):
                 num_collections = vlen_num_collections[dataset_index]
@@ -523,12 +529,13 @@ def read_all_datasets(
                         vlen_collection_sizes[
                             dataset_index][collection_index],
                         vlen_unique_addresses[
-                            dataset_index][collection_index],
-                        error, interrupted, read_fd, &signal_byte)
+                            dataset_index][collection_index] + base_address,
+                        error, interrupted, read_fd)
                     if interrupted or error.load():
                         break
 
                     # Walk heap objects to build the per-thread lookup table
+                    collection_tag = collection_tag + 1
                     position = vlen_collection_offsets[
                         dataset_index][collection_index] + header_size
                     while position + header_size <= \
@@ -555,6 +562,8 @@ def read_all_datasets(
                                     dataset_index][collection_index]:
                             break  # end of collection
                         if object_index <= max_object_index:
+                            object_tag_lookup[thread_index * lookup_stride +
+                                              object_index] = collection_tag
                             object_offset_lookup[thread_index * lookup_stride +
                                                  object_index] = \
                                 position + header_size
@@ -579,31 +588,54 @@ def read_all_datasets(
                         object_index = \
                             vlen_object_indices[
                                 dataset_index][original_index]
-                        vlen_output_offsets[
-                                dataset_index][original_index + 1] = \
-                            object_length_lookup[
-                                thread_index * lookup_stride + object_index]
-                        vlen_string_offsets[dataset_index][original_index] = \
-                            object_offset_lookup[
-                                thread_index * lookup_stride + object_index]
+                        if object_tag_lookup[thread_index * lookup_stride +
+                                             object_index] == collection_tag:
+                            vlen_output_offsets[
+                                    dataset_index][original_index + 1] = \
+                                object_length_lookup[
+                                    thread_index * lookup_stride +
+                                    object_index]
+                            vlen_string_offsets[
+                                    dataset_index][original_index] = \
+                                object_offset_lookup[
+                                    thread_index * lookup_stride +
+                                    object_index]
+                        elif object_index != 0:
+                            error.store(-2)
+                            break
+                    if error.load():
+                        break
                 if interrupted or error.load():
                     break
 
         if interrupted:
+            PyErr_CheckSignals()
             raise KeyboardInterrupt
         if error.load():
             if error.load() == -1:
                 raise EOFError('pread() reached unexpected EOF')
+            elif error.load() == -2:
+                error_message = (
+                    'HDF5 global heap object not found in collection')
+                raise ValueError(error_message)
             else:
                 import os
                 raise OSError(f'pread() failed: {os.strerror(error.load())}')
 
-        # Cumsum (single-threaded)
+        # Cumsum (single-threaded) and allocate output data buffers sized to
+        # the actual total string bytes (handling shared heap objects safely)
         for dataset_index in range(num_vlen_datasets):
             num_strings = vlen_num_strings[dataset_index]
             for i in range(1, num_strings):
                 vlen_output_offsets[dataset_index][i + 1] += \
                     vlen_output_offsets[dataset_index][i]
+            dim = vlen_output_offsets[dataset_index][num_strings]
+            # output_data = np.empty(dim, dtype=np.uint8)
+            output_data = \
+                np.PyArray_EMPTY(1, <np.npy_intp*> &dim, np.NPY_UINT8, 0)
+            vlen_data_out.append(output_data)
+            vlen_output_data.push_back(
+                <unsigned char*> np.PyArray_DATA(output_data))
 
         # Fourth parallel region: copy string bytes to output
         if num_vlen_datasets > 0:

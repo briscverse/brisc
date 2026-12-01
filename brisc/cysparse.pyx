@@ -17,6 +17,8 @@ ctypedef fused integer2:
 
 
 ctypedef fused numeric2:
+    short
+    unsigned short
     int
     unsigned
     long long
@@ -686,9 +688,9 @@ def csr_row_index_check(const unsigned n_row_idx,
     return has_canonical_format, has_sorted_indices
 
 
-def csr_row_slice(const int start,
-                  const int stop,
-                  const int step,
+def csr_row_slice(const long long start,
+                  const long long step,
+                  const unsigned num_iterations,
                   const signed_integer[::1] Ap,
                   const signed_integer[::1] Aj,
                   const bit_width[::1] Ax,
@@ -697,22 +699,16 @@ def csr_row_slice(const int start,
                   bit_width[::1] Bx,
                   unsigned num_threads):
 
-    cdef unsigned num_iterations, i, row
+    cdef unsigned i, row
     cdef signed_integer row_start, row_end, dest_row_start, dest_row_end
-
-    if step > 0 and start < stop:
-        num_iterations = (stop - start + step - 1) // step
-    elif step < 0 and start > stop:
-        num_iterations = (start - stop - step - 1) // -step
-    else:
-        num_iterations = 0
 
     num_threads = min(num_threads, num_iterations)
     if num_threads <= 1:
         dest_row_start = 0
-        for i in range(start, stop, step):
-            row_start = Ap[i]
-            row_end = Ap[i + 1]
+        for i in range(num_iterations):
+            row = start + i * step
+            row_start = Ap[row]
+            row_end = Ap[row + 1]
             dest_row_end = dest_row_start + row_end - row_start
             # Bj[dest_row_start:dest_row_end] = Aj[row_start:row_end]
             # Bx[dest_row_start:dest_row_end] = Ax[row_start:row_end]
@@ -746,9 +742,9 @@ def csr_row_slice(const int start,
                     PyErr_CheckSignals()
 
 
-def csr_row_slice_check(const int start,
-                        const int stop,
-                        const int step,
+def csr_row_slice_check(const long long start,
+                        const long long step,
+                        const unsigned num_iterations,
                         const signed_integer[::1] Ap,
                         const signed_integer[::1] Aj,
                         const bit_width[::1] Ax,
@@ -757,16 +753,9 @@ def csr_row_slice_check(const int start,
                         bit_width[::1] Bx,
                         unsigned num_threads):
 
-    cdef unsigned num_iterations, i, row
+    cdef unsigned i, row
     cdef signed_integer row_start, row_end, dest_row_start, dest_row_end, jj
     cdef bint has_canonical_format = True, has_sorted_indices = True
-
-    if step > 0 and start < stop:
-        num_iterations = (stop - start + step - 1) // step
-    elif step < 0 and start > stop:
-        num_iterations = (start - stop - step - 1) // -step
-    else:
-        num_iterations = 0
 
     num_threads = min(num_threads, num_iterations)
     if num_threads <= 1:
@@ -1300,10 +1289,11 @@ def csr_eliminate_zeros(const unsigned n_row,
                         const unsigned n_col,
                         signed_integer[::1] Ap,
                         signed_integer[::1] Aj,
-                        numeric[::1] Ax):
+                        bit_width[::1] Ax,
+                        const bint is_float):
     cdef unsigned i
     cdef signed_integer row_end = 0, nnz = 0, jj, j
-    cdef numeric x
+    cdef bit_width x, mask = <bit_width>(~(<bit_width> 0)) >> is_float
 
     for i in range(n_row):
         jj = row_end
@@ -1311,7 +1301,7 @@ def csr_eliminate_zeros(const unsigned n_row,
         while jj < row_end:
             j = Aj[jj]
             x = Ax[jj]
-            if x:
+            if x & mask:
                 Aj[nnz] = j
                 Ax[nnz] = x
                 nnz += 1

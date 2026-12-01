@@ -5,19 +5,19 @@ import polars as pl
 import re
 import shutil
 from collections.abc import Iterable
-from itertools import islice, pairwise
+from itertools import islice
 from pathlib import Path
 from scipy.special import stdtrit
 from textwrap import fill
 from typing import Any, Callable, ItemsView, KeysView, Literal, Mapping, \
     NoReturn, Sequence, ValuesView
-from .de import DE
+from .de import DE, _check_cell_types_for_save
 from .threadpoolctl import threadpool_limits
 from .type_aliases import Indexer, Scalar, SingleCellColumn, PseudobulkColumn
 from .utils import array_equal, bonferroni, cast_to_Enum, check_bounds, \
-    check_dtype, check_type, check_types, concatenate, fdr, import_cython, \
-    is_in, plural, to_tuple, to_tuple_checked, FLOAT_DTYPES, INTEGER_DTYPES, \
-    NUMERIC_DTYPES
+    check_dtype, check_seed, check_type, check_types, concatenate, fdr, \
+    import_cython, is_in, max_threads, plural, process_num_threads, to_tuple, \
+    to_tuple_checked, FLOAT_DTYPES, INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
 from .validated_dict import Obs, Var, X_
 import_cython({'cyutils': 'has_all_zero_columns',
                'norm_factors': 'calc_norm_factors'})
@@ -91,22 +91,8 @@ class Pseudobulk:
                          [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
         """
         # Initialize this Pseudobulk dataset's `num_threads`
-        if num_threads is None:
-            self._num_threads = os.cpu_count()
-        else:
-            check_type(num_threads, 'num_threads', int,
-                       'a positive integer, -1, or None')
-            if num_threads == 1:
-                self._num_threads = 1
-            else:
-                num_threads = int(num_threads)
-                if num_threads <= 0 and num_threads != -1:
-                    error_message = (
-                        f'num_threads is {num_threads:,}, but must be a '
-                        f'positive integer, -1, or None')
-                    raise ValueError(error_message)
-                self._num_threads = \
-                    os.cpu_count() if num_threads == -1 else num_threads
+        self._num_threads = process_num_threads(
+            num_threads, default=max_threads())
         if source is not None and X is not None:
             error_message = 'only one of source and X can be specified'
             raise ValueError(error_message)
@@ -131,16 +117,16 @@ class Pseudobulk:
                     error_message = \
                         f'Pseudobulk directory {source!r} does not exist'
                     raise FileNotFoundError(error_message)
-            cell_types = [line.rstrip('\n') for line in
-                          open(f'{source}/cell_types.txt')]
-            X = {cell_type: np.load(os.path.join(
-                source, f'{cell_type.replace("/", "-")}.X.npy'))
+            with open(os.path.join(source, 'cell_types.txt'),
+                      encoding='utf-8') as f:
+                cell_types = f.read().splitlines()
+            X = {cell_type: np.load(os.path.join(source, f'{cell_type}.X.npy'))
+                 for cell_type in cell_types}
+            obs = {cell_type: pl.read_parquet(
+                os.path.join(source, f'{cell_type}.obs.parquet'))
                 for cell_type in cell_types}
-            obs = {cell_type: pl.read_parquet(os.path.join(
-                source, f'{cell_type.replace("/", "-")}.obs.parquet'))
-                for cell_type in cell_types}
-            var = {cell_type: pl.read_parquet(os.path.join(
-                source, f'{cell_type.replace("/", "-")}.var.parquet'))
+            var = {cell_type: pl.read_parquet(
+                os.path.join(source, f'{cell_type}.var.parquet'))
                 for cell_type in cell_types}
         elif X is not None:
             check_type(X, 'X', dict, 'a dictionary')
@@ -158,14 +144,12 @@ class Pseudobulk:
                 error_message = 'X is an empty dictionary'
                 raise ValueError(error_message)
             if X.keys() != obs.keys():
-                error_message = (
-                    'X and obs must have the same cell types (keys), in the '
-                    'same order')
+                error_message = \
+                    'X and obs must have the same cell types (keys)'
                 raise ValueError(error_message)
             if X.keys() != var.keys():
-                error_message = (
-                    'X and var must have the same cell types (keys), in the '
-                    'same order')
+                error_message = \
+                    'X and var must have the same cell types (keys)'
                 raise ValueError(error_message)
             for cell_type in X:
                 if not isinstance(cell_type, str):
@@ -189,12 +173,10 @@ class Pseudobulk:
             raise ValueError(error_message)
         for cell_type in X:
             dtype = X[cell_type].dtype
-            if dtype != np.int32 and dtype != np.int64 and \
-                    dtype != np.float32 and dtype != np.float64 and \
-                    dtype != np.uint32 and dtype != np.uint64:
+            if dtype not in X_DTYPES:
                 error_message = (
-                    f'X must be (u)int32/64 or float32/64, but has data type '
-                    f'{str(dtype)}')
+                    f'X must be (u)int16/32/64 or float32/64, but has data '
+                    f'type {str(dtype)}')
                 raise TypeError(error_message)
             if len(obs[cell_type]) == 0:
                 error_message = \
@@ -232,6 +214,10 @@ class Pseudobulk:
                     f'Enum, Categorical, or integer, but has data type '
                     f'{var_names_dtype.base_type()!r}')
                 raise ValueError(error_message)
+        if tuple(obs) != tuple(X):
+            obs = {cell_type: obs[cell_type] for cell_type in X}
+        if tuple(var) != tuple(X):
+            var = {cell_type: var[cell_type] for cell_type in X}
         self._X = X_(X)
         self._obs = Obs(obs)
         self._var = Var(var)
@@ -252,7 +238,15 @@ class Pseudobulk:
             error_message = 'new X does not have the same cell types as old X'
             raise ValueError(error_message)
         if tuple(new_X) != tuple(self._X):
-            new_X = X_({k: new_X[k] for k in self._X.keys()})
+            new_X = X_({cell_type: new_X[cell_type] for cell_type in self._X})
+        for cell_type, cell_type_X in new_X.items():
+            if cell_type_X.shape != self._X[cell_type].shape:
+                error_message = (
+                    f'new X[{cell_type!r}] is {cell_type_X.shape[0]:,} x '
+                    f'{cell_type_X.shape[1]:,}, but old X[{cell_type!r}] is '
+                    f'{self._X[cell_type].shape[0]:,} x '
+                    f'{self._X[cell_type].shape[1]:,}')
+                raise ValueError(error_message)
         self._X = new_X
 
     @property
@@ -272,7 +266,15 @@ class Pseudobulk:
                 'new obs does not have the same cell types as old obs'
             raise ValueError(error_message)
         if tuple(new_obs) != tuple(self._obs):
-            new_obs = Obs({k: new_obs[k] for k in self._obs.keys()})
+            new_obs = Obs({cell_type: new_obs[cell_type]
+                           for cell_type in self._obs})
+        for cell_type, cell_type_obs in new_obs.items():
+            if len(cell_type_obs) != len(self._obs[cell_type]):
+                error_message = (
+                    f'new obs[{cell_type!r}] has length '
+                    f'{len(cell_type_obs):,}, but old obs[{cell_type!r}] has '
+                    f'length {len(self._obs[cell_type]):,}')
+                raise ValueError(error_message)
         self._obs = new_obs
 
     @property
@@ -292,7 +294,15 @@ class Pseudobulk:
                 'new var does not have the same cell types as old var'
             raise ValueError(error_message)
         if tuple(new_var) != tuple(self._var):
-            new_var = Var({k: new_var[k] for k in self._var.keys()})
+            new_var = Var({cell_type: new_var[cell_type]
+                           for cell_type in self._var})
+        for cell_type, cell_type_var in new_var.items():
+            if len(cell_type_var) != len(self._var[cell_type]):
+                error_message = (
+                    f'new var[{cell_type!r}] has length '
+                    f'{len(cell_type_var):,}, but old var[{cell_type!r}] has '
+                    f'length {len(self._var[cell_type]):,}')
+                raise ValueError(error_message)
         self._var = new_var
 
     @property
@@ -331,23 +341,7 @@ class Pseudobulk:
                          determined by
                          [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
         """
-        check_type(num_threads, 'num_threads', int, 'a positive integer or -1')
-        if num_threads == 1:
-            self._num_threads = 1
-            return
-        num_threads = int(num_threads)
-        if num_threads <= 0 and num_threads != -1:
-            error_message = (
-                f'num_threads is {num_threads:,}, but must be a positive '
-                f'integer or -1')
-            raise ValueError(error_message)
-        cpu_count = os.cpu_count()
-        if num_threads > cpu_count:
-            error_message = (
-                f'num_threads is {num_threads:,}, but must be at most '
-                f'os.cpu_count() ({cpu_count})')
-            raise ValueError(error_message)
-        self._num_threads = cpu_count if num_threads == -1 else num_threads
+        self._num_threads = process_num_threads(num_threads)
 
     def set_num_threads(self, num_threads: int | np.integer, /) -> Pseudobulk:
         """
@@ -362,37 +356,6 @@ class Pseudobulk:
         """
         return Pseudobulk(X=self._X, obs=self._obs, var=self._var,
                           num_threads=num_threads)
-
-    def _process_num_threads(self,
-                             num_threads: int | np.integer | None) -> int:
-        """
-        Process a `num_threads` value specified by the user as an argument to a
-        Pseudobulk function.
-
-        Check that `num_threads` is a positive integer, -1 or `None`; if
-        `None`, set to `self.num_threads`, and if -1, set to
-        [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
-
-        Args:
-            num_threads: the number of threads specified by the user
-
-        Returns:
-            The actual number of threads to use.
-        """
-        if num_threads is None:
-            return self._num_threads
-        check_type(num_threads, 'num_threads', int,
-                   'a positive integer, -1, or None')
-        if num_threads == -1:
-            return os.cpu_count()
-        else:
-            num_threads = int(num_threads)
-            if num_threads <= 0:
-                error_message = (
-                    f'num_threads is {num_threads:,}, but must be a positive '
-                    f'integer, -1, or None')
-                raise ValueError(error_message)
-            return num_threads
 
     def _process_cell_types(self,
                             cell_types: str | Iterable[str] | None,
@@ -426,6 +389,9 @@ class Pseudobulk:
             is_string = isinstance(cell_types, str)
             cell_types = \
                 to_tuple_checked(cell_types, 'cell_types', str, 'strings')
+            if len(set(cell_types)) < len(cell_types):
+                error_message = 'cell_types contains duplicate cell types'
+                raise ValueError(error_message)
             for cell_type in cell_types:
                 if cell_type not in self._X:
                     if is_string:
@@ -444,6 +410,10 @@ class Pseudobulk:
             is_string = isinstance(excluded_cell_types, str)
             excluded_cell_types = to_tuple_checked(
                 excluded_cell_types, 'excluded_cell_types', str, 'strings')
+            if len(set(excluded_cell_types)) < len(excluded_cell_types):
+                error_message = \
+                    'excluded_cell_types contains duplicate cell types'
+                raise ValueError(error_message)
             for cell_type in excluded_cell_types:
                 if cell_type not in self._X:
                     if is_string:
@@ -656,12 +626,10 @@ class Pseudobulk:
             raise TypeError(error_message)
         return self._num_threads == other._num_threads and \
             tuple(self.keys()) == tuple(other.keys()) and \
-            all(obs.equals(other_obs) for obs, other_obs in
-                zip(self._obs.values(), other._obs.values())) and \
-            all(var.equals(other_var) for var, other_var in
-                zip(self._var.values(), other._var.values())) and \
-            all(array_equal(X, other_X) for X, other_X in
-                zip(self._X.values(), other._X.values()))
+            all(self._obs[cell_type].equals(other._obs[cell_type]) and
+                self._var[cell_type].equals(other._var[cell_type]) and
+                array_equal(self._X[cell_type], other._X[cell_type])
+                for cell_type in self._X)
 
     def __or__(self, other: Pseudobulk) -> Pseudobulk:
         """
@@ -1092,6 +1060,7 @@ class Pseudobulk:
                    'a string or pathlib.Path')
         directory = str(directory)
         check_type(overwrite, 'overwrite', bool, 'Boolean')
+        cell_types = self._process_cell_types(cell_types, excluded_cell_types)
         if not overwrite and os.path.exists(directory):
             if os.path.isfile(directory):
                 error_message = (
@@ -1103,18 +1072,22 @@ class Pseudobulk:
                     f'directory {directory!r} already exists; set '
                     f'overwrite=True to overwrite')
                 raise FileExistsError(error_message)
+        _check_cell_types_for_save(cell_types)
         os.makedirs(directory, exist_ok=overwrite)
-        cell_types = self._process_cell_types(cell_types, excluded_cell_types)
-        with open(os.path.join(directory, 'cell_types.txt'), 'w') as f:
-            print('\n'.join(cell_types), file=f)
+        if overwrite:
+            for entry in os.listdir(directory):
+                if entry.endswith(('.X.npy', '.obs.parquet', '.var.parquet')):
+                    os.remove(os.path.join(directory, entry))
+        with open(os.path.join(directory, 'cell_types.txt'), 'w',
+                  encoding='utf-8') as f:
+            f.write(''.join(f'{cell_type}\n' for cell_type in cell_types))
         for cell_type in cell_types:
-            escaped_cell_type = cell_type.replace('/', '-')
-            np.save(os.path.join(directory, f'{escaped_cell_type}.X.npy'),
+            np.save(os.path.join(directory, f'{cell_type}.X.npy'),
                     self._X[cell_type])
             self._obs[cell_type].write_parquet(
-                os.path.join(directory, f'{escaped_cell_type}.obs.parquet'))
+                os.path.join(directory, f'{cell_type}.obs.parquet'))
             self._var[cell_type].write_parquet(
-                os.path.join(directory, f'{escaped_cell_type}.var.parquet'))
+                os.path.join(directory, f'{cell_type}.var.parquet'))
 
     def copy(self, *, deep: bool = False) -> Pseudobulk:
         """
@@ -1188,6 +1161,20 @@ class Pseudobulk:
                     f'cell_type_column, or remove {cell_type_column!r} from '
                     f'obs_columns')
                 raise ValueError(error_message)
+            if 'num_cells' in obs_columns and any(
+                    'num_cells' in obs for obs in self._obs.values()):
+                error_message = (
+                    "the number of cells column ('num_cells') is already "
+                    "included by default; remove 'num_cells' from obs_columns")
+                raise ValueError(error_message)
+            for obs in self._obs.values():
+                obs_names_column = obs.columns[0]
+                if obs_names_column in obs_columns:
+                    error_message = (
+                        f'the sample ID column ({obs_names_column!r}) is '
+                        f'already included by default; remove '
+                        f'{obs_names_column!r} from obs_columns')
+                    raise ValueError(error_message)
         if genes is not None:
             genes = to_tuple_checked(genes, 'genes', str, 'strings')
             if cell_type_column in genes:
@@ -1208,19 +1195,67 @@ class Pseudobulk:
                 columns += [column for column in obs_columns if column in obs]
             df = obs.select(columns)
             if genes is None:
-                gene_df = pl.from_numpy(X, schema=var[:, 0].to_list())
+                var_names = var[:, 0]
+                if var_names.dtype != pl.String:
+                    var_names = var_names.cast(pl.String)
+                gene_df = pl.from_numpy(X, schema=var_names.to_list(),
+                                        orient='row')
+                df = pl.concat((df, gene_df), how='horizontal')
             else:
                 var_names_name = var.columns[0]
-                joined = pl.DataFrame({var_names_name: genes})\
-                    .join(var[:, [0]].with_row_index(), on=var_names_name,
-                          how='left', maintain_order='left')\
-                    .drop_nulls('index')
-                cell_type_gene_indices = joined['index']
-                cell_type_genes = joined['gene']
-                gene_df = pl.from_numpy(X[:, cell_type_gene_indices],
-                                        schema=cell_type_genes.to_list())
-            df = pl.concat((df, gene_df), how='horizontal')
+                var_names_dtype = var[:, 0].dtype
+                genes_series = pl.Series(var_names_name, genes)
+                if var_names_dtype != pl.String:
+                    genes_series = \
+                        genes_series.cast(var_names_dtype, strict=False)
+                joined = genes_series.to_frame()\
+                    .join(var[:, [0]].with_row_index('_Pseudobulk_index'),
+                          on=var_names_name, how='left',
+                          maintain_order='left')\
+                    .drop_nulls('_Pseudobulk_index')
+                cell_type_gene_indices = joined['_Pseudobulk_index']
+                if len(cell_type_gene_indices):
+                    cell_type_genes = joined[var_names_name]
+                    if cell_type_genes.dtype != pl.String:
+                        cell_type_genes = cell_type_genes.cast(pl.String)
+                    gene_df = pl.from_numpy(
+                        X[:, cell_type_gene_indices.to_numpy()],
+                        schema=cell_type_genes.to_list(), orient='row')
+                    df = pl.concat((df, gene_df), how='horizontal')
             dfs.append(df)
+
+        # Unify differing Enum / Categorical columns across cell types into a
+        # common Enum before vertical concatenation
+        if len(dfs) > 1:
+            candidate_columns = set()
+            for cell_type_df in dfs:
+                for col_name, col_dtype in cell_type_df.schema.items():
+                    if col_dtype in (pl.Enum, pl.Categorical):
+                        candidate_columns.add(col_name)
+            mismatched_enums = {}
+            for col_name in candidate_columns:
+                col_dtypes = [cell_type_df.schema[col_name]
+                              for cell_type_df in dfs
+                              if col_name in cell_type_df]
+                if all(dtype in (pl.Enum, pl.Categorical)
+                       for dtype in col_dtypes) and any(
+                        dtype != col_dtypes[0] for dtype in col_dtypes[1:]):
+                    categories = pl.concat([
+                        cell_type_df[col_name].dtype.categories
+                        if cell_type_df[col_name].dtype == pl.Enum else
+                        cell_type_df[col_name].unique(maintain_order=True)
+                        .drop_nulls().cast(pl.String)
+                        for cell_type_df in dfs if col_name in cell_type_df])\
+                        .unique(maintain_order=True)
+                    mismatched_enums[col_name] = pl.Enum(categories)
+            if mismatched_enums:
+                dfs = [
+                    cell_type_df.with_columns(
+                        cast_to_Enum(cell_type_df[col_name], enum_type)
+                        .alias(col_name)
+                        for col_name, enum_type in mismatched_enums.items()
+                        if col_name in cell_type_df)
+                    for cell_type_df in dfs]
 
         # Concatenate across cell types
         df = pl.concat(dfs, how='diagonal_relaxed')
@@ -1266,8 +1301,8 @@ class Pseudobulk:
         The one exception to the `obs` "same data type" rule: if a column is
         Enum in some datasets and Categorical in others, or Enum in all
         datasets but with different categories in each dataset, that column
-        will be retained as an Enum column (with the union of the categories)
-        in the concatenated `obs`.
+        will be retained as an Enum column whose categories are the unique
+        non-missing values across the datasets, in order of first appearance.
 
         Args:
             datasets: one or more Pseudobulk datasets to concatenate with this
@@ -1293,10 +1328,7 @@ class Pseudobulk:
             The concatenated Pseudobulk dataset.
         """
         # Check inputs
-        if isinstance(datasets, Pseudobulk):
-            datasets = self + (datasets,) + more_datasets
-        else:
-            datasets = self + tuple(datasets) + more_datasets
+        datasets = (self,) + to_tuple(datasets) + more_datasets
         if len(datasets) == 1:
             error_message = \
                 'need at least one other Pseudobulk dataset to concatenate'
@@ -1322,7 +1354,10 @@ class Pseudobulk:
                         f'concatenated')
                     raise ValueError(error_message)
             else:
-                dataset_labels = [f'dataset_{i}' for i in range(len(datasets))]
+                dataset_labels = [f'{dataset_column}_{i}'
+                                  for i in range(len(datasets))]
+            dataset_enum = pl.Enum(
+                pl.Series(dataset_labels).unique(maintain_order=True))
         elif dataset_labels is not None:
             error_message = (
                 'when dataset_labels is specified, dataset_column must also '
@@ -1402,9 +1437,13 @@ class Pseudobulk:
                         cell_type_X.append(dataset._X[cell_type])
                         cell_type_var.append(dataset._var[cell_type])
                     else:
-                        gene_indices = dataset._getitem_process(
-                            (None, genes_in_common), 1,
-                            dataset._var[cell_type])
+                        gene_indices = genes_in_common\
+                            .to_frame(var_names_name)\
+                            .join(dataset._var[cell_type][:, [0]]
+                                  .with_row_index('_Pseudobulk_index'),
+                                  on=var_names_name, how='left',
+                                  maintain_order='left')\
+                            ['_Pseudobulk_index']
                         cell_type_X.append(
                             dataset._X[cell_type][:, gene_indices.to_numpy()])
                         cell_type_var.append(
@@ -1419,7 +1458,7 @@ class Pseudobulk:
                            for dataset_cell_type_var in cell_type_var[1:])]
                 cell_type_var = cell_type_var[0]
                 cell_type_var = cell_type_var.select(cell_type_var.columns[0],
-                                                     var_columns_in_common)
+                                                     *var_columns_in_common)
 
                 # Subset to columns of `obs` that are present in all datasets,
                 # and have the same data types. Also include columns of `obs`
@@ -1459,7 +1498,7 @@ class Pseudobulk:
                                   .alias(column)
                                   for column, enum_type in cast_dict.items())
                     .select(dataset._obs[cell_type].columns[0],
-                            obs_columns_in_common) for dataset in datasets]
+                            *obs_columns_in_common) for dataset in datasets]
             else:  # non-flexible
                 # Check that all `var` are identical
                 cell_type_var = self._var[cell_type]
@@ -1487,7 +1526,9 @@ class Pseudobulk:
             # If `dataset_column` is not `None`, add labels for each dataset
             if dataset_column is not None:
                 cell_type_obs = [
-                    obs_df.with_columns(pl.lit(label).alias(dataset_column))
+                    obs_df.with_columns(
+                        pl.lit(label, dtype=dataset_enum)
+                        .alias(dataset_column))
                     for obs_df, label in zip(cell_type_obs, dataset_labels)]
 
             # Concatenate
@@ -1530,8 +1571,8 @@ class Pseudobulk:
         The one exception to the `var` "same data type" rule: if a column is
         Enum in some datasets and Categorical in others, or Enum in all
         datasets but with different categories in each dataset, that column
-        will be retained as an Enum column (with the union of the categories)
-        in the concatenated `var`.
+        will be retained as an Enum column whose categories are the unique
+        non-missing values across the datasets, in order of first appearance.
 
         Args:
             datasets: one or more Pseudobulk datasets to concatenate with this
@@ -1557,10 +1598,7 @@ class Pseudobulk:
             The concatenated Pseudobulk dataset.
         """
         # Check inputs
-        if isinstance(datasets, Pseudobulk):
-            datasets = self + (datasets,) + more_datasets
-        else:
-            datasets = self + tuple(datasets) + more_datasets
+        datasets = (self,) + to_tuple(datasets) + more_datasets
         if len(datasets) == 1:
             error_message = \
                 'need at least one other Pseudobulk dataset to concatenate'
@@ -1586,7 +1624,10 @@ class Pseudobulk:
                         f'concatenated')
                     raise ValueError(error_message)
             else:
-                dataset_labels = [f'dataset_{i}' for i in range(len(datasets))]
+                dataset_labels = [f'{dataset_column}_{i}'
+                                  for i in range(len(datasets))]
+            dataset_enum = pl.Enum(
+                pl.Series(dataset_labels).unique(maintain_order=True))
         elif dataset_labels is not None:
             error_message = (
                 'when dataset_labels is specified, dataset_column must also '
@@ -1666,8 +1707,13 @@ class Pseudobulk:
                         cell_type_X.append(dataset._X[cell_type])
                         cell_type_obs.append(dataset._obs[cell_type])
                     else:
-                        sample_indices = dataset._getitem_process(
-                            (samples_in_common,), 0, dataset._obs[cell_type])
+                        sample_indices = samples_in_common\
+                            .to_frame(obs_names_name)\
+                            .join(dataset._obs[cell_type][:, [0]]
+                                  .with_row_index('_Pseudobulk_index'),
+                                  on=obs_names_name, how='left',
+                                  maintain_order='left')\
+                            ['_Pseudobulk_index']
                         cell_type_X.append(
                             dataset._X[cell_type][sample_indices.to_numpy()])
                         cell_type_obs.append(
@@ -1682,7 +1728,7 @@ class Pseudobulk:
                            for dataset_cell_type_obs in cell_type_obs[1:])]
                 cell_type_obs = cell_type_obs[0]
                 cell_type_obs = cell_type_obs.select(cell_type_obs.columns[0],
-                                                     obs_columns_in_common)
+                                                     *obs_columns_in_common)
 
                 # Subset to columns of `var` that are present in all datasets,
                 # and have the same data types. Also include columns of `var`
@@ -1722,7 +1768,7 @@ class Pseudobulk:
                                   .alias(column)
                                   for column, enum_type in cast_dict.items())
                     .select(dataset._var[cell_type].columns[0],
-                            var_columns_in_common) for dataset in datasets]
+                            *var_columns_in_common) for dataset in datasets]
             else:  # non-flexible
                 # Check that all `obs` are identical
                 cell_type_obs = self._obs[cell_type]
@@ -1750,7 +1796,9 @@ class Pseudobulk:
             # If `dataset_column` is not `None`, add labels for each dataset
             if dataset_column is not None:
                 cell_type_var = [
-                    var_df.with_columns(pl.lit(label).alias(dataset_column))
+                    var_df.with_columns(
+                        pl.lit(label, dtype=dataset_enum)
+                        .alias(dataset_column))
                     for var_df, label in zip(cell_type_var, dataset_labels)]
 
             # Concatenate
@@ -2009,6 +2057,8 @@ class Pseudobulk:
         if not isinstance(dtypes, tuple):
             dtypes = dtypes,
         for cell_type, col in columns.items():
+            if col is None:
+                continue
             base_type = col.dtype.base_type()
             for expected_type in dtypes:
                 if base_type == expected_type or expected_type == 'integer' \
@@ -2027,7 +2077,7 @@ class Pseudobulk:
                 if isinstance(column, str):
                     error_message = (
                         f'{variable_name} {obs_or_var_name}[{cell_type!r}]'
-                        f'[{columns!r}] must be {dtypes}, but has data type '
+                        f'[{column!r}] must be {dtypes}, but has data type '
                         f'{base_type!r}')
                     raise TypeError(error_message)
                 else:
@@ -2039,11 +2089,13 @@ class Pseudobulk:
         # Check `null` values, if `allow_null=False`
         if not allow_null:
             for cell_type, col in columns.items():
+                if col is None:
+                    continue
                 null_count = col.null_count()
                 if null_count > 0:
                     full_variable_name = \
                         f'{variable_name} {obs_or_var_name}[{cell_type!r}]' \
-                        f'[{columns!r}]' if isinstance(column, str) else \
+                        f'[{column!r}]' if isinstance(column, str) else \
                             variable_name
                     error_message = (
                         f'{full_variable_name} contains {null_count:,} '
@@ -2578,15 +2630,10 @@ class Pseudobulk:
         if isinstance(mapping, dict):
             check_types(mapping.keys(), 'mapping.keys()', str, 'strings')
             check_types(mapping.values(), 'mapping.values()', str, 'strings')
-            for key, new_key in mapping.items():
+            for key in mapping:
                 if key not in self._X:
                     error_message = \
                         f'tried to rename {key!r}, which is not a cell type'
-                    raise ValueError(error_message)
-                if new_key in self._X:
-                    error_message = (
-                        f'tried to rename cell type {key!r} to {new_key!r}, '
-                        f'but cell type {new_key!r} already exists')
                     raise ValueError(error_message)
             new_cell_types = [mapping.get(cell_type, cell_type)
                               for cell_type in self._X]
@@ -2600,12 +2647,6 @@ class Pseudobulk:
                         f'non-string value of type '
                         f'{type(new_cell_type).__name__!r}')
                     raise TypeError(error_message)
-                if new_cell_type in self._X:
-                    error_message = (
-                        f'tried to rename cell type {cell_type!r} to '
-                        f'{new_cell_type!r}, but cell type {new_cell_type!r} '
-                        f'already exists')
-                    raise ValueError(error_message)
                 new_cell_types.append(new_cell_type)
         else:
             error_message = (
@@ -2616,15 +2657,15 @@ class Pseudobulk:
             error_message = \
                 'renaming would map multiple cell types to the same new name'
             raise ValueError(error_message)
-        return Pseudobulk(X={new_cell_type: X
-                             for new_cell_type, X in
-                             zip(new_cell_types, self._X.values())},
-                          obs={new_cell_type: obs
-                               for new_cell_type, obs in
-                               zip(new_cell_types, self._obs.values())},
-                          var={new_cell_type: var
-                               for new_cell_type, var in
-                               zip(new_cell_types, self._var.values())},
+        return Pseudobulk(X={new_cell_type: self._X[old_cell_type]
+                             for old_cell_type, new_cell_type in
+                             zip(self._X, new_cell_types)},
+                          obs={new_cell_type: self._obs[old_cell_type]
+                               for old_cell_type, new_cell_type in
+                               zip(self._X, new_cell_types)},
+                          var={new_cell_type: self._var[old_cell_type]
+                               for old_cell_type, new_cell_type in
+                               zip(self._X, new_cell_types)},
                           num_threads=self._num_threads)
 
     def cast_X(self,
@@ -2840,7 +2881,14 @@ class Pseudobulk:
                 right_dtype = right_column.dtype
                 if left_dtype == right_dtype:
                     continue
-                if (left_dtype == pl.Enum or left_dtype == pl.Categorical) \
+                if left_dtype.is_numeric() and right_dtype.is_numeric():
+                    common_dtype = pl.concat(
+                        [left_column.head(0).to_frame(''),
+                         right_column.head(0).to_frame('')],
+                        how='vertical_relaxed').dtypes[0]
+                    left_cast_dict[left_column.name] = common_dtype
+                    right_cast_dict[right_column.name] = common_dtype
+                elif (left_dtype == pl.Enum or left_dtype == pl.Categorical) \
                         and (right_dtype == pl.Enum or
                              right_dtype == pl.Categorical):
                     common_dtype = pl.Enum(pl.concat([
@@ -2856,10 +2904,10 @@ class Pseudobulk:
                     error_message = (
                         f'obs[{cell_type!r}][{left_column.name!r}] has data '
                         f'type {left_dtype.base_type()!r}, but '
-                        f'other[{cell_type!r}][{right_column.name!r}] has '
+                        f'other[{right_column.name!r}] has '
                         f'data type {right_dtype.base_type()!r}')
                     raise TypeError(error_message)
-            if left_cast_dict is not None:
+            if left_cast_dict:
                 left = left.cast(left_cast_dict)
                 right = right.cast(right_cast_dict)
             obs[cell_type] = \
@@ -2987,7 +3035,14 @@ class Pseudobulk:
                 right_dtype = right_column.dtype
                 if left_dtype == right_dtype:
                     continue
-                if (left_dtype == pl.Enum or left_dtype == pl.Categorical) \
+                if left_dtype.is_numeric() and right_dtype.is_numeric():
+                    common_dtype = pl.concat(
+                        [left_column.head(0).to_frame(''),
+                         right_column.head(0).to_frame('')],
+                        how='vertical_relaxed').dtypes[0]
+                    left_cast_dict[left_column.name] = common_dtype
+                    right_cast_dict[right_column.name] = common_dtype
+                elif (left_dtype == pl.Enum or left_dtype == pl.Categorical) \
                         and (right_dtype == pl.Enum or
                              right_dtype == pl.Categorical):
                     common_dtype = pl.Enum(pl.concat([
@@ -3003,10 +3058,10 @@ class Pseudobulk:
                     error_message = (
                         f'var[{cell_type!r}][{left_column.name!r}] has data '
                         f'type {left_dtype.base_type()!r}, but '
-                        f'other[{cell_type!r}][{right_column.name!r}] has '
+                        f'other[{right_column.name!r}] has '
                         f'data type {right_dtype.base_type()!r}')
                     raise TypeError(error_message)
-            if left_cast_dict is not None:
+            if left_cast_dict:
                 left = left.cast(left_cast_dict)
                 right = right.cast(right_cast_dict)
             var[cell_type] = \
@@ -3160,42 +3215,65 @@ class Pseudobulk:
         by_column = self._get_column(
             'obs', by_column, 'by_column',
             (pl.String, pl.Enum, pl.Categorical, 'integer'), allow_null=True)
-        check_type(seed, 'seed', int, 'an integer')
+        check_seed(seed, allow_negative=False)
+        for cell_type in cell_types:
+            cell_type_by_column = by_column[cell_type]
+            if cell_type_by_column is not None and \
+                    cell_type_by_column.null_count() == \
+                    len(cell_type_by_column):
+                error_message = (
+                    f'by_column contains only null values for cell type '
+                    f'{cell_type!r}')
+                raise ValueError(error_message)
         by = lambda expr, cell_type: \
             expr if by_column[cell_type] is None else \
             expr.over(by_column[cell_type])
-        if by_column is not None and n is not None:
+        if n is not None:
             # Reassign `n` to be a vector of sample sizes per group, broadcast
             # to the length of `obs`. The total sample size should exactly
             # match the original `n`; if necessary, oversample the smallest
-            # groups or undersample the largest groups to make this happen.
+            # groups (with spare capacity) or undersample the largest groups to
+            # make this happen.
             cell_type_n = {}
             for cell_type in cell_types:
                 cell_type_by_column = by_column[cell_type]
                 if cell_type_by_column is None:
                     cell_type_n[cell_type] = n
                 else:
-                    by_frame = cell_type_by_column.to_frame()
-                    by_name = cell_type_by_column.name
+                    by_frame = cell_type_by_column\
+                        .alias('_Pseudobulk_by').to_frame()
                     num_non_null = len(cell_type_by_column) - \
                                    cell_type_by_column.null_count()
+                    if n > num_non_null:
+                        error_message = (
+                            f'n ({n:,}) must be at most the number of '
+                            f'non-null values in by_column for cell type '
+                            f'{cell_type!r} ({num_non_null:,})')
+                        raise ValueError(error_message)
                     group_counts = by_frame\
-                        .drop_nulls(by_name)\
-                        .group_by(by_name)\
-                        .agg(pl.len(), n=(n / num_non_null * pl.len())
-                                         .round().cast(pl.Int32))
-                    diff = n - group_counts['n'].sum()
-                    if diff != 0:
+                        .drop_nulls('_Pseudobulk_by')\
+                        .group_by('_Pseudobulk_by', maintain_order=True)\
+                        .agg(_Pseudobulk_len=pl.len(),
+                             _Pseudobulk_n=(n / num_non_null * pl.len())
+                                           .round().cast(pl.Int32)
+                                           .clip(0, pl.len()))
+                    diff = n - group_counts['_Pseudobulk_n'].sum()
+                    while diff != 0:
+                        eligible = pl.col('_Pseudobulk_n').lt(
+                            pl.col('_Pseudobulk_len')) if diff > 0 \
+                            else pl.col('_Pseudobulk_n').gt(0)
                         group_counts = group_counts\
-                            .sort('len', descending=diff < 0)\
-                            .with_columns(n=pl.col.n +
-                                            pl.int_range(pl.len(),
-                                                         dtype=pl.Int32)
-                                            .lt(abs(diff)).cast(pl.Int32) *
-                                            pl.lit(diff).sign())
+                            .sort('_Pseudobulk_len', descending=diff < 0,
+                                  maintain_order=True)\
+                            .with_columns(
+                                _Pseudobulk_n=pl.col('_Pseudobulk_n') + (
+                                    eligible &
+                                    eligible.cum_sum().le(abs(diff))
+                                ).cast(pl.Int32) * (1 if diff > 0 else -1))
+                        diff = n - group_counts['_Pseudobulk_n'].sum()
                     cell_type_n[cell_type] = by_frame\
-                        .join(group_counts, on=by_name, how='left',
-                              maintain_order='left')['n']\
+                        .join(group_counts, on='_Pseudobulk_by', how='left',
+                              maintain_order='left')['_Pseudobulk_n']\
                         .fill_null(0)
         expressions = {}
         for cell_type in cell_types:
@@ -3205,9 +3283,8 @@ class Pseudobulk:
                 expression = (rank - 1)\
                     .lt(fraction * pl.len().pipe(by, cell_type=cell_type))
             else:
-                expression = rank\
-                    .le(cell_type_n[cell_type] if by_column is not None else n)
-            if by_column is not None:
+                expression = rank.le(cell_type_n[cell_type])
+            if by_column[cell_type] is not None:
                 expression &= by_column[cell_type].is_not_null()
             expressions[cell_type] = expression
         obs = {}
@@ -3334,42 +3411,65 @@ class Pseudobulk:
         by_column = self._get_column(
             'var', by_column, 'by_column',
             (pl.String, pl.Enum, pl.Categorical, 'integer'), allow_null=True)
-        check_type(seed, 'seed', int, 'an integer')
+        check_seed(seed, allow_negative=False)
+        for cell_type in cell_types:
+            cell_type_by_column = by_column[cell_type]
+            if cell_type_by_column is not None and \
+                    cell_type_by_column.null_count() == \
+                    len(cell_type_by_column):
+                error_message = (
+                    f'by_column contains only null values for cell type '
+                    f'{cell_type!r}')
+                raise ValueError(error_message)
         by = lambda expr, cell_type: \
             expr if by_column[cell_type] is None else \
             expr.over(by_column[cell_type])
-        if by_column is not None and n is not None:
+        if n is not None:
             # Reassign `n` to be a vector of sample sizes per group, broadcast
             # to the length of `var`. The total sample size should exactly
             # match the original `n`; if necessary, oversample the smallest
-            # groups or undersample the largest groups to make this happen.
+            # groups (with spare capacity) or undersample the largest groups to
+            # make this happen.
             cell_type_n = {}
             for cell_type in cell_types:
                 cell_type_by_column = by_column[cell_type]
                 if cell_type_by_column is None:
                     cell_type_n[cell_type] = n
                 else:
-                    by_frame = cell_type_by_column.to_frame()
-                    by_name = cell_type_by_column.name
+                    by_frame = cell_type_by_column\
+                        .alias('_Pseudobulk_by').to_frame()
                     num_non_null = len(cell_type_by_column) - \
                                    cell_type_by_column.null_count()
+                    if n > num_non_null:
+                        error_message = (
+                            f'n ({n:,}) must be at most the number of '
+                            f'non-null values in by_column for cell type '
+                            f'{cell_type!r} ({num_non_null:,})')
+                        raise ValueError(error_message)
                     group_counts = by_frame\
-                        .drop_nulls(by_name)\
-                        .group_by(by_name)\
-                        .agg(pl.len(), n=(n / num_non_null * pl.len())
-                                         .round().cast(pl.Int32))
-                    diff = n - group_counts['n'].sum()
-                    if diff != 0:
+                        .drop_nulls('_Pseudobulk_by')\
+                        .group_by('_Pseudobulk_by', maintain_order=True)\
+                        .agg(_Pseudobulk_len=pl.len(),
+                             _Pseudobulk_n=(n / num_non_null * pl.len())
+                                           .round().cast(pl.Int32)
+                                           .clip(0, pl.len()))
+                    diff = n - group_counts['_Pseudobulk_n'].sum()
+                    while diff != 0:
+                        eligible = pl.col('_Pseudobulk_n').lt(
+                            pl.col('_Pseudobulk_len')) if diff > 0 \
+                            else pl.col('_Pseudobulk_n').gt(0)
                         group_counts = group_counts\
-                            .sort('len', descending=diff < 0)\
-                            .with_columns(n=pl.col.n +
-                                            pl.int_range(pl.len(),
-                                                         dtype=pl.Int32)
-                                            .lt(abs(diff)).cast(pl.Int32) *
-                                            pl.lit(diff).sign())
+                            .sort('_Pseudobulk_len', descending=diff < 0,
+                                  maintain_order=True)\
+                            .with_columns(
+                                _Pseudobulk_n=pl.col('_Pseudobulk_n') + (
+                                    eligible &
+                                    eligible.cum_sum().le(abs(diff))
+                                ).cast(pl.Int32) * (1 if diff > 0 else -1))
+                        diff = n - group_counts['_Pseudobulk_n'].sum()
                     cell_type_n[cell_type] = by_frame\
-                        .join(group_counts, on=by_name, how='left',
-                              maintain_order='left')['n']\
+                        .join(group_counts, on='_Pseudobulk_by', how='left',
+                              maintain_order='left')['_Pseudobulk_n']\
                         .fill_null(0)
         expressions = {}
         for cell_type in cell_types:
@@ -3379,9 +3479,8 @@ class Pseudobulk:
                 expression = (rank - 1)\
                     .lt(fraction * pl.len().pipe(by, cell_type=cell_type))
             else:
-                expression = rank\
-                    .le(cell_type_n[cell_type] if by_column is not None else n)
-            if by_column is not None:
+                expression = rank.le(cell_type_n[cell_type])
+            if by_column[cell_type] is not None:
                 expression &= by_column[cell_type].is_not_null()
             expressions[cell_type] = expression
         var = {}
@@ -3761,7 +3860,9 @@ class Pseudobulk:
                           f'({min_samples:,})')
                 return True
         else:
-            value_counts = group_column.value_counts()
+            value_counts = group_column\
+                .alias('_Pseudobulk_group')\
+                .value_counts(name='_Pseudobulk_count')
             if len(value_counts) == 1:
                 if verbose:
                     print(f'[{cell_type}] Skipping this cell type because all '
@@ -3769,11 +3870,11 @@ class Pseudobulk:
                           f'namely {value_counts[0, 0]!r}')
                 return True
             too_small_groups = value_counts\
-                .filter(pl.col.count < min_samples)\
+                .filter(pl.col('_Pseudobulk_count') < min_samples)\
                 .drop_nulls()
             if len(too_small_groups) > 0:
                 if verbose:
-                    count = too_small_groups['count'][-1]
+                    count = too_small_groups['_Pseudobulk_count'][-1]
                     group_description = (
                         f'{count:,} {plural("sample", count)} where '
                         f'group_column = {too_small_groups.to_series()[-1]!r}')
@@ -3830,8 +3931,9 @@ class Pseudobulk:
 
         If at any point during this filtering process, there are fewer than
         `min_samples` (default: 2) samples (in any group, if `group_column` is
-        specified), or `group_column` is specified and all samples have the
-        same value of `group_column`, the cell type is filtered out entirely.
+        specified), `group_column` is specified and all samples have the same
+        value of `group_column`, or no genes pass `min_nonzero_fraction`, the
+        cell type is filtered out entirely.
 
         Args:
             group_column: an optional String, Categorical, Enum, Boolean, or
@@ -4064,17 +4166,17 @@ class Pseudobulk:
                     continue
                 X = X[sample_mask.to_numpy()]
 
-            # Filter to samples where the number of genes with 0 counts is less
-            # than `max_standard_deviations` standard deviations above the mean
+            # Filter to samples where the number of genes with 0 counts is at
+            # most `max_standard_deviations` standard deviations above the mean
             if max_standard_deviations is not None:
                 if verbose:
                     print(f'[{cell_type}] Filtering to samples where the '
                           f'number of genes with 0 counts is '
-                          f'<{max_standard_deviations} standard deviations '
+                          f'≤{max_standard_deviations} standard deviations '
                           f'above the mean...')
                 num_zero_counts = X.shape[1] - np.count_nonzero(X, axis=1)
                 sample_mask_NumPy = \
-                    num_zero_counts < num_zero_counts.mean() + \
+                    num_zero_counts <= num_zero_counts.mean() + \
                     max_standard_deviations * num_zero_counts.std()
                 sample_mask = pl.Series(sample_mask_NumPy)
                 obs = obs.filter(sample_mask)
@@ -4085,7 +4187,7 @@ class Pseudobulk:
                         if len(obs) == 1 else 'samples remain'
                     print(f'[{cell_type}] {len(obs):,} {remain_string} after '
                           f'filtering to samples where the number of genes '
-                          f'with 0 counts is <{max_standard_deviations} '
+                          f'with 0 counts is ≤{max_standard_deviations} '
                           f'standard deviations above the mean.')
 
                 # Check if we have still enough samples for this cell type,
@@ -4107,8 +4209,10 @@ class Pseudobulk:
                               f'{100 * min_nonzero_fraction}% of samples in '
                               f'each group...')
                     gene_mask = np.logical_and.reduce([
-                        np.quantile(X[mask.to_numpy()],
-                                    1 - min_nonzero_fraction, axis=0) > 0
+                        (np.count_nonzero(X[mask.to_numpy()], axis=0) /
+                         mask.sum() >= min_nonzero_fraction)
+                        if min_nonzero_fraction > 0 else
+                        (np.count_nonzero(X[mask.to_numpy()], axis=0) > 0)
                         for mask in groups.to_dummies().cast(pl.Boolean)])
                     X = X[:, gene_mask]
                     var = var.filter(gene_mask)
@@ -4124,8 +4228,10 @@ class Pseudobulk:
                         print(f'[{cell_type}] Filtering to genes with at '
                               f'least one count in '
                               f'{100 * min_nonzero_fraction}% of samples...')
-                    gene_mask = np.quantile(X, 1 - min_nonzero_fraction,
-                                            axis=0) > 0
+                    nonzero_counts = np.count_nonzero(X, axis=0)
+                    gene_mask = nonzero_counts > 0 \
+                        if min_nonzero_fraction == 0 else \
+                        nonzero_counts / len(X) >= min_nonzero_fraction
                     X = X[:, gene_mask]
                     var = var.filter(gene_mask)
                     if verbose:
@@ -4135,6 +4241,11 @@ class Pseudobulk:
                               f'after filtering to genes with at least one '
                               f'count in {100 * min_nonzero_fraction}% of '
                               f'samples.')
+                if len(var) == 0:
+                    if verbose:
+                        print(f'[{cell_type}] Skipping this cell type because '
+                              f'it has 0 genes after filtering.')
+                    continue
             X_qced[cell_type] = np.ascontiguousarray(X)
             obs_qced[cell_type] = obs
             var_qced[cell_type] = var
@@ -4142,7 +4253,7 @@ class Pseudobulk:
         if not at_least_one_cell_type_passes_QC:
             error_message = (
                 'all cell types were skipped due to having too few samples '
-                'passing one or more QC filters')
+                'or no genes passing one or more QC filters')
             if not verbose:
                 error_message += \
                     '; re-run with verbose=True to see which filter(s)'
@@ -4396,7 +4507,8 @@ class Pseudobulk:
         # Check that `num_threads` is a positive integer, -1 or `None`; if
         # `None`, set to `self.num_threads`, and if -1, set to
         # `os.cpu_count()`.
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
 
         # Compute library sizes for each cell type
         library_sizes = [Pseudobulk._library_size(
@@ -4570,18 +4682,26 @@ class Pseudobulk:
             appearance.
         """
         if isinstance(formulas, str):
-            formulas = formulas,
-        pattern = r'[+\-*/^()]|`[^`]+`|[\w.]+'
-        seen = set()
-        unique_variables = [
-            token[1:-1] if token[0] == '`' else token
-            for formula in formulas
-            for token, next_token in pairwise(re.findall(pattern, formula) +
-                                              [''])
-            if (token not in seen and not seen.add(token) and
-                not re.fullmatch(r'\d+\.?\d*', token) and
-                (token[0] == '`' or
-                 re.fullmatch(r'[\w.]*', token)) and next_token != '(')]
+            formulas = [formulas]
+        else:
+            formulas = list(formulas)
+        if not formulas:
+            return []
+        from ryp import r, to_py, to_r
+        formulas_with_tilde = [
+            formula if formula.lstrip().startswith('~') else f'~ {formula}'
+            for formula in formulas]
+        try:
+            to_r(pl.Series(formulas_with_tilde), '.Pseudobulk.formulas')
+            r('.Pseudobulk.vars = unique(unlist(lapply(.Pseudobulk.formulas, '
+              'function(f) all.vars(as.formula(f)))))')
+            r('if (is.null(.Pseudobulk.vars)) '
+              '.Pseudobulk.vars = character(0)')
+            unique_variables = to_py('.Pseudobulk.vars',
+                                     squeeze=False).to_list()
+        finally:
+            r('rm(list = Filter(exists, '
+              'c(".Pseudobulk.formulas", ".Pseudobulk.vars")))')
         return unique_variables
 
     @staticmethod
@@ -4670,21 +4790,8 @@ class Pseudobulk:
         to_r(formula, f'{prefix}.formula')
         r(f'{prefix}.formula = as.formula({prefix}.formula)')
 
-        # Subset `obs` to just the columns we need
-        obs = obs.select(*obs_columns)
-
-        # Check that these columns do not contain any `null` values
-        for column in obs:
-            null_count = column.null_count()
-            if null_count > 0:
-                error_message = (
-                    f'{column.name} contains {null_count:,} '
-                    f'{plural("null value", null_count)} for cell type '
-                    f'{cell_type!r}, but must not contain any')
-                raise ValueError(error_message)
-
         # Check that all columns in `categorical_columns` are integer columns
-        # of `obs`
+        # of `obs` and are referenced in `formula`
         if categorical_columns is None:
             categorical_columns = ()
         else:
@@ -4702,9 +4809,15 @@ class Pseudobulk:
                         f'obs[{cell_type!r}][{column!r}] has data type '
                         f'{base_type!r}')
                     raise TypeError(error_message)
+                if column not in obs_columns:
+                    error_message = (
+                        f'one of the columns in categorical_columns, '
+                        f'{column!r}, is not referenced in the formula for '
+                        f'cell type {cell_type!r}')
+                    raise ValueError(error_message)
 
         # Check that all columns in `ordinal_columns` are integer, String,
-        # Categorical, or Enum columns of `obs`
+        # Categorical, or Enum columns of `obs` and are referenced in `formula`
         if ordinal_columns is None:
             ordinal_columns = ()
         else:
@@ -4724,6 +4837,12 @@ class Pseudobulk:
                         f'obs[{cell_type!r}][{column!r}] has data type '
                         f'{base_type!r}')
                     raise TypeError(error_message)
+                if column not in obs_columns:
+                    error_message = (
+                        f'one of the columns in ordinal_columns, {column!r}, '
+                        f'is not referenced in the formula for cell type '
+                        f'{cell_type!r}')
+                    raise ValueError(error_message)
 
         # Check that no column is specified in both `categorical_columns` and
         # `ordinal_columns`
@@ -4734,6 +4853,19 @@ class Pseudobulk:
                     f'categorical_columns and ordinal_columns for cell '
                     f'type {cell_type!r}, but a column cannot be both '
                     f'categorical and ordinal')
+                raise ValueError(error_message)
+
+        # Subset `obs` to just the columns we need
+        obs = obs.select(*obs_columns)
+
+        # Check that these columns do not contain any `null` values
+        for column in obs:
+            null_count = column.null_count()
+            if null_count > 0:
+                error_message = (
+                    f'{column.name} contains {null_count:,} '
+                    f'{plural("null value", null_count)} for cell type '
+                    f'{cell_type!r}, but must not contain any')
                 raise ValueError(error_message)
 
         # Determine which columns of `obs` will become unordered factors and
@@ -4788,11 +4920,19 @@ class Pseudobulk:
                     expressions.append(pl.col(column).cast(enum))
             obs = obs.with_columns(expressions)
 
-        # Cast 64-bit integer columns to Float64, since `to_r()` maps them to
-        # R's integer64 class, which `model.matrix()` does not recognize. This
-        # does not affect integer columns  in `categorical_columns` or
+        # Cast 64-bit integer columns (and UInt32 columns with values >
+        # 2,147,483,647) to Float64, since `to_r()` maps 64-bit integers to R's
+        # integer64 class (which `model.matrix()` does not recognize) and wraps
+        # UInt32 values > 2,147,483,647 to signed 32-bit integers. This does
+        # not affect integer columns in `categorical_columns` or
         # `ordinal_columns`, which have already become Enums by this point.
-        obs = obs.cast({pl.Int64: pl.Float64, pl.UInt64: pl.Float64})
+        columns_to_float = [
+            column for column in obs.columns
+            if obs[column].dtype in (pl.Int64, pl.UInt64) or
+            (obs[column].dtype == pl.UInt32 and
+             len(obs) > 0 and obs[column].max() > 2_147_483_647)]
+        if columns_to_float:
+            obs = obs.cast({column: pl.Float64 for column in columns_to_float})
 
         # Convert the selected columns of `obs` to R
         obs_name = f'{prefix}.obs'
@@ -4823,7 +4963,7 @@ class Pseudobulk:
         # zero frequency. Keep the `assign` attribute, which we will need
         # later.
         r(f'''{prefix}.design.matrix <- (function(X) {{
-              keep <- colSums(X) != 0
+              keep <- colSums(X != 0) > 0
               X2 <- X[, keep, drop = FALSE]
               attr(X2, "assign") <- attr(X, "assign")[keep]
               X2
@@ -5172,7 +5312,8 @@ class Pseudobulk:
         # Check that `num_threads` is a positive integer, -1 or `None`; if
         # `None`, set to `self.num_threads`, and if -1, set to
         # `os.cpu_count()`.
-        num_threads = self._process_num_threads(num_threads)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
 
         # Compute residuals for each cell type
         with threadpool_limits(1):
@@ -5192,8 +5333,10 @@ class Pseudobulk:
                     for cell_type_index, cell_type in enumerate(cell_types)}
 
         # Return a new Pseudobulk dataset with the residuals
-        return Pseudobulk(X=residuals, obs=self._obs, var=self._var,
-                          num_threads=self._num_threads)
+        return Pseudobulk(
+            X={cell_type: residuals.get(cell_type, self._X[cell_type])
+               for cell_type in self._X},
+            obs=self._obs, var=self._var, num_threads=self._num_threads)
 
     # A slightly reformatted version of the voomByGroup source code from
     # github.com/YOU-k/voomByGroup/blob/main/voomByGroup.R, which is available
@@ -5433,7 +5576,7 @@ class Pseudobulk:
                        between names of columns in the design matrix (e.g.
                        `{'Drug A': 'treatmentDrugA - treatmentControl'}`); the
                        contrast names (keys of the dictionary) will appear in
-                       the `'Coefficient'` column of the output DE object. Or,
+                       the `'coefficient'` column of the output DE object. Or,
                        a dictionary mapping cell-type names to these
                        dictionaries; each cell type in this Pseudobulk dataset
                        must be present. If specified, DE will be performed with
@@ -5462,10 +5605,7 @@ class Pseudobulk:
                    specified in `ordinal_columns`, or those that are integer
                    and specified in `categorical_columns`. If `group` is a
                    column, force the use of voomByGroup and group on the unique
-                   values of that column. When using voomByGroup, the same
-                   groups are also used as the `group` argument to
-                   [`calcNormFactors()`](https://www.rdocumentation.org/packages/edgeR/topics/calcNormFactors)
-                   when normalizing by library size. All groups must have at
+                   values of that column. All groups must have at
                    least two samples.
             categorical_columns: one or more names of integer columns of `obs`
                                  to treat as categorical (i.e. convert to
@@ -5627,7 +5767,7 @@ class Pseudobulk:
                             f'must be between {-width:,} and {width - 1:,}, '
                             f'inclusive')
                         raise ValueError(error_message)
-                coefficient = [design_matrix_columns[coef]
+                coefficient = [design_matrix_columns[int(coef)]
                                if isinstance(coef, (int, np.integer)) else coef
                                for coef in coefficient]
                 if len(set(coefficient)) < len(coefficient):
@@ -5662,27 +5802,41 @@ class Pseudobulk:
                 # variable.
                 valid_dtypes = INTEGER_DTYPES + (
                     pl.String, pl.Enum, pl.Categorical, pl.Boolean)
-                column_pattern = re.compile('`[^`]*`|' + '|'.join(
+                design_matrix_columns_set = set(design_matrix_columns)
+                column_regex = lambda columns: [
                     rf'(?<![\w.](?=[\w.])){re.escape(column)}'
                     rf'(?!(?<=[\w.])[\w.])'
-                    for column in sorted(design_matrix_columns, key=len,
-                                         reverse=True)))
+                    for column in sorted(columns, key=len, reverse=True)]
+                # Match design-matrix columns containing literal backticks
+                # (e.g. from backticked factor names in R) before matching
+                # generic backtick-quoted names, and all other columns after
+                column_pattern = re.compile('|'.join([
+                    *column_regex(c for c in design_matrix_columns
+                                  if '`' in c),
+                    '`[^`]*`',
+                    *column_regex(c for c in design_matrix_columns
+                                  if '`' not in c)]))
+                match_to_column = lambda match: match \
+                    if match in design_matrix_columns_set else match.strip('`')
                 unique_contrast_variables = set()
                 for contrast in contrasts.values():
-                    variables = [match.strip('`') for match in
+                    variables = [match_to_column(match) for match in
                                  column_pattern.findall(contrast)]
                     unique_contrast_variables.update(variables)
                     # Unknown backtick-quoted names, then unknown bare names
                     variable = next((variable for variable in variables
-                                     if variable not in design_matrix_columns),
+                                     if variable not in
+                                     design_matrix_columns_set),
                                     None)
                     if variable is None:
                         leftover_tokens = re.findall(
-                            r'[^\s+\-*/()]+',
+                            r'(?:\d+\.?\d*|\.\d+)[eE][+-]?\d+|[^\s+\-*/()]+',
                             column_pattern.sub(' ', contrast))
                         variable = next(
                             (token for token in leftover_tokens
-                             if not re.fullmatch(r'\d+\.?\d*|\.\d+', token)),
+                             if not re.fullmatch(
+                                 r'(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?L?',
+                                 token)),
                             None)
                     if variable is not None:
                         error_message = (
@@ -5703,6 +5857,29 @@ class Pseudobulk:
                                 f'{design_matrix_columns[-1]!r}')
                         error_message += '.'
                         raise ValueError(error_message)
+
+                # Validate that each contrast is syntactically valid R by
+                # substituting each design-matrix column name with a harmless
+                # placeholder R identifier (e.g. 'v0'), so R's `as.formula()`
+                # can check syntax even for unquoted column names containing
+                # spaces or special characters
+                dummy_names = {
+                    column: f'v{column_index}'
+                    for column_index, column in
+                    enumerate(design_matrix_columns)}
+                for contrast_name, contrast in contrasts.items():
+                    dummy_contrast = column_pattern.sub(
+                        lambda match: dummy_names[
+                            match_to_column(match.group(0))],
+                        contrast)
+                    to_r(f'~ {dummy_contrast}', f'{prefix}.contrast.check')
+                    try:
+                        r(f'invisible(as.formula({prefix}.contrast.check))')
+                    except RuntimeError as e:
+                        error_message = (
+                            f'contrasts[{contrast_name!r}] is not a valid R '
+                            f'formula for cell type {cell_type!r}')
+                        raise ValueError(error_message) from e
             if group is None or contrasts is not None:
                 # Get the list of columns of `obs` referenced in `coefficient`
                 # or `contrasts`. This can be done by:
@@ -5873,15 +6050,20 @@ class Pseudobulk:
             # If grouping, check that all groups have at least two samples
             grouping = group is not None and group is not False
             if grouping:
-                group_counts = group.value_counts().sort('count')
-                if group_counts['count'][0] == 1:
+                group_counts = group.alias('_Pseudobulk_group')\
+                    .value_counts(name='_Pseudobulk_count')\
+                    .sort('_Pseudobulk_count')
+                if group_counts['_Pseudobulk_count'][0] == 1:
                     error_message = (
                         f'all groups must have at least two samples, but '
                         f'group {group_counts[0, 0]!r} has only one '
                         f'sample for cell type {cell_type}')
                     raise ValueError(error_message)
 
-            # Convert the expression matrix and library sizes to R
+            # Convert the expression matrix and library sizes to R. Cast 64-bit
+            # integer matrices (and uint32 matrices with values >
+            # 2,147,483,647) to float64 since R does not natively support
+            # 64-bit or unsigned 32-bit integers.
             if verbose:
                 if grouping:
                     print(f'[{cell_type}] Converting the expression matrix, '
@@ -5889,6 +6071,10 @@ class Pseudobulk:
                 else:
                     print(f'[{cell_type}] Converting the expression matrix '
                           f'and library sizes to R...')
+            if X.dtype in (np.int64, np.uint64) or (
+                    X.dtype == np.uint32 and X.size > 0 and
+                    X.max() > 2_147_483_647):
+                X = X.astype(np.float64)
             to_r(X.T, f'{prefix}.X.T', rownames=var_names, colnames=obs_names)
             to_r(library_size, f'{prefix}.library.size', rownames=obs_names)
             to_r(group, f'{prefix}.group')
@@ -5908,6 +6094,8 @@ class Pseudobulk:
                 r(f'{prefix}.voom.result = voom('
                   f'{prefix}.X.T, {prefix}.design.matrix, '
                   f'{prefix}.library.size, save.plot={prefix}.save.plot)')
+                r(f'dimnames({prefix}.voom.result$weights) = '
+                  f'dimnames({prefix}.voom.result$E)')
             if return_voom_info:
                 voom_weights = \
                     to_py(f'{prefix}.voom.result$weights', index='gene')
@@ -5915,14 +6103,18 @@ class Pseudobulk:
                     voom_plot_data = var_names.to_frame('gene')
                     group_names = to_py(
                         f'names({prefix}.voom.result$voom.xy)', squeeze=False)
-                    for group_name in group_names:
+                    for group_index, group_name in enumerate(group_names, 1):
+                        group_genes = to_py(
+                            f'names({prefix}.voom.result$voom.xy'
+                            f'[[{group_index}]]$x)', squeeze=False)
+                        if var_names.dtype != pl.String:
+                            group_genes = group_genes.cast(var_names.dtype)
                         group_voom_plot_data = pl.DataFrame({
-                            'gene': to_py(
-                                f'names({prefix}.voom.result$voom.xy$'
-                                f'`{group_name}`$x)')} | {
+                            'gene': group_genes} | {
                             f'{prop}_{dim}_{group_name}': to_py(
-                                f'{prefix}.voom.result$voom.{prop}$'
-                                f'`{group_name}`${dim}', index=False)
+                                f'{prefix}.voom.result$voom.{prop}'
+                                f'[[{group_index}]]${dim}', index=False,
+                                squeeze=False)
                             for prop in ('xy', 'line')
                             for dim in ('x', 'y')})
                         voom_plot_data = voom_plot_data\
@@ -5931,10 +6123,11 @@ class Pseudobulk:
                 else:
                     voom_plot_data = pl.DataFrame({
                         'gene': to_py(
-                            f'names({prefix}.voom.result$voom.xy$x)')} | {
+                            f'names({prefix}.voom.result$voom.xy$x)',
+                            squeeze=False)} | {
                         f'{prop}_{dim}': to_py(
                             f'{prefix}.voom.result$voom.{prop}${dim}',
-                            index=False)
+                            index=False, squeeze=False)
                         for prop in ('xy', 'line') for dim in ('x', 'y')})
 
             # Run `lmFit()`
@@ -5965,8 +6158,8 @@ class Pseudobulk:
                 # is numeric (which may lead to ambiguity, e.g. what does
                 # `2 * X1 - X2` mean when `2` is a column name?). Map original
                 # to escaped column names.
-                original = to_py(f'{prefix}.original')
-                escaped = to_py(f'{prefix}.escaped')
+                original = to_py(f'{prefix}.original', squeeze=False)
+                escaped = to_py(f'{prefix}.escaped', squeeze=False)
                 seen = {}
                 for orig, esc in zip(original, escaped):
                     try:
@@ -5997,8 +6190,10 @@ class Pseudobulk:
                 # contrast (`original` is the same list of column names as
                 # `design_matrix_columns`)
                 escaped_contrasts = [
-                    column_pattern.sub(lambda match: original_to_escaped[
-                                       match.group(0).strip('`')], contrast)
+                    column_pattern.sub(
+                        lambda match: original_to_escaped[
+                            match_to_column(match.group(0))],
+                        contrast)
                     for contrast in contrasts.values()]
 
                 # Convert the escaped contrasts to R
@@ -6063,7 +6258,8 @@ class Pseudobulk:
               f'"{prefix}.formula", "{prefix}.design.matrix", '
               f'"{prefix}.library.size", "{prefix}.X.T", "{prefix}.group", '
               f'"{prefix}.voom.result", "{prefix}.lmFit.result", '
-              f'"{prefix}.contrasts", "{prefix}.original", '
+              f'"{prefix}.contrasts", "{prefix}.contrast.check", '
+              f'"{prefix}.original", '
               f'"{prefix}.escaped", "{prefix}.robust", '
               f'"{prefix}.eBayes.result", "{prefix}.coef", '
               f'"{prefix}.save.plot")))')
@@ -6183,7 +6379,7 @@ class Pseudobulk:
                        between names of columns in the design matrix (e.g.
                        `{'Drug A': 'treatmentDrugA - treatmentControl'}`); the
                        contrast names (keys of the dictionary) will appear in
-                       the `'Coefficient'` column of the output DE object. Or,
+                       the `'coefficient'` column of the output DE object. Or,
                        a dictionary mapping cell-type names to these
                        dictionaries; each cell type in this Pseudobulk dataset
                        must be present. If specified, DE will be performed with
@@ -6211,10 +6407,7 @@ class Pseudobulk:
                    column, force the use of voomByGroup and group on the unique
                    values of that column. `group` can also be a dictionary
                    mapping cell-type names to `False`, `None`, or a column for
-                   each cell type. When using voomByGroup, the same groups are
-                   also used as the `group` argument to
-                   [`calcNormFactors()`](https://www.rdocumentation.org/packages/edgeR/topics/calcNormFactors)
-                   when normalizing by library size. All groups must have at
+                   each cell type. All groups must have at
                    least two samples.
             categorical_columns: one or more names of integer columns of `obs`
                                  to treat as categorical (i.e. convert to
@@ -6250,8 +6443,8 @@ class Pseudobulk:
                                  this Pseudobulk dataset and a cell type and
                                  returns a polars Series or 1D NumPy array. Or,
                                  a dictionary mapping cell-type names to any of
-                                 the above; each cell type in this Pseudobulk
-                                 dataset must be present.
+                                 the above; each selected cell type must be
+                                 present.
             strict: whether to raise an error if the design matrix does not
                     have more rows than columns and/or is rank-deficient for
                     any cell type. If `strict=False`, cell types where this is
@@ -6418,14 +6611,10 @@ class Pseudobulk:
                         f'contains a key of type {type(key).__name__!r}')
                     raise TypeError(error_message)
             if all(isinstance(value, str) for value in contrasts.values()):
-                # `contrasts` is a dictionary mapping strings to strings
-                for key, value in contrasts.items():
-                    try:
-                        r(f'invisible(as.formula({f"~{value}"!r}))')
-                    except RuntimeError as e:
-                        error_message = \
-                            f'contrasts[{key!r}] is not a valid R formula'
-                        raise ValueError(error_message) from e
+                # `contrasts` is a dictionary mapping strings to strings;
+                # syntax validation happens in `_de()` after matching
+                # design-matrix column names
+                pass
             elif all(isinstance(value, dict) or value is None
                      for value in contrasts.values()):
                 # `contrasts` is a dictionary mapping cell types to `None` or
@@ -6459,14 +6648,6 @@ class Pseudobulk:
                                     f'be strings, but it contains a value of '
                                     f'type {type(inner_value).__name__!r}')
                                 raise TypeError(error_message)
-                            try:
-                                r(f'invisible('
-                                  f'as.formula({f"~{inner_value}"!r}))')
-                            except RuntimeError as e:
-                                error_message = (
-                                    f'contrasts[{key!r}][{inner_key!r}] is '
-                                    f'not a valid R formula')
-                                raise ValueError(error_message) from e
                 all_contrasts = contrasts
             else:
                 error_message = (
@@ -6582,7 +6763,8 @@ class Pseudobulk:
                 groups = self._get_column(
                     'obs', group, 'group',
                     (pl.String, pl.Enum, pl.Categorical, pl.Boolean,
-                     'integer'))
+                     'integer'),
+                    cell_types=cell_types, allow_null=True)
 
                 for cell_type, column in groups.items():
                     if column is not None and column is not False:
@@ -6675,7 +6857,7 @@ class Pseudobulk:
             'floating-point',
             custom_error='library_size_column {} is not a column of obs[{}]; '
                          'did you forget to run library_size()?',
-            allow_None=False)
+            cell_types=cell_types, allow_None=False)
 
         # Check that Boolean arguments are Boolean
         check_type(strict, 'strict', bool, 'Boolean')

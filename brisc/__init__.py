@@ -1,6 +1,7 @@
 import os
 import signal
 import sys
+import threading
 from importlib.metadata import version, PackageNotFoundError
 
 try:
@@ -32,7 +33,9 @@ if 'logging' not in sys.modules and hasattr(os, 'register_at_fork'):
 
 # Ignore Ctrl + C when importing certain modules, to avoid errors due to
 # incomplete imports
-original_sigint_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
+main_thread = threading.current_thread() is threading.main_thread()
+if main_thread:
+    original_sigint_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
 try:
     import h5py
     import numpy as np
@@ -42,7 +45,9 @@ try:
     from scipy.sparse._compressed import _cs_matrix
     from scipy.special import stdtrit
 finally:
-    signal.signal(signal.SIGINT, original_sigint_handler)
+    if main_thread:
+        signal.signal(signal.SIGINT, original_sigint_handler)
+del main_thread
 
 # Import threadpoolctl before anything loads an OpenMP runtime, since it sets
 # KMP_DUPLICATE_LIB_OK
