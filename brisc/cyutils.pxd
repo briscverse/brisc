@@ -83,12 +83,12 @@ cdef extern from * nogil:
 # `num_threads` is the number of threads that will first touch the memory
 # (i.e. write to it before anything else does), each touching a contiguous
 # chunk. When it is 1, or there is only one NUMA node, the memory cannot be
-# split across NUMA nodes, so it always gets huge pages. Otherwise, it gets
-# huge pages only if each thread's chunk is at least 16 MB: below that, a
-# thread's chunk fits within the TLB's reach even with 4 KB pages, so huge
-# pages provide little benefit, while the huge page straddling each boundary
-# between NUMA nodes is placed entirely on one node, potentially making some
-# threads' entire chunks remote.
+# split across NUMA nodes, so it always gets huge pages. Otherwise, we bind
+# the mapping to `MPOL_LOCAL` so Linux AutoNUMA won't scan or migrate pages
+# away from their first-touch nodes, and use huge pages only if each NUMA
+# node's share is at least 8 huge pages (16 MB on x86): below that, the huge
+# page straddling each boundary between NUMA nodes is a large fraction of a
+# node's share and is placed entirely on one node, risking NUMA skew.
 #
 # System information is read once (per extension module, since each module
 # compiles its own copy of this code) on the first allocation.
@@ -102,15 +102,21 @@ cdef extern from * nogil:
     #ifdef __linux__
     #include <sched.h>
     #include <sys/mman.h>
+    #include <sys/syscall.h>
+    #include <unistd.h>
     #endif
 
     #ifdef __linux__
     // Allocations of at least this many bytes use `mmap()`
     constexpr size_t NUMA_MMAP_MIN_BYTES = 1ULL << 20;
 
+    // Linux `mbind()` policy for first-touch allocation without AutoNUMA
+    constexpr int NUMA_MPOL_LOCAL = 4;
+
     // Memory first touched by multiple threads on a multi-NUMA-node system
-    // only gets huge pages if each thread's chunk is at least this large
-    constexpr size_t NUMA_MIN_HUGE_PAGE_BYTES_PER_THREAD = 16ULL << 20;
+    // only gets huge pages if each NUMA node's share is at least this many
+    // huge pages
+    constexpr size_t NUMA_MIN_HUGE_PAGES_PER_NODE = 8;
 
     struct numa_system_info {
         size_t huge_page_size = 2ULL << 20;  // fallback if sysfs is unreadable
@@ -221,10 +227,19 @@ cdef extern from * nogil:
             void* pointer = mmap(nullptr, length, PROT_READ | PROT_WRITE,
                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (pointer == MAP_FAILED) throw std::bad_alloc();
+            #ifdef SYS_mbind
+            if (info.num_numa_nodes > 1 && num_threads > 1)
+                (void) syscall(SYS_mbind, pointer, length, NUMA_MPOL_LOCAL,
+                               nullptr, 0UL, 0U);
+            #endif
             if (num_bytes >= info.huge_page_size) {
-                bool huge = info.num_numa_nodes == 1 || num_threads <= 1 ||
-                    num_bytes / num_threads >=
-                        NUMA_MIN_HUGE_PAGE_BYTES_PER_THREAD;
+                bool huge = info.num_numa_nodes == 1 || num_threads <= 1;
+                if (!huge) {
+                    unsigned num_nodes = num_threads < info.num_numa_nodes ?
+                        num_threads : info.num_numa_nodes;
+                    huge = num_bytes / num_nodes >=
+                        NUMA_MIN_HUGE_PAGES_PER_NODE * info.huge_page_size;
+                }
                 if (!huge)
                     madvise(pointer, length, MADV_NOHUGEPAGE);
                 else if (info.advise_hugepage)
