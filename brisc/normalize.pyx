@@ -1,8 +1,9 @@
 from cython.parallel cimport parallel, prange, threadid
 from libc.string cimport memcpy
+from libcpp.cmath cimport sqrt
 from libcpp.vector cimport vector
-from .cyutils cimport get_thread_offset, numa_vector, numeric, \
-    signed_integer, uninitialized_vector, unsigned_long_long_
+from .cyutils cimport get_thread_offset, get_thread_offsets, numa_vector, \
+    numeric, signed_integer, uninitialized_vector, unsigned_long_long_
 
 
 cdef inline float log1p(const float x) noexcept nogil:
@@ -465,3 +466,163 @@ def normalize_csc(const numeric[::1] data,
                     new_inverse_size_factor = \
                         new_normalization_factor / new_row_sums[indices[j]]
                     normalized_data[j] *= new_inverse_size_factor
+
+
+cdef inline float scale_and_clip(const float value,
+                                 const float mean,
+                                 const float inv_stddev,
+                                 const float max_value) noexcept nogil:
+    # Scale `value` given its gene's mean and inverse standard deviation, then
+    # clip it to `[-max_value, max_value]`.
+
+    cdef float scaled_value = (value - mean) * inv_stddev
+    return max_value if scaled_value > max_value else \
+        -max_value if scaled_value < -max_value else scaled_value
+
+
+cdef inline void scale_and_clip_parameters(
+        const double sum,
+        const double sum_of_squares,
+        const unsigned long long num_cells,
+        const float max_value,
+        float* mean,
+        float* inv_stddev,
+        float* clipped_zero) noexcept nogil:
+    # Get a gene's mean and inverse standard deviation (zero if its standard
+    # deviation is below 1e-8, like in `pca()` without clipping) from its sum
+    # and sum of squares, and `clipped_zero`, the value its zeros have after
+    # scaling and clipping. Shared by `scale_and_clip_csr()` and
+    # `scale_and_clip_csc()` so that both do exactly the same arithmetic.
+
+    cdef double variance = (num_cells * sum_of_squares - sum * sum) / \
+        (num_cells * (num_cells - 1))
+    cdef float stddev = \
+        <float> sqrt(variance) if variance > 0.0 else <float> 0.0
+    mean[0] = <float> (sum / num_cells)
+    inv_stddev[0] = \
+        <float> 0.0 if stddev < <float> 1e-8 else <float> 1 / stddev
+    clipped_zero[0] = scale_and_clip(0, mean[0], inv_stddev[0], max_value)
+
+
+def scale_and_clip_csr(const float[::1] data,
+                       const signed_integer[::1] indices,
+                       const unsigned long long num_cells,
+                       const unsigned num_genes,
+                       const float max_value,
+                       float[::1] clipped_data,
+                       const unsigned num_threads):
+    # Fold scaling each gene to zero mean and unit variance, then clipping to
+    # `[-max_value, max_value]`, into the non-zero elements of `X`, where `X`
+    # is CSR. The scaled and clipped matrix is dense, but all of a gene's zeros
+    # end up at the same value, `clipped_zero`. Subtracting `clipped_zero` from
+    # every element of the gene gives a matrix with the sparsity pattern of
+    # `X`, and does not change the PCs since `pca()` mean-centers each gene.
+    # `clipped_data` gets the non-zero elements of that matrix.
+
+    cdef unsigned long long num_elements = indices.shape[0], i
+    cdef unsigned gene
+    cdef double value
+    cdef vector[double] sum_buffer, sum_of_squares_buffer
+    cdef uninitialized_vector[float] mean_buffer, inv_stddev_buffer, \
+        clipped_zero_buffer
+    sum_buffer.resize(num_genes)
+    sum_of_squares_buffer.resize(num_genes)
+    mean_buffer.resize(num_genes)
+    inv_stddev_buffer.resize(num_genes)
+    clipped_zero_buffer.resize(num_genes)
+    cdef double[::1] sum = <double[:num_genes]> sum_buffer.data(), \
+        sum_of_squares = <double[:num_genes]> sum_of_squares_buffer.data()
+    cdef float[::1] mean = <float[:num_genes]> mean_buffer.data(), \
+        inv_stddev = <float[:num_genes]> inv_stddev_buffer.data(), \
+        clipped_zero = <float[:num_genes]> clipped_zero_buffer.data()
+
+    with nogil:
+        # Calculate the sum and squared sum for each gene. This is done
+        # single-threaded, adding up each gene's elements in the same order as
+        # `scale_and_clip_csc()` does (this file is compiled without
+        # reassociation), so that the result does not depend on the number of
+        # threads or on whether `X` is CSR or CSC.
+        for i in range(num_elements):
+            gene = indices[i]
+            value = <double> data[i]
+            sum[gene] += value
+            sum_of_squares[gene] += value * value
+        for gene in range(num_genes):
+            scale_and_clip_parameters(
+                sum[gene], sum_of_squares[gene], num_cells, max_value,
+                &mean[gene], &inv_stddev[gene], &clipped_zero[gene])
+
+        # Scale and clip each non-zero element
+        if num_threads == 1:
+            for i in range(num_elements):
+                gene = indices[i]
+                clipped_data[i] = scale_and_clip(
+                    data[i], mean[gene], inv_stddev[gene], max_value) - \
+                    clipped_zero[gene]
+        else:
+            for i in prange(num_elements, num_threads=num_threads):
+                gene = indices[i]
+                clipped_data[i] = scale_and_clip(
+                    data[i], mean[gene], inv_stddev[gene], max_value) - \
+                    clipped_zero[gene]
+
+
+cdef inline void scale_and_clip_gene(
+        const float[::1] data,
+        const unsigned long long start,
+        const unsigned long long end,
+        const unsigned long long num_cells,
+        const float max_value,
+        float[::1] clipped_data) noexcept nogil:
+    # Scale and clip one gene (column) of a CSC matrix, with non-zero elements
+    # `data[start:end]`; see `scale_and_clip_csr()`.
+
+    cdef unsigned long long i
+    cdef float mean, inv_stddev, clipped_zero
+    cdef double value, sum = 0, sum_of_squares = 0
+
+    for i in range(start, end):
+        value = <double> data[i]
+        sum += value
+        sum_of_squares += value * value
+    scale_and_clip_parameters(sum, sum_of_squares, num_cells, max_value,
+                              &mean, &inv_stddev, &clipped_zero)
+    for i in range(start, end):
+        clipped_data[i] = scale_and_clip(
+            data[i], mean, inv_stddev, max_value) - clipped_zero
+
+
+def scale_and_clip_csc(const float[::1] data,
+                       const signed_integer[::1] indptr,
+                       const unsigned long long num_cells,
+                       const unsigned num_genes,
+                       const float max_value,
+                       float[::1] clipped_data,
+                       unsigned num_threads):
+    # The same as `scale_and_clip_csr()`, but where `X` is CSC.
+
+    cdef unsigned gene, thread_index
+    cdef uninitialized_vector[unsigned] thread_offsets_buffer
+    cdef unsigned* thread_offsets
+
+    num_threads = min(num_threads, num_genes)
+    if num_threads <= 1:
+        with nogil:
+            for gene in range(num_genes):
+                scale_and_clip_gene(
+                    data, <unsigned long long> indptr[gene],
+                    <unsigned long long> indptr[gene + 1], num_cells,
+                    max_value, clipped_data)
+    else:
+        # Give each thread about the same number of elements
+        thread_offsets_buffer.resize(num_threads + 1)
+        thread_offsets = thread_offsets_buffer.data()
+        get_thread_offsets(indptr, thread_offsets, num_threads)
+        with nogil, parallel(num_threads=num_threads):
+            thread_index = threadid()
+            for gene in range(thread_offsets[thread_index],
+                              thread_offsets[thread_index + 1]):
+                scale_and_clip_gene(
+                    data, <unsigned long long> indptr[gene],
+                    <unsigned long long> indptr[gene + 1], num_cells,
+                    max_value, clipped_data)

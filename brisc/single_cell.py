@@ -44,7 +44,8 @@ import_cython({
     'knn': ('knn_self', 'knn_cross'),
     'leiden': ('leiden', 'leiden_multiresolution'),
     'loess': 'loess',
-    'normalize': ('normalize_csc', 'normalize_csr'),
+    'normalize': ('normalize_csc', 'normalize_csr', 'scale_and_clip_csc',
+                  'scale_and_clip_csr'),
     'pca': 'irlba',
     'pseudobulk_and_markers': (
         'get_detection_rate', 'get_detection_rate_and_fold_change',
@@ -12168,6 +12169,7 @@ class SingleCell:
             chunk_size: int | np.integer = 1024,
             seed: int | np.integer = 0,
             scale: bool = True,
+            max_value: int | np.integer | float | np.floating | None = None,
             match_parallel: bool = False,
             overwrite: bool = False,
             verbose: bool = False,
@@ -12239,6 +12241,16 @@ class SingleCell:
                    `ScaleData()`. If `False`, only mean-center each gene, like
                    Scanpy's `pca()`, so genes with higher variance contribute
                    more to the PCs.
+            max_value: if not `None`, clip each gene's scaled values to
+                       `[-max_value, max_value]` before computing PCs, like
+                       Scanpy's `scale(max_value=max_value)`. Seurat's
+                       `ScaleData()` clips at `scale.max=10` by default, from
+                       above only; the two agree unless a gene has scaled
+                       values below `-max_value`. Clipping limits the
+                       influence of genes expressed in few cells: a gene
+                       detected in 0.1% of cells has scaled values of about 30
+                       in those cells. Can only be specified when
+                       `scale=True`.
             match_parallel: if `False`, use a different order of operations for
                             single-threaded PCA. This gives a moderate (~2x)
                             boost in single-threaded performance, and lower
@@ -12285,7 +12297,9 @@ class SingleCell:
             to be run first, this function does not require the data to be
             scaled beforehand. Instead, it implicitly scales the data to zero
             mean and unit variance while performing PCA (or only to zero mean,
-            when `scale=False`).
+            when `scale=False`). Also unlike `ScaleData()`, which clips the
+            scaled data at 10 by default, it only clips when `max_value` is
+            specified.
         """
         # If `others` was specified, check that all elements of `others` are
         # SingleCell datasets
@@ -12393,6 +12407,17 @@ class SingleCell:
 
         # Check that `scale` is Boolean
         check_type(scale, 'scale', bool, 'Boolean')
+
+        # Check that `max_value` is a positive number or `None`, and `None`
+        # unless `scale=True`
+        if max_value is not None:
+            check_type(max_value, 'max_value', (int, float),
+                       'a positive number')
+            check_bounds(max_value, 'max_value', 0, left_open=True)
+            if not scale:
+                error_message = \
+                    'max_value can only be specified when scale=True'
+                raise ValueError(error_message)
 
         # Get the matrix to compute PCA across: a sparse matrix of counts for
         # highly variable genes (or all genes, if `hvg_column` is `None`)
@@ -12585,6 +12610,39 @@ class SingleCell:
         #    but match_parallel=True is not allowed when num_threads > 1, so
         #    the parallel path only has to be self-consistent across thread
         #    counts.
+        # 10. Clipping the scaled data (`max_value`) is not linear, so it
+        #     cannot be folded into `W`. But `clip(scale(X))` only differs from
+        #     a sparse matrix by a constant per gene, because all of a gene's
+        #     zeros are scaled and clipped to the same value, `clipped_zero`:
+        #     `clip(scale(X)) = X_clipped + clipped_zero`, where `X_clipped`
+        #     has the sparsity pattern of `X`. Since `C` removes anything
+        #     constant per gene, `C @ clip(scale(X)) = C @ X_clipped`: the PCs
+        #     of the scaled and clipped data are the PCs of `X_clipped` with
+        #     mean-centering only, i.e. with `scale=False`.
+
+        # If `max_value` was specified, replace `X` by `X_clipped` (see point
+        # #10 above) and skip the scaling to unit variance, which `X_clipped`
+        # already includes
+        if max_value is not None:
+            clipped_data = numa_zeros(len(X.data), dtype=np.float32,
+                                      num_threads=num_threads)
+            original_num_threads = X._num_threads
+            if isinstance(X, csr_array):
+                scale_and_clip_csr(
+                    data=X.data, indices=X.indices, num_cells=num_cells,
+                    num_genes=num_genes, max_value=max_value,
+                    clipped_data=clipped_data, num_threads=num_threads)
+                X = csr_array((clipped_data, X.indices, X.indptr),
+                              shape=X.shape)
+            else:
+                scale_and_clip_csc(
+                    data=X.data, indptr=X.indptr, num_cells=num_cells,
+                    num_genes=num_genes, max_value=max_value,
+                    clipped_data=clipped_data, num_threads=num_threads)
+                X = csc_array((clipped_data, X.indices, X.indptr),
+                              shape=X.shape)
+            X._num_threads = original_num_threads
+            scale = False
 
         # Get the data, indices and indptr to be used for the matvec and
         # rmatvec. When `match_parallel=True`, this requires calculating the
