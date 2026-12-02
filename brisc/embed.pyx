@@ -12,7 +12,7 @@ from libcpp.cmath cimport atan2, cos, exp, log, log2, log10, pow, sin, sqrt, \
 from libcpp.utility cimport pair
 from libcpp.vector cimport vector
 from .cyutils cimport PREFETCH, atomic_or, get_thread_offsets, long_long_, \
-    max_heap_replace_top, max_heap_sort, numa_vector, randint, \
+    max_heap_replace_top, max_heap_sort, numa_vector, rand, randint, \
     random_uniform, srand, uninitialized_vector, unsigned_, \
     unsigned_long_long_
 
@@ -2250,8 +2250,8 @@ cdef inline void umap_layout(float[::1] embedding,
     cdef long long edge
     cdef unsigned long long state, position
     cdef bint use_window, track_range, use_morton
-    cdef float alpha, learning_rate, epsilon, max_weight, cell_weight, \
-        fraction, angle, cos_angle, sin_angle, next_cos_angle, \
+    cdef float alpha, learning_rate, epsilon, max_weight, weight_scale, \
+        cell_weight, fraction, angle, cos_angle, sin_angle, next_cos_angle, \
         next_sin_angle, minimum, maximum, thread_minimum, thread_maximum, \
         projection, bin_scale, attraction_constant, repulsion_constant, \
         last_repulsion_constant = -1, clip_constant, inverse_gamma, \
@@ -2283,8 +2283,9 @@ cdef inline void umap_layout(float[::1] embedding,
     cdef numa_vector[long long] weight_prefix_buffer
 
     # Cap thread count on small graphs to avoid synchronization overhead
-    num_threads = min(num_threads,
-                      max(<unsigned> 1, num_cells / <unsigned> 4096))
+    num_threads = min(
+        num_threads,
+        max(<unsigned> 1, <unsigned> (indices_buffer.size() / 65536u)))
 
     # Reorder cells and the CSR graph by 12-bit (64x64) 2D Morton code of the
     # initial embedding for spatial cache locality across threads
@@ -2336,6 +2337,7 @@ cdef inline void umap_layout(float[::1] embedding,
     get_thread_offsets(weight_prefix, thread_offsets.data(), num_threads)
     weight_prefix_buffer.clear()
     weight_prefix_buffer.shrink_to_fit()
+    weight_scale = max_weight / <float> UINT_MAX
 
     # Allocate Adam's momentum and velocity
     momentum_buffer = numa_vector[float](num_threads)
@@ -2567,18 +2569,19 @@ cdef inline void umap_layout(float[::1] embedding,
                             (inv_perm[cell] if use_morton else cell))
                         num_accepted = 0
                         for edge in range(indptr[cell], indptr[cell + 1]):
-                            # Drop the edge with probability
-                            # `1 - weight / max_weight`
-                            if weights[edge] < \
-                                    max_weight * random_uniform(&state):
-                                continue
-                            neighbor = indices[edge]
-                            # Prefetch the neighbor's position, so the cache
-                            # miss overlaps with the previous cell's gradient
-                            # calculation
-                            PREFETCH(&old_positions[2 * neighbor])
-                            neighbor_buffer[num_accepted] = neighbor
-                            num_accepted = num_accepted + 1
+                            # Drop each edge with probability
+                            # `1 - weight / max_weight`, branchlessly to avoid
+                            # mispredictions
+                            neighbor_buffer[num_accepted] = indices[edge]
+                            num_accepted = num_accepted + (
+                                weights[edge] >=
+                                weight_scale * <float> rand(&state))
+                        for sample in range(num_accepted):
+                            # Prefetch each sampled neighbor's position so its
+                            # cache miss overlaps with the previous cell's
+                            # gradient calculation
+                            PREFETCH(&old_positions[
+                                2 * neighbor_buffer[sample]])
                         num_negatives = <unsigned> (
                             num_accepted * negatives_per_edge +
                             random_uniform(&state))
@@ -2885,8 +2888,9 @@ cdef inline void umap_init_level(const long long[::1] indptr,
     # Base case: place nodes at their centered anchor positions, scaled to a
     # robust spread that grows with the number of nodes and the depth. Cap
     # thread count on small coarse levels to avoid synchronization overhead.
-    level_threads = min(num_threads,
-                        max(<unsigned> 1, num_nodes / <unsigned> 4096))
+    level_threads = min(
+        num_threads,
+        max(<unsigned> 1, <unsigned> (indices.shape[0] / 65536)))
     if num_nodes <= 1024:
         histograms_buffer.resize(<unsigned long long> level_threads * 2048)
         histograms = <unsigned long long[:level_threads * 2048]> \
