@@ -18123,9 +18123,10 @@ class SingleCell:
                                   positive sample; as in umap-learn 0.6, the
                                   actual number is `negative_sample_rate / 1.5`
                                   on average
-            negative_window: when there are more than this many cells, draw
-                             each cell's negative samples from a window of
-                             `negative_window` cells near it in a random 1D
+            negative_window: when there are more than 1,024 cells and more than
+                             `negative_window` cells, draw each cell's negative
+                             samples from a window of `max(200,
+                             negative_window)` cells near it in a random 1D
                              projection of the embedding (re-randomized each
                              iteration), rather than from all cells. These
                              "hard negatives" make negative sampling more
@@ -18140,8 +18141,10 @@ class SingleCell:
                `b` must be `None`.
             spread: the effective scale of embedded points. Only used when `a`
                     and `b` are `None`.
-            min_dist: the minimum distance between points in the embedding.
-                      Only used when `a` and `b` are `None`.
+            min_dist: the minimum distance between points in the embedding;
+                      must be less than or equal to `spread`. The default of
+                      0.5 matches Scanpy (umap-learn defaults to 0.1). Only
+                      used when `a` and `b` are `None`.
             seed: the random seed to use for UMAP
             chunk_size: the number of cells per fixed block in deterministic
                         parallel reductions. Used to parallelize operations
@@ -18277,6 +18280,11 @@ class SingleCell:
             check_type(min_dist, 'min_dist', (int, float),
                        'a non-negative number')
             check_bounds(min_dist, 'min_dist', 0)
+            if min_dist > spread:
+                error_message = (
+                    f'min_dist ({min_dist}) must be less than or equal to '
+                    f'spread ({spread})')
+                raise ValueError(error_message)
 
         # Check that `negative_window` is a positive integer
         check_type(negative_window, 'negative_window', int,

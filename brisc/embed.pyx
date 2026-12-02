@@ -1979,6 +1979,48 @@ cdef inline float umap_negative_force_ratio(
     return exp(total / num_valid)
 
 
+cdef inline void umap_make_repulsion_table(
+        float* table,
+        const float a,
+        const float b,
+        const float repulsion_constant,
+        const float clip_constant,
+        const float inverse_gamma) noexcept nogil:
+    # Precompute the softly clipped repulsion scale on a log-spaced grid of
+    # IEEE-754 float32 squared distances spanning `[2^-40, 2^20]`, with 64
+    # steps per power of 2 (3,841 entries, ~15 KB, matching umap-learn
+    # 0.6.1dev's radial lookup table).
+    cdef unsigned index, bits
+    cdef float dist_squared, distance, scale
+    for index in range(3841):
+        bits = (87u << 23) + (index << 17)
+        memcpy(&dist_squared, &bits, sizeof(float))
+        distance = sqrt(dist_squared)
+        scale = repulsion_constant / (
+            (<float> 0.001 + dist_squared) *
+            (<float> 1 + a * pow(dist_squared, b)))
+        table[index] = (clip_constant / distance) * tanh(
+            scale * distance * inverse_gamma)
+
+
+cdef inline float umap_table_lookup(const float* table,
+                                    const float dist_squared) noexcept nogil:
+    # Linearly interpolate `table` at `dist_squared` using its IEEE-754
+    # float32 bit representation (exponent + top 6 mantissa bits as the index,
+    # remaining 17 mantissa bits as the interpolation weight).
+    cdef unsigned bits = 0, offset, index
+    cdef float fraction
+    memcpy(&bits, &dist_squared, sizeof(unsigned))
+    if bits <= (87u << 23):
+        return table[0]
+    if bits >= (147u << 23):
+        return table[3840]
+    offset = bits - (87u << 23)
+    index = offset >> 17
+    fraction = <float> (offset & 0x1ffffu) * (<float> 1 / <float> 131072)
+    return table[index] + fraction * (table[index + 1] - table[index])
+
+
 cdef inline void umap_layout(float[::1] embedding,
                              float[::1] embedding_buffer,
                              const long long[::1] indptr,
@@ -2026,22 +2068,24 @@ cdef inline void umap_layout(float[::1] embedding,
     cdef float alpha, learning_rate, epsilon, max_weight, fraction, angle, \
         cos_angle, sin_angle, next_cos_angle, next_sin_angle, minimum, \
         maximum, thread_minimum, thread_maximum, projection, bin_scale, \
-        attraction_constant, repulsion_constant, clip_constant, \
+        attraction_constant, repulsion_constant, \
+        last_repulsion_constant = -1, clip_constant, \
         inverse_gamma, negatives_per_edge, negative_scale, scale_prior, \
         scale_anchor = -1, force_ratio, raw_scale, log_change, position_x, \
-        position_y, dx, dy, dist_squared, dist_b_minus_1, inverse_distance, \
-        scale, gradient_x, gradient_y, b_minus_1 = b - <float> 1, \
+        position_y, dx, dy, dist_squared, dist_b_minus_1, scale, \
+        gradient_x, gradient_y, b_minus_1 = b - <float> 1, \
         beta1 = <float> 0.9, beta2 = <float> 0.99
     cdef unsigned long long* histogram
     cdef unsigned* neighbor_buffer
     cdef unsigned* negative_buffer
+    cdef float* repulsion_table
     cdef float[::1] old_positions = embedding, \
         new_positions = embedding_buffer, momentum, velocity, \
         window_positions, negative_positions = embedding
     cdef unsigned[::1] bins, rank
     cdef unsigned long long[::1] histograms, bin_starts
     cdef uninitialized_vector[float] thread_max_weights, thread_minima, \
-        thread_maxima
+        thread_maxima, repulsion_table_buffer
     cdef uninitialized_vector[unsigned] thread_offsets, thread_max_degrees, \
         sample_buffers, sample_counts
     cdef uninitialized_vector[unsigned long long] histograms_buffer, \
@@ -2051,8 +2095,13 @@ cdef inline void umap_layout(float[::1] embedding,
     cdef numa_vector[unsigned] bins_buffer, rank_buffer
 
     # Split cells into contiguous ranges with about the same number of edges
-    # per thread
+    # per thread, capping thread count on small graphs to avoid synchronization
+    # overhead
     num_threads = min(num_threads, num_cells)
+    if num_cells < 2048:
+        num_threads = min(num_threads, 4)
+    elif num_cells < 8192:
+        num_threads = min(num_threads, 8)
     thread_offsets.resize(num_threads + 1)
     get_thread_offsets(indptr, thread_offsets.data(), num_threads)
 
@@ -2110,6 +2159,12 @@ cdef inline void umap_layout(float[::1] embedding,
         window_positions_buffer.resize(2 * <unsigned long long> num_cells)
         window_positions = \
             <float[:2 * num_cells]> window_positions_buffer.data()
+        # First-touch `window_positions` in parallel in contiguous per-thread
+        # slices before epoch 0's scattered write so its pages are balanced
+        # across NUMA nodes
+        for cell in prange(num_cells, nogil=True, num_threads=num_threads):
+            window_positions[2 * cell] = 0
+            window_positions[2 * cell + 1] = 0
         negative_positions = window_positions
         histograms_buffer.resize(<unsigned long long> num_threads * num_bins)
         histograms = <unsigned long long[:num_threads * num_bins]> \
@@ -2141,6 +2196,9 @@ cdef inline void umap_layout(float[::1] embedding,
     num_warmup_epochs = <unsigned> min(<float> 100, num_epochs / <float> 8) \
         if good_initialization else \
         <unsigned> min(num_epochs / <float> 2, <float> 100)
+
+    repulsion_table_buffer.resize(3841)
+    repulsion_table = repulsion_table_buffer.data()
 
     # Draw the first epoch's random direction for hard-negative windows, and
     # get the range of cells' projections onto it. Later epochs' directions are
@@ -2269,6 +2327,11 @@ cdef inline void umap_layout(float[::1] embedding,
             else:
                 negative_positions = old_positions
             repulsion_constant = <float> 2 * gamma * b * negative_scale
+            if repulsion_constant != last_repulsion_constant:
+                umap_make_repulsion_table(repulsion_table, a, b,
+                                          repulsion_constant, clip_constant,
+                                          inverse_gamma)
+                last_repulsion_constant = repulsion_constant
 
             # Draw the next epoch's random direction
             track_range = use_window and epoch + 1 < num_epochs
@@ -2373,13 +2436,8 @@ cdef inline void umap_layout(float[::1] embedding,
                             negative_positions[2 * negative + 1]
                         dist_squared = dx * dx + dy * dy
                         if dist_squared > <float> 0:
-                            inverse_distance = <float> 1 / sqrt(dist_squared)
-                            scale = repulsion_constant / (
-                                (<float> 0.001 + dist_squared) *
-                                (<float> 1 + a * pow(dist_squared, b)))
-                            scale = clip_constant * inverse_distance * tanh(
-                                scale * dist_squared * inverse_distance *
-                                inverse_gamma)
+                            scale = umap_table_lookup(repulsion_table,
+                                                      dist_squared)
                             gradient_x = gradient_x - scale * dx
                             gradient_y = gradient_y - scale * dy
 
@@ -2577,11 +2635,12 @@ cdef inline void umap_init_level(const long long[::1] indptr,
     # soon as the coarse graph is built, instead of being kept while the levels
     # below run.
 
-    cdef unsigned node, other_node, part, other_part, tally_index, label, \
-        best_label, num_tallied, chunk, num_unlabeled, previous_unlabeled, \
-        iteration, num_coarse_edges, thread_index, start, end, \
-        num_hubs, num_steps, window, level_threads, lookup_table_size, \
-        num_chunks, num_nodes = anchor.shape[0], max_degree = 0
+    cdef unsigned node, other_node, neighbor, part, other_part, tally_index, \
+        label, best_label, num_tallied, chunk, num_unlabeled, \
+        previous_unlabeled, iteration, num_coarse_edges, thread_index, start, \
+        end, num_hubs, num_visited, visited_index, visited_slot, \
+        min_visited, window, level_threads, lookup_table_size, num_chunks, \
+        num_nodes = anchor.shape[0], max_degree = 0
     cdef long long edge, member, total, max_part_degree
     cdef unsigned long long position, state, \
         level_seed = seed + (<unsigned long long> depth << 40)
@@ -2621,8 +2680,13 @@ cdef inline void umap_init_level(const long long[::1] indptr,
     cdef float[:, ::1] coarse_positions
 
     # Base case: place nodes at their centered anchor positions, scaled to a
-    # robust spread that grows with the number of nodes and the depth
+    # robust spread that grows with the number of nodes and the depth. Cap
+    # thread count on small coarse levels to avoid synchronization overhead.
     level_threads = min(num_threads, num_nodes)
+    if num_nodes < 2048:
+        level_threads = min(level_threads, 4)
+    elif num_nodes < 8192:
+        level_threads = min(level_threads, 8)
     if num_nodes <= 1024:
         histograms_buffer.resize(<unsigned long long> level_threads * 2048)
         histograms = <unsigned long long[:level_threads * 2048]> \
@@ -2795,15 +2859,22 @@ cdef inline void umap_init_level(const long long[::1] indptr,
                 previous_unlabeled = num_unlabeled
 
     # Give each remaining unlabeled node the label of the first labeled node
-    # found by a depth-first search of up to 100 steps, or a random label if
-    # none is found. Unlike umap-learn, which searches nodes in order and lets
-    # later searches find labels assigned by earlier ones, every search only
-    # finds labels assigned by label propagation, so nodes can be searched in
-    # parallel. Node `node`'s random label comes from the stream
-    # `srand(level_seed - 2 - node)`.
+    # found by a depth-first search of up to 128 distinct visited nodes, or a
+    # random label if none is found. Unlike umap-learn, which searches nodes in
+    # order and lets later searches find labels assigned by earlier ones, every
+    # search only finds labels assigned by label propagation, so nodes can be
+    # searched in parallel. For hub-less isolated components, seeding from the
+    # smallest visited node index `min_visited` (`srand(level_seed - 2 -
+    # min_visited)`) gives all nodes in a small component the same fallback
+    # label instead of scattering them. Reuse `thread_lookup_tables` and
+    # `thread_tally_slots` for each thread's visited table.
     thread_stacks.resize(level_threads)
     with nogil, parallel(num_threads=level_threads):
         thread_index = threadid()
+        thread_lookup_tables[thread_index].assign(256, UINT_MAX)
+        thread_tally_slots[thread_index].resize(128)
+        lookup_table = thread_lookup_tables[thread_index].data()
+        tally_slots = thread_tally_slots[thread_index].data()
         for node in range(thread_offsets[thread_index],
                           thread_offsets[thread_index + 1]):
             new_labels[node] = labels[node]
@@ -2811,21 +2882,36 @@ cdef inline void umap_init_level(const long long[::1] indptr,
                 continue
             thread_stacks[thread_index].clear()
             thread_stacks[thread_index].push_back(node)
+            visited_slot = (node * 2654435761u) & 255u
+            lookup_table[visited_slot] = node
+            tally_slots[0] = visited_slot
+            num_visited = 1
+            min_visited = node
             found = False
-            num_steps = 0
-            while not found and num_steps < 100 and \
-                    thread_stacks[thread_index].size() > 0:
-                num_steps = num_steps + 1
+            while not found and thread_stacks[thread_index].size() > 0:
                 other_node = thread_stacks[thread_index].back()
                 thread_stacks[thread_index].pop_back()
                 for edge in range(indptr[other_node], indptr[other_node + 1]):
-                    if labels[indices[edge]] != UINT_MAX:
-                        new_labels[node] = labels[indices[edge]]
+                    neighbor = indices[edge]
+                    if labels[neighbor] != UINT_MAX:
+                        new_labels[node] = labels[neighbor]
                         found = True
                         break
-                    thread_stacks[thread_index].push_back(indices[edge])
+                    if num_visited < 128:
+                        visited_slot = (neighbor * 2654435761u) & 255u
+                        while lookup_table[visited_slot] != UINT_MAX and \
+                                lookup_table[visited_slot] != neighbor:
+                            visited_slot = (visited_slot + 1) & 255u
+                        if lookup_table[visited_slot] == UINT_MAX:
+                            lookup_table[visited_slot] = neighbor
+                            tally_slots[num_visited] = visited_slot
+                            num_visited = num_visited + 1
+                            min_visited = min(min_visited, neighbor)
+                            thread_stacks[thread_index].push_back(neighbor)
+            for visited_index in range(num_visited):
+                lookup_table[tally_slots[visited_index]] = UINT_MAX
             if not found:
-                state = srand(level_seed - 2 - node)
+                state = srand(level_seed - 2 - min_visited)
                 new_labels[node] = randint(num_parts, &state)
     labels, new_labels = new_labels, labels
     thread_stacks.clear()
