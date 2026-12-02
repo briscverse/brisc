@@ -2001,6 +2001,25 @@ cdef inline void umap_make_repulsion_table(
             (<float> 1 + a * pow(dist_squared, b)))
         table[index] = (clip_constant / distance) * tanh(
             scale * distance * inverse_gamma)
+    table[3841] = table[3840]
+
+
+cdef inline void umap_make_attraction_table(
+        float* table,
+        const float a,
+        const float b,
+        const float attraction_constant) noexcept nogil:
+    # Precompute the attraction scale on the same 3,841-entry log-spaced grid
+    # of squared distances spanning `[2^-40, 2^20]`
+    cdef unsigned index, bits
+    cdef float dist_squared, dist_b_minus_1, b_minus_1 = b - <float> 1
+    for index in range(3841):
+        bits = (87u << 23) + (index << 17)
+        memcpy(&dist_squared, &bits, sizeof(float))
+        dist_b_minus_1 = pow(dist_squared, b_minus_1)
+        table[index] = attraction_constant * dist_b_minus_1 / (
+            <float> 1 + a * dist_b_minus_1 * dist_squared)
+    table[3841] = table[3840]
 
 
 cdef inline float umap_table_lookup(const float* table,
@@ -2011,21 +2030,181 @@ cdef inline float umap_table_lookup(const float* table,
     cdef unsigned bits = 0, offset, index
     cdef float fraction
     memcpy(&bits, &dist_squared, sizeof(unsigned))
-    if bits <= (87u << 23):
-        return table[0]
-    if bits >= (147u << 23):
-        return table[3840]
+    if bits < (87u << 23):
+        bits = 87u << 23
+    if bits > (147u << 23):
+        bits = 147u << 23
     offset = bits - (87u << 23)
     index = offset >> 17
     fraction = <float> (offset & 0x1ffffu) * (<float> 1 / <float> 131072)
     return table[index] + fraction * (table[index + 1] - table[index])
 
 
+cdef inline unsigned umap_spread6(unsigned x) noexcept nogil:
+    # Interleave a 6-bit coordinate's bits with zeros for 12-bit 2D Morton
+    # codes
+    x = (x | (x << 4)) & 0x0f0fu
+    x = (x | (x << 2)) & 0x3333u
+    x = (x | (x << 1)) & 0x5555u
+    return x
+
+
+cdef inline void umap_cumsum_histograms(
+        unsigned long long[::1] histograms,
+        unsigned long long[::1] bin_starts,
+        const unsigned num_bins,
+        const unsigned num_threads) noexcept nogil:
+    # Convert per-thread bin counts in `histograms` (`num_threads x num_bins`)
+    # into each thread's starting scatter offset in each bin
+    cdef unsigned bin, other_thread
+    cdef unsigned long long count, total
+    for bin in prange(num_bins, num_threads=num_threads):
+        total = 0
+        for other_thread in range(num_threads):
+            count = histograms[
+                <unsigned long long> other_thread * num_bins + bin]
+            histograms[
+                <unsigned long long> other_thread * num_bins + bin] = total
+            total = total + count
+        bin_starts[bin] = total
+    total = 0
+    for bin in range(num_bins):
+        count = bin_starts[bin]
+        bin_starts[bin] = total
+        total += count
+    for bin in prange(num_bins, num_threads=num_threads):
+        for other_thread in range(num_threads):
+            histograms[
+                <unsigned long long> other_thread * num_bins + bin] += \
+                bin_starts[bin]
+
+
+cdef inline void umap_morton_reorder(
+        float[::1] embedding,
+        float[::1] embedding_buffer,
+        numa_vector[long long]& indptr_buffer,
+        numa_vector[unsigned]& indices_buffer,
+        numa_vector[float]& weights_buffer,
+        numa_vector[unsigned]& inv_perm_buffer,
+        const unsigned num_threads):
+    # Reorder cells and the CSR graph in place by 12-bit (64x64) 2D Morton
+    # code of `embedding` so spatially adjacent cells sit consecutively in
+    # memory, storing the inverse map (`inv_perm[new_cell] = old_cell`) in
+    # `inv_perm_buffer`
+    cdef unsigned cell, old_cell, qx, qy, bin, thread_index, start, end, \
+        num_cells = embedding.shape[0] / 2
+    cdef long long edge, dst_edge
+    cdef unsigned long long position
+    cdef float min_x, max_x, min_y, max_y, scale_x, scale_y
+    cdef unsigned long long* histogram
+    cdef long long[::1] indptr = \
+        <long long[:num_cells + 1]> indptr_buffer.data()
+    cdef unsigned[::1] indices = \
+        <unsigned[:indices_buffer.size()]> indices_buffer.data()
+    cdef float[::1] weights = \
+        <float[:weights_buffer.size()]> weights_buffer.data()
+    cdef unsigned[::1] perm, inv_perm
+    cdef unsigned long long[::1] histograms, bin_starts
+    cdef uninitialized_vector[unsigned] morton_bins
+    cdef uninitialized_vector[unsigned long long] histograms_buffer, \
+        bin_starts_buffer
+    cdef numa_vector[unsigned] perm_buffer, new_indices_buffer
+    cdef numa_vector[long long] new_indptr_buffer
+    cdef numa_vector[float] new_weights_buffer
+
+    morton_bins.resize(num_cells)
+    histograms_buffer.resize(<unsigned long long> num_threads * 4096)
+    histograms = \
+        <unsigned long long[:num_threads * 4096]> histograms_buffer.data()
+    bin_starts_buffer.resize(4096)
+    bin_starts = <unsigned long long[:4096]> bin_starts_buffer.data()
+    perm_buffer = numa_vector[unsigned_](num_threads)
+    perm_buffer.resize(num_cells)
+    perm = <unsigned[:num_cells]> perm_buffer.data()
+    inv_perm_buffer = numa_vector[unsigned_](num_threads)
+    inv_perm_buffer.resize(num_cells)
+    inv_perm = <unsigned[:num_cells]> inv_perm_buffer.data()
+    with nogil:
+        min_x, max_x = umap_projection_range(embedding, 1, 0, num_threads)
+        min_y, max_y = umap_projection_range(embedding, 0, 1, num_threads)
+        scale_x = <float> 64 / (max_x - min_x) if max_x > min_x else <float> 0
+        scale_y = <float> 64 / (max_y - min_y) if max_y > min_y else <float> 0
+        with parallel(num_threads=num_threads):
+            thread_index = threadid()
+            histogram = &histograms[<unsigned long long> thread_index * 4096]
+            for bin in range(4096):
+                histogram[bin] = 0
+            start = <unsigned> (<unsigned long long> thread_index *
+                                num_cells / num_threads)
+            end = <unsigned> (<unsigned long long> (thread_index + 1) *
+                              num_cells / num_threads)
+            for cell in range(start, end):
+                qx = min(<unsigned> max(
+                    (embedding[2 * cell] - min_x) * scale_x, <float> 0), 63u)
+                qy = min(<unsigned> max(
+                    (embedding[2 * cell + 1] - min_y) * scale_y, <float> 0),
+                    63u)
+                bin = umap_spread6(qx) | (umap_spread6(qy) << 1)
+                morton_bins[cell] = bin
+                histogram[bin] += 1
+        umap_cumsum_histograms(histograms, bin_starts, 4096, num_threads)
+        with parallel(num_threads=num_threads):
+            thread_index = threadid()
+            histogram = &histograms[<unsigned long long> thread_index * 4096]
+            start = <unsigned> (<unsigned long long> thread_index *
+                                num_cells / num_threads)
+            end = <unsigned> (<unsigned long long> (thread_index + 1) *
+                              num_cells / num_threads)
+            for cell in range(start, end):
+                position = histogram[morton_bins[cell]]
+                histogram[morton_bins[cell]] = position + 1
+                perm[cell] = <unsigned> position
+                inv_perm[position] = cell
+                embedding_buffer[2 * position] = embedding[2 * cell]
+                embedding_buffer[2 * position + 1] = embedding[2 * cell + 1]
+        for cell in prange(num_cells, num_threads=num_threads):
+            embedding[2 * cell] = embedding_buffer[2 * cell]
+            embedding[2 * cell + 1] = embedding_buffer[2 * cell + 1]
+        morton_bins.clear()
+        morton_bins.shrink_to_fit()
+        new_indptr_buffer = numa_vector[long_long_](num_threads)
+        new_indptr_buffer.resize(num_cells + 1)
+        new_indptr_buffer[0] = 0
+        for cell in prange(num_cells, num_threads=num_threads):
+            old_cell = inv_perm[cell]
+            new_indptr_buffer[cell + 1] = \
+                indptr[old_cell + 1] - indptr[old_cell]
+        for cell in range(num_cells):
+            new_indptr_buffer[cell + 1] += new_indptr_buffer[cell]
+        new_indices_buffer = numa_vector[unsigned_](num_threads)
+        new_indices_buffer.resize(
+            <unsigned long long> new_indptr_buffer[num_cells])
+        new_weights_buffer = numa_vector[float](num_threads)
+        new_weights_buffer.resize(
+            <unsigned long long> new_indptr_buffer[num_cells])
+        with parallel(num_threads=num_threads):
+            thread_index = threadid()
+            start = <unsigned> (<unsigned long long> thread_index *
+                                num_cells / num_threads)
+            end = <unsigned> (<unsigned long long> (thread_index + 1) *
+                              num_cells / num_threads)
+            for cell in range(start, end):
+                old_cell = inv_perm[cell]
+                dst_edge = new_indptr_buffer[cell]
+                for edge in range(indptr[old_cell], indptr[old_cell + 1]):
+                    new_indices_buffer[dst_edge] = perm[indices[edge]]
+                    new_weights_buffer[dst_edge] = weights[edge]
+                    dst_edge = dst_edge + 1
+        indptr_buffer.swap(new_indptr_buffer)
+        indices_buffer.swap(new_indices_buffer)
+        weights_buffer.swap(new_weights_buffer)
+
+
 cdef inline void umap_layout(float[::1] embedding,
                              float[::1] embedding_buffer,
-                             const long long[::1] indptr,
-                             const unsigned[::1] indices,
-                             const float[::1] weights,
+                             numa_vector[long long]& indptr_buffer,
+                             numa_vector[unsigned]& indices_buffer,
+                             numa_vector[float]& weights_buffer,
                              const unsigned num_epochs,
                              const float a,
                              const float b,
@@ -2057,55 +2236,77 @@ cdef inline void umap_layout(float[::1] embedding,
     # epochs during the first half of optimization, based on an estimate of how
     # much weaker the repulsion from window negatives is than from uniformly
     # sampled negatives.
+    #
+    # For graphs with more than 8192 cells, reorder cells and the CSR graph
+    # once by 12-bit (64x64) 2D Morton code of the initial embedding so that
+    # spatially adjacent cells sit consecutively in memory and share L3 cache
+    # lines when gathering neighbors and random window negatives, then
+    # un-permute the final positions back to the original cell order.
 
     cdef unsigned epoch, cell, previous_cell, neighbor, negative, sample, \
-        bin, other_thread, thread_index, start, end, window_start, slot, \
-        buffer_size, num_bins, num_warmup_epochs, num_accepted, \
-        num_negatives, num_cells = embedding.shape[0] / 2, max_degree = 0
+        bin, thread_index, start, end, window_start, slot, buffer_size, \
+        num_bins, num_warmup_epochs, num_accepted, num_negatives, old_cell, \
+        num_cells = embedding.shape[0] / 2, max_degree = 0
     cdef long long edge
-    cdef unsigned long long state, position, count, total
-    cdef bint use_window, track_range
-    cdef float alpha, learning_rate, epsilon, max_weight, fraction, angle, \
-        cos_angle, sin_angle, next_cos_angle, next_sin_angle, minimum, \
-        maximum, thread_minimum, thread_maximum, projection, bin_scale, \
-        attraction_constant, repulsion_constant, \
-        last_repulsion_constant = -1, clip_constant, \
-        inverse_gamma, negatives_per_edge, negative_scale, scale_prior, \
-        scale_anchor = -1, force_ratio, raw_scale, log_change, position_x, \
-        position_y, dx, dy, dist_squared, dist_b_minus_1, scale, \
-        gradient_x, gradient_y, b_minus_1 = b - <float> 1, \
-        beta1 = <float> 0.9, beta2 = <float> 0.99
+    cdef unsigned long long state, position
+    cdef bint use_window, track_range, use_morton
+    cdef float alpha, learning_rate, epsilon, max_weight, cell_weight, \
+        fraction, angle, cos_angle, sin_angle, next_cos_angle, \
+        next_sin_angle, minimum, maximum, thread_minimum, thread_maximum, \
+        projection, bin_scale, attraction_constant, repulsion_constant, \
+        last_repulsion_constant = -1, clip_constant, inverse_gamma, \
+        negatives_per_edge, negative_scale, scale_prior, scale_anchor = -1, \
+        force_ratio, raw_scale, log_change, position_x, position_y, dx, dy, \
+        dist_squared, scale, gradient_x, gradient_y, beta1 = <float> 0.9, \
+        beta2 = <float> 0.99
     cdef unsigned long long* histogram
     cdef unsigned* neighbor_buffer
     cdef unsigned* negative_buffer
     cdef float* repulsion_table
-    cdef float[::1] old_positions = embedding, \
+    cdef float* attraction_table
+    cdef long long[::1] indptr, weight_prefix
+    cdef unsigned[::1] indices
+    cdef float[::1] weights, old_positions = embedding, \
         new_positions = embedding_buffer, momentum, velocity, \
         window_positions, negative_positions = embedding
-    cdef unsigned[::1] bins, rank
+    cdef unsigned[::1] bins, rank, inv_perm
     cdef unsigned long long[::1] histograms, bin_starts
     cdef uninitialized_vector[float] thread_max_weights, thread_minima, \
-        thread_maxima, repulsion_table_buffer
+        thread_maxima, repulsion_table_buffer, attraction_table_buffer
     cdef uninitialized_vector[unsigned] thread_offsets, thread_max_degrees, \
         sample_buffers, sample_counts
     cdef uninitialized_vector[unsigned long long] histograms_buffer, \
         bin_starts_buffer
     cdef numa_vector[float] momentum_buffer, velocity_buffer, \
         window_positions_buffer
-    cdef numa_vector[unsigned] bins_buffer, rank_buffer
+    cdef numa_vector[unsigned] bins_buffer, rank_buffer, inv_perm_buffer
+    cdef numa_vector[long long] weight_prefix_buffer
+
+    # Cap thread count on small graphs to avoid synchronization overhead
+    num_threads = min(num_threads,
+                      max(<unsigned> 1, num_cells / <unsigned> 4096))
+
+    # Reorder cells and the CSR graph by 12-bit (64x64) 2D Morton code of the
+    # initial embedding for spatial cache locality across threads
+    use_morton = num_cells > 8192
+    if use_morton:
+        umap_morton_reorder(embedding, embedding_buffer, indptr_buffer,
+                            indices_buffer, weights_buffer, inv_perm_buffer,
+                            num_threads)
+        inv_perm = <unsigned[:num_cells]> inv_perm_buffer.data()
+    indptr = <long long[:num_cells + 1]> indptr_buffer.data()
+    indices = <unsigned[:indices_buffer.size()]> indices_buffer.data()
+    weights = <float[:weights_buffer.size()]> weights_buffer.data()
 
     # Split cells into contiguous ranges with about the same number of edges
-    # per thread, capping thread count on small graphs to avoid synchronization
-    # overhead
-    num_threads = min(num_threads, num_cells)
-    if num_cells < 2048:
-        num_threads = min(num_threads, 4)
-    elif num_cells < 8192:
-        num_threads = min(num_threads, 8)
+    # per thread, get the maximum edge weight and degree, and rebalance
+    # `thread_offsets` by total edge weight (which governs expected sampled
+    # edges and negative samples per cell)
     thread_offsets.resize(num_threads + 1)
     get_thread_offsets(indptr, thread_offsets.data(), num_threads)
-
-    # Get the maximum edge weight and degree
+    weight_prefix_buffer = numa_vector[long_long_](num_threads)
+    weight_prefix_buffer.resize(num_cells + 1)
+    weight_prefix_buffer[0] = 0
     thread_max_weights.resize(num_threads * 16)
     thread_max_degrees.resize(num_threads * 16)
     with nogil, parallel(num_threads=num_threads):
@@ -2116,8 +2317,12 @@ cdef inline void umap_layout(float[::1] embedding,
                           thread_offsets[thread_index + 1]):
             max_degree = max(max_degree,
                              <unsigned> (indptr[cell + 1] - indptr[cell]))
+            cell_weight = 0
             for edge in range(indptr[cell], indptr[cell + 1]):
                 max_weight = max(max_weight, weights[edge])
+                cell_weight = cell_weight + weights[edge]
+            weight_prefix_buffer[cell + 1] = \
+                <long long> (cell_weight * <float> 1024) + 1
         thread_max_weights[thread_index * 16] = max_weight
         thread_max_degrees[thread_index * 16] = max_degree
     max_weight = 0
@@ -2125,6 +2330,12 @@ cdef inline void umap_layout(float[::1] embedding,
     for thread_index in range(num_threads):
         max_weight = max(max_weight, thread_max_weights[thread_index * 16])
         max_degree = max(max_degree, thread_max_degrees[thread_index * 16])
+    for cell in range(num_cells):
+        weight_prefix_buffer[cell + 1] += weight_prefix_buffer[cell]
+    weight_prefix = <long long[:num_cells + 1]> weight_prefix_buffer.data()
+    get_thread_offsets(weight_prefix, thread_offsets.data(), num_threads)
+    weight_prefix_buffer.clear()
+    weight_prefix_buffer.shrink_to_fit()
 
     # Allocate Adam's momentum and velocity
     momentum_buffer = numa_vector[float](num_threads)
@@ -2197,8 +2408,11 @@ cdef inline void umap_layout(float[::1] embedding,
         if good_initialization else \
         <unsigned> min(num_epochs / <float> 2, <float> 100)
 
-    repulsion_table_buffer.resize(3841)
+    repulsion_table_buffer.resize(3842)
     repulsion_table = repulsion_table_buffer.data()
+    attraction_table_buffer.resize(3842)
+    attraction_table = attraction_table_buffer.data()
+    umap_make_attraction_table(attraction_table, a, b, attraction_constant)
 
     # Draw the first epoch's random direction for hard-negative windows, and
     # get the range of cells' projections onto it. Later epochs' directions are
@@ -2271,24 +2485,8 @@ cdef inline void umap_layout(float[::1] embedding,
                 # Convert the counts to each thread's first position in each
                 # bin: cumsum each bin's counts over threads, then add the
                 # bin's start
-                for bin in prange(num_bins, num_threads=num_threads):
-                    total = 0
-                    for other_thread in range(num_threads):
-                        count = histograms[
-                            <unsigned long long> other_thread * num_bins + bin]
-                        histograms[<unsigned long long> other_thread *
-                                   num_bins + bin] = total
-                        total = total + count
-                    bin_starts[bin] = total
-                total = 0
-                for bin in range(num_bins):
-                    count = bin_starts[bin]
-                    bin_starts[bin] = total
-                    total += count
-                for bin in prange(num_bins, num_threads=num_threads):
-                    for other_thread in range(num_threads):
-                        histograms[<unsigned long long> other_thread *
-                                   num_bins + bin] += bin_starts[bin]
+                umap_cumsum_histograms(histograms, bin_starts, num_bins,
+                                       num_threads)
 
                 # Scatter each cell's position to its sorted position. Each
                 # thread handles the same contiguous range of cells it counted,
@@ -2364,8 +2562,9 @@ cdef inline void umap_layout(float[::1] embedding,
                             (2 * <unsigned long long> thread_index + slot) *
                             buffer_size]
                         negative_buffer = neighbor_buffer + max_degree + 16
-                        state = srand(seed + <unsigned long long> epoch *
-                                      num_cells + cell)
+                        state = srand(
+                            seed + <unsigned long long> epoch * num_cells +
+                            (inv_perm[cell] if use_morton else cell))
                         num_accepted = 0
                         for edge in range(indptr[cell], indptr[cell + 1]):
                             # Drop the edge with probability
@@ -2422,24 +2621,20 @@ cdef inline void umap_layout(float[::1] embedding,
                         dx = position_x - old_positions[2 * neighbor]
                         dy = position_y - old_positions[2 * neighbor + 1]
                         dist_squared = dx * dx + dy * dy
-                        if dist_squared > <float> 0:
-                            dist_b_minus_1 = pow(dist_squared, b_minus_1)
-                            scale = attraction_constant * dist_b_minus_1 / (
-                                <float> 1 +
-                                a * dist_b_minus_1 * dist_squared)
-                            gradient_x = gradient_x + scale * dx
-                            gradient_y = gradient_y + scale * dy
+                        scale = umap_table_lookup(attraction_table,
+                                                  dist_squared)
+                        gradient_x = gradient_x + scale * dx
+                        gradient_y = gradient_y + scale * dy
                     for sample in range(num_negatives):
                         negative = negative_buffer[sample]
                         dx = position_x - negative_positions[2 * negative]
                         dy = position_y - \
                             negative_positions[2 * negative + 1]
                         dist_squared = dx * dx + dy * dy
-                        if dist_squared > <float> 0:
-                            scale = umap_table_lookup(repulsion_table,
-                                                      dist_squared)
-                            gradient_x = gradient_x - scale * dx
-                            gradient_y = gradient_y - scale * dy
+                        scale = umap_table_lookup(repulsion_table,
+                                                  dist_squared)
+                        gradient_x = gradient_x - scale * dx
+                        gradient_y = gradient_y - scale * dy
 
                     # Take the Adam step
                     new_positions[2 * previous_cell] = position_x
@@ -2478,6 +2673,14 @@ cdef inline void umap_layout(float[::1] embedding,
             if epoch % 8 == 7:
                 with gil:
                     PyErr_CheckSignals()
+        if use_morton:
+            for cell in prange(num_cells, num_threads=num_threads):
+                old_cell = inv_perm[cell]
+                new_positions[2 * old_cell] = old_positions[2 * cell]
+                new_positions[2 * old_cell + 1] = old_positions[2 * cell + 1]
+            for cell in prange(num_cells, num_threads=num_threads):
+                old_positions[2 * cell] = new_positions[2 * cell]
+                old_positions[2 * cell + 1] = new_positions[2 * cell + 1]
 
 
 cdef inline float umap_select(const float[:, ::1] positions,
@@ -2682,11 +2885,8 @@ cdef inline void umap_init_level(const long long[::1] indptr,
     # Base case: place nodes at their centered anchor positions, scaled to a
     # robust spread that grows with the number of nodes and the depth. Cap
     # thread count on small coarse levels to avoid synchronization overhead.
-    level_threads = min(num_threads, num_nodes)
-    if num_nodes < 2048:
-        level_threads = min(level_threads, 4)
-    elif num_nodes < 8192:
-        level_threads = min(level_threads, 8)
+    level_threads = min(num_threads,
+                        max(<unsigned> 1, num_nodes / <unsigned> 4096))
     if num_nodes <= 1024:
         histograms_buffer.resize(<unsigned long long> level_threads * 2048)
         histograms = <unsigned long long[:level_threads * 2048]> \
@@ -3086,9 +3286,7 @@ cdef inline void umap_init_level(const long long[::1] indptr,
         window += 1
     umap_layout(<float[:2 * num_parts]> coarse_layout.data(),
                 <float[:2 * num_parts]> coarse_anchor.data(),
-                <long long[:num_parts + 1]> coarse_indptr.data(),
-                <unsigned[:num_coarse_edges]> coarse_indices.data(),
-                <float[:num_coarse_edges]> coarse_label_weights.data(),
+                coarse_indptr, coarse_indices, coarse_label_weights,
                 num_epochs, a, b, 4, <float> 0.5, 1, max(1, window),
                 num_parts / 4 > 1024, level_seed, num_threads)
     if num_epochs & 1:
@@ -3317,6 +3515,7 @@ def umap(float[:, ::1] embedding,
 
     # Optimize
     umap_layout(<float[:2 * num_cells]> &embedding[0, 0],
-                <float[:2 * num_cells]> &embedding_buffer[0, 0], indptr,
-                indices, weights, num_iterations, a, b, gamma, alpha,
-                negative_sample_rate, negative_window, True, seed, num_threads)
+                <float[:2 * num_cells]> &embedding_buffer[0, 0],
+                indptr_buffer, indices_buffer, weights_buffer,
+                num_iterations, a, b, gamma, alpha, negative_sample_rate,
+                negative_window, True, seed, num_threads)
