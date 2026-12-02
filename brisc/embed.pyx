@@ -1518,77 +1518,79 @@ cdef inline void umap_group_by_key(const unsigned[::1] keys,
     cdef numa_vector[unsigned long long] buckets_buffer, key_cursors_buffer
     cdef unsigned long long[::1] buckets, key_cursors
 
-    # Count the items going from each chunk of items to each range of keys
-    cursors.resize(<unsigned long long> num_threads * stride)
-    with nogil, parallel(num_threads=num_threads):
-        thread_index = threadid()
-        for key_range in range(num_threads):
-            cursors[thread_index * stride + key_range] = 0
-        start = min(thread_index * item_chunk_size, num_items)
-        end = min(start + item_chunk_size, num_items)
-        for item in range(start, end):
-            cursors[thread_index * stride + keys[item] / key_range_size] += 1
-
-    # Lay out the buckets, and convert the counts to each bucket's start
-    range_offsets.resize(num_threads + 1)
-    total = 0
-    for key_range in range(num_threads):
-        range_offsets[key_range] = total
-        for item_chunk in range(num_threads):
-            count = cursors[item_chunk * stride + key_range]
-            cursors[item_chunk * stride + key_range] = total
-            total += count
-    range_offsets[num_threads] = total
-
-    # Fill in the buckets
     buckets_buffer = numa_vector[unsigned_long_long_](num_threads)
     buckets_buffer.resize(num_items)
     buckets = <unsigned long long[:num_items]> buckets_buffer.data()
-    with nogil, parallel(num_threads=num_threads):
-        thread_index = threadid()
-        start = min(thread_index * item_chunk_size, num_items)
-        end = min(start + item_chunk_size, num_items)
-        for item in range(start, end):
-            key_range = keys[item] / key_range_size
-            position = cursors[thread_index * stride + key_range]
-            cursors[thread_index * stride + key_range] = position + 1
-            buckets[position] = item
-
-    # Count the items with each key and cumsum the counts in `group_indptr`;
-    # each thread handles one range of keys, whose cumsum starts at
-    # `range_offsets[thread_index]`
-    group_indptr = numa_vector[long_long_](num_threads)
-    group_indptr.resize(num_keys + 1)
-    with nogil, parallel(num_threads=num_threads):
-        thread_index = threadid()
-        start = min(thread_index * key_range_size, num_keys)
-        end = min(start + key_range_size, num_keys)
-        for position in range(range_offsets[thread_index],
-                              range_offsets[thread_index + 1]):
-            group_indptr[keys[buckets[position]] + 1] += 1
-        total = range_offsets[thread_index]
-        for key in range(start, end):
-            total = total + group_indptr[key + 1]
-            group_indptr[key + 1] = total
-
-    # Fill in each key's group, in ascending order of item
-    groups = numa_vector[unsigned_long_long_](num_threads)
-    groups.resize(num_items)
     key_cursors_buffer = numa_vector[unsigned_long_long_](num_threads)
     key_cursors_buffer.resize(num_keys)
     key_cursors = <unsigned long long[:num_keys]> key_cursors_buffer.data()
-    with nogil, parallel(num_threads=num_threads):
-        thread_index = threadid()
-        start = min(thread_index * key_range_size, num_keys)
-        end = min(start + key_range_size, num_keys)
-        for key in range(start, end):
-            key_cursors[key] = group_indptr[key]
-        for position in range(range_offsets[thread_index],
-                              range_offsets[thread_index + 1]):
-            item = buckets[position]
-            key = keys[item]
-            groups[key_cursors[key]] = item
-            key_cursors[key] += 1
+    with nogil:
+        # Count the items going from each chunk of items to each range of keys
+        cursors.resize(<unsigned long long> num_threads * stride)
+        with parallel(num_threads=num_threads):
+            thread_index = threadid()
+            for key_range in range(num_threads):
+                cursors[thread_index * stride + key_range] = 0
+            start = min(thread_index * item_chunk_size, num_items)
+            end = min(start + item_chunk_size, num_items)
+            for item in range(start, end):
+                cursors[
+                    thread_index * stride + keys[item] / key_range_size] += 1
+
+        # Lay out the buckets, and convert the counts to each bucket's start
+        range_offsets.resize(num_threads + 1)
+        total = 0
+        for key_range in range(num_threads):
+            range_offsets[key_range] = total
+            for item_chunk in range(num_threads):
+                count = cursors[item_chunk * stride + key_range]
+                cursors[item_chunk * stride + key_range] = total
+                total += count
+        range_offsets[num_threads] = total
+
+        # Fill in the buckets
+        with parallel(num_threads=num_threads):
+            thread_index = threadid()
+            start = min(thread_index * item_chunk_size, num_items)
+            end = min(start + item_chunk_size, num_items)
+            for item in range(start, end):
+                key_range = keys[item] / key_range_size
+                position = cursors[thread_index * stride + key_range]
+                cursors[thread_index * stride + key_range] = position + 1
+                buckets[position] = item
+
+        # Count the items with each key and cumsum the counts in
+        # `group_indptr`; each thread handles one range of keys, whose cumsum
+        # starts at `range_offsets[thread_index]`
+        group_indptr = numa_vector[long_long_](num_threads)
+        group_indptr.resize(num_keys + 1)
+        with parallel(num_threads=num_threads):
+            thread_index = threadid()
+            start = min(thread_index * key_range_size, num_keys)
+            end = min(start + key_range_size, num_keys)
+            for position in range(range_offsets[thread_index],
+                                  range_offsets[thread_index + 1]):
+                group_indptr[keys[buckets[position]] + 1] += 1
+            total = range_offsets[thread_index]
+            for key in range(start, end):
+                total = total + group_indptr[key + 1]
+                group_indptr[key + 1] = total
+
+        # Fill in each key's group, in ascending order of item
+        groups = numa_vector[unsigned_long_long_](num_threads)
+        groups.resize(num_items)
+        with parallel(num_threads=num_threads):
+            thread_index = threadid()
+            start = min(thread_index * key_range_size, num_keys)
+            end = min(start + key_range_size, num_keys)
+            for key in range(start, end):
+                key_cursors[key] = group_indptr[key]
+            for position in range(range_offsets[thread_index],
+                                  range_offsets[thread_index + 1]):
+                item = buckets[position]
+                key = keys[item]
+                groups[key_cursors[key]] = item
+                key_cursors[key] += 1
 
 
 cdef inline void umap_union_weights(const unsigned[:, ::1] neighbors,
@@ -1757,46 +1759,47 @@ cdef inline void umap_fuzzy_graph(const unsigned[:, ::1] neighbors,
 
     # Count the edges each cell keeps after pruning, then cumsum the counts in
     # `indptr`
-    indptr = numa_vector[long_long_](num_threads)
-    indptr.resize(num_cells + 1)
-    thread_num_edges.resize(num_threads * 16)
-    with nogil, parallel(num_threads=num_threads):
-        thread_index = threadid()
-        forward_weights = \
-            forward_weights_buffer.data() + thread_index * (num_neighbors + 16)
+    with nogil:
+        indptr = numa_vector[long_long_](num_threads)
+        indptr.resize(num_cells + 1)
+        thread_num_edges.resize(num_threads * 16)
+        with parallel(num_threads=num_threads):
+            thread_index = threadid()
+            forward_weights = forward_weights_buffer.data() + \
+                thread_index * (num_neighbors + 16)
+            total = 0
+            for cell in range(thread_offsets[thread_index],
+                              thread_offsets[thread_index + 1]):
+                umap_union_weights(neighbors, directed_weights, reverse,
+                                   reverse_indptr, cell, forward_weights)
+                num_kept = 0
+                for neighbor_index in range(num_neighbors):
+                    if forward_weights[neighbor_index] >= threshold:
+                        num_kept = num_kept + 1
+                for position in range(reverse_indptr[cell],
+                                      reverse_indptr[cell + 1]):
+                    edge = reverse[position]
+                    source = <unsigned> (edge / num_neighbors)
+                    neighbor_index = 0
+                    while neighbor_index < num_neighbors and \
+                            neighbors[cell, neighbor_index] != source:
+                        neighbor_index = neighbor_index + 1
+                    if neighbor_index == num_neighbors and \
+                            directed_weights[edge] >= threshold:
+                        num_kept = num_kept + 1
+                total = total + num_kept
+                indptr[cell + 1] = total
+            thread_num_edges[thread_index * 16] = total
         total = 0
-        for cell in range(thread_offsets[thread_index],
-                          thread_offsets[thread_index + 1]):
-            umap_union_weights(neighbors, directed_weights, reverse,
-                               reverse_indptr, cell, forward_weights)
-            num_kept = 0
-            for neighbor_index in range(num_neighbors):
-                if forward_weights[neighbor_index] >= threshold:
-                    num_kept = num_kept + 1
-            for position in range(reverse_indptr[cell],
-                                  reverse_indptr[cell + 1]):
-                edge = reverse[position]
-                source = <unsigned> (edge / num_neighbors)
-                neighbor_index = 0
-                while neighbor_index < num_neighbors and \
-                        neighbors[cell, neighbor_index] != source:
-                    neighbor_index = neighbor_index + 1
-                if neighbor_index == num_neighbors and \
-                        directed_weights[edge] >= threshold:
-                    num_kept = num_kept + 1
-            total = total + num_kept
-            indptr[cell + 1] = total
-        thread_num_edges[thread_index * 16] = total
-    total = 0
-    for thread_index in range(num_threads):
-        num_kept = thread_num_edges[thread_index * 16]
-        thread_num_edges[thread_index * 16] = total
-        total += num_kept
-    with nogil, parallel(num_threads=num_threads):
-        thread_index = threadid()
-        for cell in range(thread_offsets[thread_index],
-                          thread_offsets[thread_index + 1]):
-            indptr[cell + 1] += thread_num_edges[thread_index * 16]
+        for thread_index in range(num_threads):
+            num_kept = thread_num_edges[thread_index * 16]
+            thread_num_edges[thread_index * 16] = total
+            total += num_kept
+        with parallel(num_threads=num_threads):
+            thread_index = threadid()
+            for cell in range(thread_offsets[thread_index],
+                              thread_offsets[thread_index + 1]):
+                indptr[cell + 1] += thread_num_edges[thread_index * 16]
     PyErr_CheckSignals()
 
     # Fill in the pruned graph
@@ -2112,7 +2115,6 @@ cdef inline void umap_morton_reorder(
     cdef numa_vector[long long] new_indptr_buffer
     cdef numa_vector[float] new_weights_buffer
 
-    morton_bins.resize(num_cells)
     histograms_buffer.resize(<unsigned long long> num_threads * 4096)
     histograms = \
         <unsigned long long[:num_threads * 4096]> histograms_buffer.data()
@@ -2125,6 +2127,7 @@ cdef inline void umap_morton_reorder(
     inv_perm_buffer.resize(num_cells)
     inv_perm = <unsigned[:num_cells]> inv_perm_buffer.data()
     with nogil:
+        morton_bins.resize(num_cells)
         min_x, max_x = umap_projection_range(embedding, 1, 0, num_threads)
         min_y, max_y = umap_projection_range(embedding, 0, 1, num_threads)
         scale_x = <float> 64 / (max_x - min_x) if max_x > min_x else <float> 0
@@ -2372,12 +2375,6 @@ cdef inline void umap_layout(float[::1] embedding,
         window_positions_buffer.resize(2 * <unsigned long long> num_cells)
         window_positions = \
             <float[:2 * num_cells]> window_positions_buffer.data()
-        # First-touch `window_positions` in parallel in contiguous per-thread
-        # slices before epoch 0's scattered write so its pages are balanced
-        # across NUMA nodes
-        for cell in prange(num_cells, nogil=True, num_threads=num_threads):
-            window_positions[2 * cell] = 0
-            window_positions[2 * cell + 1] = 0
         negative_positions = window_positions
         histograms_buffer.resize(<unsigned long long> num_threads * num_bins)
         histograms = <unsigned long long[:num_threads * num_bins]> \
@@ -2414,23 +2411,29 @@ cdef inline void umap_layout(float[::1] embedding,
     repulsion_table = repulsion_table_buffer.data()
     attraction_table_buffer.resize(3842)
     attraction_table = attraction_table_buffer.data()
-    umap_make_attraction_table(attraction_table, a, b, attraction_constant)
 
     # Draw the first epoch's random direction for hard-negative windows, and
     # get the range of cells' projections onto it. Later epochs' directions are
     # drawn during the previous epoch, whose update pass calculates the range
     # of the updated positions' projections onto them, saving a pass over cells
     # per epoch.
-    state = srand(seed - 1)
     thread_minima.resize(num_threads * 16)
     thread_maxima.resize(num_threads * 16)
-    if use_window:
-        angle = <float> 2 * <float> M_PI * random_uniform(&state)
-        cos_angle = cos(angle)
-        sin_angle = sin(angle)
-        minimum, maximum = umap_projection_range(embedding, cos_angle,
-                                                 sin_angle, num_threads)
     with nogil:
+        umap_make_attraction_table(attraction_table, a, b, attraction_constant)
+        state = srand(seed - 1)
+        if use_window:
+            # First-touch `window_positions` in parallel in contiguous
+            # per-thread slices before epoch 0's scattered write so its pages
+            # are balanced across NUMA nodes
+            for cell in prange(num_cells, num_threads=num_threads):
+                window_positions[2 * cell] = 0
+                window_positions[2 * cell + 1] = 0
+            angle = <float> 2 * <float> M_PI * random_uniform(&state)
+            cos_angle = cos(angle)
+            sin_angle = sin(angle)
+            minimum, maximum = umap_projection_range(embedding, cos_angle,
+                                                     sin_angle, num_threads)
         for epoch in range(num_epochs):
             # Get the learning rate, folding in Adam's bias correction, and
             # scale Adam's epsilon to match umap-learn's placement of it after
@@ -2949,40 +2952,41 @@ cdef inline void umap_init_level(const long long[::1] indptr,
     labels_buffer.resize(num_nodes)
     labels = <unsigned[:num_nodes]> labels_buffer.data()
     thread_num_hubs.resize(level_threads * 16)
-    with nogil, parallel(num_threads=level_threads):
-        thread_index = threadid()
-        start = <unsigned> (<unsigned long long> thread_index * num_nodes /
-                            level_threads)
-        end = <unsigned> (<unsigned long long> (thread_index + 1) *
-                          num_nodes / level_threads)
+    with nogil:
+        with parallel(num_threads=level_threads):
+            thread_index = threadid()
+            start = <unsigned> (<unsigned long long> thread_index * num_nodes /
+                                level_threads)
+            end = <unsigned> (<unsigned long long> (thread_index + 1) *
+                              num_nodes / level_threads)
+            num_hubs = 0
+            for node in range(start, end):
+                if weighted_degrees[node] > threshold.first or (
+                        weighted_degrees[node] == threshold.first and
+                        node >= threshold.second):
+                    labels[node] = 0
+                    num_hubs = num_hubs + 1
+                else:
+                    labels[node] = UINT_MAX
+            thread_num_hubs[thread_index * 16] = num_hubs
         num_hubs = 0
-        for node in range(start, end):
-            if weighted_degrees[node] > threshold.first or (
-                    weighted_degrees[node] == threshold.first and
-                    node >= threshold.second):
-                labels[node] = 0
-                num_hubs = num_hubs + 1
-            else:
-                labels[node] = UINT_MAX
-        thread_num_hubs[thread_index * 16] = num_hubs
-    num_hubs = 0
-    for thread_index in range(level_threads):
-        label = thread_num_hubs[thread_index * 16]
-        thread_num_hubs[thread_index * 16] = num_hubs
-        num_hubs += label
-    with nogil, parallel(num_threads=level_threads):
-        thread_index = threadid()
-        start = <unsigned> (<unsigned long long> thread_index * num_nodes /
-                            level_threads)
-        end = <unsigned> (<unsigned long long> (thread_index + 1) *
-                          num_nodes / level_threads)
-        label = thread_num_hubs[thread_index * 16]
-        for node in range(start, end):
-            if labels[node] == 0:
-                labels[node] = label
-                label = label + 1
-    weighted_degrees_buffer.clear()
-    weighted_degrees_buffer.shrink_to_fit()
+        for thread_index in range(level_threads):
+            label = thread_num_hubs[thread_index * 16]
+            thread_num_hubs[thread_index * 16] = num_hubs
+            num_hubs += label
+        with parallel(num_threads=level_threads):
+            thread_index = threadid()
+            start = <unsigned> (<unsigned long long> thread_index * num_nodes /
+                                level_threads)
+            end = <unsigned> (<unsigned long long> (thread_index + 1) *
+                              num_nodes / level_threads)
+            label = thread_num_hubs[thread_index * 16]
+            for node in range(start, end):
+                if labels[node] == 0:
+                    labels[node] = label
+                    label = label + 1
+        weighted_degrees_buffer.clear()
+        weighted_degrees_buffer.shrink_to_fit()
 
     # Propagate labels for up to 100 iterations. Each unlabeled node adopts the
     # label with the largest total edge weight among its neighbors (the last
@@ -3001,14 +3005,15 @@ cdef inline void umap_init_level(const long long[::1] indptr,
     thread_tally_weights.resize(level_threads)
     thread_tally_slots.resize(level_threads)
     thread_num_unlabeled.resize(level_threads * 16)
-    with nogil, parallel(num_threads=level_threads):
-        thread_index = threadid()
-        thread_lookup_tables[thread_index].assign(lookup_table_size, UINT_MAX)
-        thread_tally_keys[thread_index].resize(max_degree)
-        thread_tally_weights[thread_index].resize(max_degree)
-        thread_tally_slots[thread_index].resize(max_degree)
-    previous_unlabeled = num_nodes - num_parts
     with nogil:
+        with parallel(num_threads=level_threads):
+            thread_index = threadid()
+            thread_lookup_tables[thread_index].assign(lookup_table_size,
+                                                      UINT_MAX)
+            thread_tally_keys[thread_index].resize(max_degree)
+            thread_tally_weights[thread_index].resize(max_degree)
+            thread_tally_slots[thread_index].resize(max_degree)
+        previous_unlabeled = num_nodes - num_parts
         for iteration in range(100):
             with parallel(num_threads=level_threads):
                 thread_index = threadid()
@@ -3062,63 +3067,65 @@ cdef inline void umap_init_level(const long long[::1] indptr,
                     break
                 previous_unlabeled = num_unlabeled
 
-    # Give each remaining unlabeled node the label of the first labeled node
-    # found by a depth-first search of up to 128 distinct visited nodes, or a
-    # random label if none is found. Unlike umap-learn, which searches nodes in
-    # order and lets later searches find labels assigned by earlier ones, every
-    # search only finds labels assigned by label propagation, so nodes can be
-    # searched in parallel. For hub-less isolated components, seeding from the
-    # smallest visited node index `min_visited` (`srand(level_seed - 2 -
-    # min_visited)`) gives all nodes in a small component the same fallback
-    # label instead of scattering them. Reuse `thread_lookup_tables` and
-    # `thread_tally_slots` for each thread's visited table.
-    thread_stacks.resize(level_threads)
-    with nogil, parallel(num_threads=level_threads):
-        thread_index = threadid()
-        thread_lookup_tables[thread_index].assign(256, UINT_MAX)
-        thread_tally_slots[thread_index].resize(128)
-        lookup_table = thread_lookup_tables[thread_index].data()
-        tally_slots = thread_tally_slots[thread_index].data()
-        for node in range(thread_offsets[thread_index],
-                          thread_offsets[thread_index + 1]):
-            new_labels[node] = labels[node]
-            if labels[node] != UINT_MAX:
-                continue
-            thread_stacks[thread_index].clear()
-            thread_stacks[thread_index].push_back(node)
-            visited_slot = (node * 2654435761u) & 255u
-            lookup_table[visited_slot] = node
-            tally_slots[0] = visited_slot
-            num_visited = 1
-            min_visited = node
-            found = False
-            while not found and thread_stacks[thread_index].size() > 0:
-                other_node = thread_stacks[thread_index].back()
-                thread_stacks[thread_index].pop_back()
-                for edge in range(indptr[other_node], indptr[other_node + 1]):
-                    neighbor = indices[edge]
-                    if labels[neighbor] != UINT_MAX:
-                        new_labels[node] = labels[neighbor]
-                        found = True
-                        break
-                    if num_visited < 128:
-                        visited_slot = (neighbor * 2654435761u) & 255u
-                        while lookup_table[visited_slot] != UINT_MAX and \
-                                lookup_table[visited_slot] != neighbor:
-                            visited_slot = (visited_slot + 1) & 255u
-                        if lookup_table[visited_slot] == UINT_MAX:
-                            lookup_table[visited_slot] = neighbor
-                            tally_slots[num_visited] = visited_slot
-                            num_visited = num_visited + 1
-                            min_visited = min(min_visited, neighbor)
-                            thread_stacks[thread_index].push_back(neighbor)
-            for visited_index in range(num_visited):
-                lookup_table[tally_slots[visited_index]] = UINT_MAX
-            if not found:
-                state = srand(level_seed - 2 - min_visited)
-                new_labels[node] = randint(num_parts, &state)
-    labels, new_labels = new_labels, labels
-    thread_stacks.clear()
+        # Give each remaining unlabeled node the label of the first labeled
+        # node found by a depth-first search of up to 128 distinct visited
+        # nodes, or a random label if none is found. Unlike umap-learn, which
+        # searches nodes in order and lets later searches find labels assigned
+        # by earlier ones, every search only finds labels assigned by label
+        # propagation, so nodes can be searched in parallel. For hub-less
+        # isolated components, seeding from the smallest visited node index
+        # `min_visited` (`srand(level_seed - 2 - min_visited)`) gives all nodes
+        # in a small component the same fallback label instead of scattering
+        # them. Reuse `thread_lookup_tables` and `thread_tally_slots` for each
+        # thread's visited table.
+        thread_stacks.resize(level_threads)
+        with parallel(num_threads=level_threads):
+            thread_index = threadid()
+            thread_lookup_tables[thread_index].assign(256, UINT_MAX)
+            thread_tally_slots[thread_index].resize(128)
+            lookup_table = thread_lookup_tables[thread_index].data()
+            tally_slots = thread_tally_slots[thread_index].data()
+            for node in range(thread_offsets[thread_index],
+                              thread_offsets[thread_index + 1]):
+                new_labels[node] = labels[node]
+                if labels[node] != UINT_MAX:
+                    continue
+                thread_stacks[thread_index].clear()
+                thread_stacks[thread_index].push_back(node)
+                visited_slot = (node * 2654435761u) & 255u
+                lookup_table[visited_slot] = node
+                tally_slots[0] = visited_slot
+                num_visited = 1
+                min_visited = node
+                found = False
+                while not found and thread_stacks[thread_index].size() > 0:
+                    other_node = thread_stacks[thread_index].back()
+                    thread_stacks[thread_index].pop_back()
+                    for edge in range(indptr[other_node],
+                                      indptr[other_node + 1]):
+                        neighbor = indices[edge]
+                        if labels[neighbor] != UINT_MAX:
+                            new_labels[node] = labels[neighbor]
+                            found = True
+                            break
+                        if num_visited < 128:
+                            visited_slot = (neighbor * 2654435761u) & 255u
+                            while lookup_table[visited_slot] != UINT_MAX and \
+                                    lookup_table[visited_slot] != neighbor:
+                                visited_slot = (visited_slot + 1) & 255u
+                            if lookup_table[visited_slot] == UINT_MAX:
+                                lookup_table[visited_slot] = neighbor
+                                tally_slots[num_visited] = visited_slot
+                                num_visited = num_visited + 1
+                                min_visited = min(min_visited, neighbor)
+                                thread_stacks[thread_index].push_back(neighbor)
+                for visited_index in range(num_visited):
+                    lookup_table[tally_slots[visited_index]] = UINT_MAX
+                if not found:
+                    state = srand(level_seed - 2 - min_visited)
+                    new_labels[node] = randint(num_parts, &state)
+        labels, new_labels = new_labels, labels
+        thread_stacks.clear()
 
     # Group nodes by part (in ascending order of index within each part), and
     # cumsum each part's total degree, to balance work across threads
@@ -3155,115 +3162,122 @@ cdef inline void umap_init_level(const long long[::1] indptr,
     out_weights.resize(num_parts)
     thread_coarse_indices.resize(level_threads)
     thread_coarse_weights.resize(level_threads)
-    with nogil, parallel(num_threads=level_threads):
-        thread_index = threadid()
-        max_part_degree = 0
-        for part in range(thread_offsets[thread_index],
-                          thread_offsets[thread_index + 1]):
-            max_part_degree = max(max_part_degree,
-                                  part_degrees[part + 1] - part_degrees[part])
-        max_part_degree = min(max_part_degree, <long long> num_parts)
-        lookup_table_size = 16
-        while lookup_table_size < 2 * max_part_degree:
-            lookup_table_size = lookup_table_size * 2
-        thread_lookup_tables[thread_index].assign(lookup_table_size, UINT_MAX)
-        thread_tally_keys[thread_index].resize(max_part_degree)
-        thread_tally_weights[thread_index].resize(max_part_degree)
-        thread_tally_slots[thread_index].resize(max_part_degree)
-        lookup_table = thread_lookup_tables[thread_index].data()
-        tally_keys = thread_tally_keys[thread_index].data()
-        tally_weights = thread_tally_weights[thread_index].data()
-        tally_slots = thread_tally_slots[thread_index].data()
-        for part in range(thread_offsets[thread_index],
-                          thread_offsets[thread_index + 1]):
-            num_tallied = 0
-            total_weight = 0
-            for member in range(part_indptr[part], part_indptr[part + 1]):
-                node = members[member]
-                for edge in range(indptr[node], indptr[node + 1]):
-                    other_part = labels[indices[edge]]
-                    if other_part == part:
-                        continue
-                    weight = summed_weights[edge]
-                    total_weight = total_weight + weight
-                    umap_tally(lookup_table, lookup_table_size - 1,
-                               tally_keys, tally_weights, tally_slots,
-                               num_tallied, other_part, weight)
-            for tally_index in range(num_tallied):
-                lookup_table[tally_slots[tally_index]] = UINT_MAX
-                thread_coarse_indices[thread_index].push_back(
-                    tally_keys[tally_index])
-                thread_coarse_weights[thread_index].push_back(
-                    tally_weights[tally_index])
-            coarse_indptr[part + 1] = num_tallied
-            out_weights[part] = total_weight
-    thread_lookup_tables.clear()
-    thread_tally_keys.clear()
-    thread_tally_weights.clear()
-    thread_tally_slots.clear()
-    if free_summed_weights:
-        summed_weights_buffer.clear()
-        summed_weights_buffer.shrink_to_fit()
+    with nogil:
+        with parallel(num_threads=level_threads):
+            thread_index = threadid()
+            max_part_degree = 0
+            for part in range(thread_offsets[thread_index],
+                              thread_offsets[thread_index + 1]):
+                max_part_degree = max(
+                    max_part_degree,
+                    part_degrees[part + 1] - part_degrees[part])
+            max_part_degree = min(max_part_degree, <long long> num_parts)
+            lookup_table_size = 16
+            while lookup_table_size < 2 * max_part_degree:
+                lookup_table_size = lookup_table_size * 2
+            thread_lookup_tables[thread_index].assign(lookup_table_size,
+                                                      UINT_MAX)
+            thread_tally_keys[thread_index].resize(max_part_degree)
+            thread_tally_weights[thread_index].resize(max_part_degree)
+            thread_tally_slots[thread_index].resize(max_part_degree)
+            lookup_table = thread_lookup_tables[thread_index].data()
+            tally_keys = thread_tally_keys[thread_index].data()
+            tally_weights = thread_tally_weights[thread_index].data()
+            tally_slots = thread_tally_slots[thread_index].data()
+            for part in range(thread_offsets[thread_index],
+                              thread_offsets[thread_index + 1]):
+                num_tallied = 0
+                total_weight = 0
+                for member in range(part_indptr[part], part_indptr[part + 1]):
+                    node = members[member]
+                    for edge in range(indptr[node], indptr[node + 1]):
+                        other_part = labels[indices[edge]]
+                        if other_part == part:
+                            continue
+                        weight = summed_weights[edge]
+                        total_weight = total_weight + weight
+                        umap_tally(lookup_table, lookup_table_size - 1,
+                                   tally_keys, tally_weights, tally_slots,
+                                   num_tallied, other_part, weight)
+                for tally_index in range(num_tallied):
+                    lookup_table[tally_slots[tally_index]] = UINT_MAX
+                    thread_coarse_indices[thread_index].push_back(
+                        tally_keys[tally_index])
+                    thread_coarse_weights[thread_index].push_back(
+                        tally_weights[tally_index])
+                coarse_indptr[part + 1] = num_tallied
+                out_weights[part] = total_weight
+        thread_lookup_tables.clear()
+        thread_tally_keys.clear()
+        thread_tally_weights.clear()
+        thread_tally_slots.clear()
+        if free_summed_weights:
+            summed_weights_buffer.clear()
+            summed_weights_buffer.shrink_to_fit()
 
-    # Concatenate the threads' buffers into the coarse graph, cumsumming its
-    # row lengths
-    thread_num_coarse_edges.resize(level_threads + 1)
-    total = 0
-    for thread_index in range(level_threads):
-        thread_num_coarse_edges[thread_index] = total
-        total += thread_coarse_indices[thread_index].size()
-    num_coarse_edges = max(1, <unsigned> total)
-    coarse_indices = numa_vector[unsigned_](level_threads)
-    coarse_indices.resize(num_coarse_edges)
-    coarse_summed = numa_vector[float](level_threads)
-    coarse_summed.resize(num_coarse_edges)
-    coarse_indptr[0] = 0
-    with nogil, parallel(num_threads=level_threads):
-        thread_index = threadid()
-        total = thread_num_coarse_edges[thread_index]
-        for part in range(thread_offsets[thread_index],
-                          thread_offsets[thread_index + 1]):
-            total = total + coarse_indptr[part + 1]
-            coarse_indptr[part + 1] = total
-        for position in range(thread_coarse_indices[thread_index].size()):
-            edge = thread_num_coarse_edges[thread_index] + <long long> position
-            coarse_indices[edge] = \
-                thread_coarse_indices[thread_index][position]
-            coarse_summed[edge] = thread_coarse_weights[thread_index][position]
-    thread_coarse_indices.clear()
-    thread_coarse_weights.clear()
+        # Concatenate the threads' buffers into the coarse graph, cumsumming
+        # its row lengths
+        thread_num_coarse_edges.resize(level_threads + 1)
+        total = 0
+        for thread_index in range(level_threads):
+            thread_num_coarse_edges[thread_index] = total
+            total += thread_coarse_indices[thread_index].size()
+        num_coarse_edges = max(1, <unsigned> total)
+        coarse_indices = numa_vector[unsigned_](level_threads)
+        coarse_indices.resize(num_coarse_edges)
+        coarse_summed = numa_vector[float](level_threads)
+        coarse_summed.resize(num_coarse_edges)
+        coarse_indptr[0] = 0
+        with parallel(num_threads=level_threads):
+            thread_index = threadid()
+            total = thread_num_coarse_edges[thread_index]
+            for part in range(thread_offsets[thread_index],
+                              thread_offsets[thread_index + 1]):
+                total = total + coarse_indptr[part + 1]
+                coarse_indptr[part + 1] = total
+            for position in range(thread_coarse_indices[thread_index].size()):
+                edge = thread_num_coarse_edges[thread_index] + \
+                    <long long> position
+                coarse_indices[edge] = \
+                    thread_coarse_indices[thread_index][position]
+                coarse_summed[edge] = \
+                    thread_coarse_weights[thread_index][position]
+        thread_coarse_indices.clear()
+        thread_coarse_weights.clear()
 
-    # Calculate the coarse graph's label weights: the fuzzy union of the
-    # transition weights `W_pq / out_p` and `W_pq / out_q` for each edge
-    # between parts `p` and `q` with summed weight `W_pq`. Also calculate the
-    # coarse anchor: the mean of each part's members' anchors. (This is a
-    # separate pass from the one above so that the threads' buffers are freed
-    # before the label weights are allocated, lowering peak memory.)
-    coarse_label_weights = numa_vector[float](level_threads)
-    coarse_label_weights.resize(num_coarse_edges)
-    coarse_anchor = numa_vector[float](level_threads)
-    coarse_anchor.resize(2 * num_parts)
-    with nogil, parallel(num_threads=level_threads):
-        thread_index = threadid()
-        for part in range(thread_offsets[thread_index],
-                          thread_offsets[thread_index + 1]):
-            for edge in range(coarse_indptr[part], coarse_indptr[part + 1]):
-                transition_forward = coarse_summed[edge] / out_weights[part]
-                transition_backward = \
-                    coarse_summed[edge] / out_weights[coarse_indices[edge]]
-                coarse_label_weights[edge] = min(max(
-                    transition_forward + transition_backward -
-                    transition_forward * transition_backward, <float> 0),
-                    <float> 1)
-            sum_x = 0
-            sum_y = 0
-            for member in range(part_indptr[part], part_indptr[part + 1]):
-                sum_x = sum_x + anchor[members[member], 0]
-                sum_y = sum_y + anchor[members[member], 1]
-            coarse_anchor[2 * part] = sum_x / <float> (
-                part_indptr[part + 1] - part_indptr[part])
-            coarse_anchor[2 * part + 1] = sum_y / <float> (
-                part_indptr[part + 1] - part_indptr[part])
+        # Calculate the coarse graph's label weights: the fuzzy union of the
+        # transition weights `W_pq / out_p` and `W_pq / out_q` for each edge
+        # between parts `p` and `q` with summed weight `W_pq`. Also calculate
+        # the coarse anchor: the mean of each part's members' anchors. (This is
+        # a separate pass from the one above so that the threads' buffers are
+        # freed before the label weights are allocated, lowering peak memory.)
+        coarse_label_weights = numa_vector[float](level_threads)
+        coarse_label_weights.resize(num_coarse_edges)
+        coarse_anchor = numa_vector[float](level_threads)
+        coarse_anchor.resize(2 * num_parts)
+        with parallel(num_threads=level_threads):
+            thread_index = threadid()
+            for part in range(thread_offsets[thread_index],
+                              thread_offsets[thread_index + 1]):
+                for edge in range(coarse_indptr[part],
+                                  coarse_indptr[part + 1]):
+                    transition_forward = \
+                        coarse_summed[edge] / out_weights[part]
+                    transition_backward = \
+                        coarse_summed[edge] / out_weights[coarse_indices[edge]]
+                    coarse_label_weights[edge] = min(max(
+                        transition_forward + transition_backward -
+                        transition_forward * transition_backward, <float> 0),
+                        <float> 1)
+                sum_x = 0
+                sum_y = 0
+                for member in range(part_indptr[part], part_indptr[part + 1]):
+                    sum_x = sum_x + anchor[members[member], 0]
+                    sum_y = sum_y + anchor[members[member], 1]
+                coarse_anchor[2 * part] = sum_x / <float> (
+                    part_indptr[part + 1] - part_indptr[part])
+                coarse_anchor[2 * part + 1] = sum_y / <float> (
+                    part_indptr[part + 1] - part_indptr[part])
     PyErr_CheckSignals()
 
     # Recursively initialize the coarse graph, with exponents of the curve
@@ -3311,45 +3325,45 @@ cdef inline void umap_init_level(const long long[::1] indptr,
              <unsigned long long> chunk_size / 2) / chunk_size,
             <unsigned long long> num_chunks)
     thread_offsets[level_threads] = num_chunks
-    with nogil, parallel(num_threads=level_threads):
-        thread_index = threadid()
-        for chunk in range(thread_offsets[thread_index],
-                           thread_offsets[thread_index + 1]):
-            sum_x = 0
-            sum_y = 0
-            anchor_sum_x = 0
-            anchor_sum_y = 0
-            for node in range(chunk * chunk_size,
-                              min((chunk + 1) * chunk_size, num_nodes)):
-                x = 0
-                y = 0
-                total_weight = 0
-                for edge in range(indptr[node], indptr[node + 1]):
-                    # Prefetch the label of the neighbor 8 edges ahead
-                    if edge + 8 < indptr[num_nodes]:
-                        PREFETCH(&labels[indices[edge + 8]])
-                    weight = label_weights[edge]
-                    total_weight = total_weight + weight
-                    part = labels[indices[edge]]
-                    x = x + weight * coarse_positions[part, 0]
-                    y = y + weight * coarse_positions[part, 1]
-                if total_weight > <float> 0:
-                    x = x / total_weight
-                    y = y / total_weight
-                part = labels[node]
-                x = <float> 0.5 * (x + coarse_positions[part, 0])
-                y = <float> 0.5 * (y + coarse_positions[part, 1])
-                result[node, 0] = x
-                result[node, 1] = y
-                sum_x = sum_x + x
-                sum_y = sum_y + y
-                anchor_sum_x = anchor_sum_x + anchor[node, 0]
-                anchor_sum_y = anchor_sum_y + anchor[node, 1]
-            chunk_sums[4 * chunk] = sum_x
-            chunk_sums[4 * chunk + 1] = sum_y
-            chunk_sums[4 * chunk + 2] = anchor_sum_x
-            chunk_sums[4 * chunk + 3] = anchor_sum_y
     with nogil:
+        with parallel(num_threads=level_threads):
+            thread_index = threadid()
+            for chunk in range(thread_offsets[thread_index],
+                               thread_offsets[thread_index + 1]):
+                sum_x = 0
+                sum_y = 0
+                anchor_sum_x = 0
+                anchor_sum_y = 0
+                for node in range(chunk * chunk_size,
+                                  min((chunk + 1) * chunk_size, num_nodes)):
+                    x = 0
+                    y = 0
+                    total_weight = 0
+                    for edge in range(indptr[node], indptr[node + 1]):
+                        # Prefetch the label of the neighbor 8 edges ahead
+                        if edge + 8 < indptr[num_nodes]:
+                            PREFETCH(&labels[indices[edge + 8]])
+                        weight = label_weights[edge]
+                        total_weight = total_weight + weight
+                        part = labels[indices[edge]]
+                        x = x + weight * coarse_positions[part, 0]
+                        y = y + weight * coarse_positions[part, 1]
+                    if total_weight > <float> 0:
+                        x = x / total_weight
+                        y = y / total_weight
+                    part = labels[node]
+                    x = <float> 0.5 * (x + coarse_positions[part, 0])
+                    y = <float> 0.5 * (y + coarse_positions[part, 1])
+                    result[node, 0] = x
+                    result[node, 1] = y
+                    sum_x = sum_x + x
+                    sum_y = sum_y + y
+                    anchor_sum_x = anchor_sum_x + anchor[node, 0]
+                    anchor_sum_y = anchor_sum_y + anchor[node, 1]
+                chunk_sums[4 * chunk] = sum_x
+                chunk_sums[4 * chunk + 1] = sum_y
+                chunk_sums[4 * chunk + 2] = anchor_sum_x
+                chunk_sums[4 * chunk + 3] = anchor_sum_y
         mean_x = 0
         mean_y = 0
         anchor_mean_x = 0
