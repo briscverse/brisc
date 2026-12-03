@@ -18353,10 +18353,14 @@ class SingleCell:
                 neighbors = parallel_subset_2d(neighbors, indices, num_threads)
                 distances = parallel_subset_2d(distances, indices, num_threads)
 
-        # Check that `PCs` and `distances` contain no NaN or infinite values
-        has_non_finite, non_finite_value = check_finite(PCs, num_threads)
+        # Check that the first two PCs (the only ones UMAP uses) and
+        # `distances` contain no NaN or infinite values
+        has_non_finite, non_finite_value = \
+            check_finite(PCs, num_threads, num_cols=2)
         if has_non_finite:
-            error_message = f'obsm[{PC_key!r}] contains {non_finite_value!r}'
+            error_message = (
+                f'the first two columns of obsm[{PC_key!r}] contain '
+                f'{non_finite_value!r}')
             if np.isnan(non_finite_value):
                 error_message += (
                     f'; if you computed {PC_key!r} with pca() using a '
