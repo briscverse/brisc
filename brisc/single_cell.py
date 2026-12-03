@@ -18324,20 +18324,6 @@ class SingleCell:
                 neighbors = parallel_subset_2d(neighbors, indices, num_threads)
                 distances = parallel_subset_2d(distances, indices, num_threads)
 
-        # Check that `PCs` and `distances` contain no NaN or infinite values
-        if not np.isfinite(PCs).all():
-            error_message = (
-                f'obsm[{PC_key!r}] contains NaN or infinite values; if you '
-                f'computed {PC_key!r} with pca() using a QC_column, make sure '
-                f'to pass the same QC_column to umap()')
-            raise ValueError(error_message)
-        if not np.isfinite(distances).all():
-            error_message = (
-                f'obsm[{distances_key!r}] contains NaN or infinite values; if '
-                f'you computed {distances_key!r} with neighbors() using a '
-                f'QC_column, make sure to pass the same QC_column to umap()')
-            raise ValueError(error_message)
-
         # Check that there are at least 2 cells
         num_cells = len(PCs)
         if num_cells < 2:

@@ -6,10 +6,9 @@ from libc.float cimport FLT_MAX
 from libc.limits cimport UINT_MAX
 from libc.math cimport M_PI
 from libc.string cimport memcpy
-from libcpp.algorithm cimport nth_element, sort
+from libcpp.algorithm cimport sort
 from libcpp.cmath cimport atan2, cos, exp, log, log2, log10, pow, sin, sqrt, \
     tanh
-from libcpp.utility cimport pair
 from libcpp.vector cimport vector
 from .cyutils cimport PREFETCH, atomic_or, get_thread_offsets, long_long_, \
     max_heap_replace_top, max_heap_sort, numa_vector, rand, randint, \
@@ -2689,20 +2688,23 @@ cdef inline void umap_layout(float[::1] embedding,
                 old_positions[2 * cell + 1] = new_positions[2 * cell + 1]
 
 
-cdef inline float umap_select(const float[:, ::1] positions,
-                              const unsigned dimension,
-                              unsigned long long k,
-                              unsigned long long[::1] histograms,
-                              const unsigned num_threads) noexcept nogil:
-    # Return the `k`th smallest value in column `dimension` of `positions`, via
-    # an exact parallel radix select on the values' bits, mapped to unsigned
-    # integers with the same order (by flipping the sign bit of non-negative
-    # values and all bits of negative values). Each pass histograms the next
-    # (at most) 11 bits of the values whose earlier bits match those of the
-    # `k`th smallest value so far: bits 22-31, then 11-21, then 0-10.
+cdef inline (float, unsigned long long) umap_select(
+        const float* values,
+        const unsigned long long stride,
+        const unsigned num_values,
+        unsigned long long k,
+        unsigned long long[::1] histograms,
+        const unsigned num_threads) noexcept nogil:
+    # Return the `k`th smallest value in `values[::stride]` (and its 0-indexed
+    # rank among ties), via an exact parallel radix select on the values' bits,
+    # mapped to unsigned integers with the same order (by flipping the sign bit
+    # of non-negative values and all bits of negative values). Each pass
+    # histograms the next (at most) 11 bits of the values whose earlier bits
+    # match those of the `k`th smallest value so far: bits 22-31, then 11-21,
+    # then 0-10.
 
     cdef unsigned row, key, digit, other_thread, thread_index, start, end, \
-        radix_pass, shift, prefix = 0, num_rows = positions.shape[0]
+        radix_pass, shift, prefix = 0
     cdef unsigned long long count
     cdef unsigned long long* histogram
     cdef float value
@@ -2714,14 +2716,14 @@ cdef inline float umap_select(const float[:, ::1] positions,
             histogram = &histograms[<unsigned long long> thread_index * 2048]
             for digit in range(2048):
                 histogram[digit] = 0
-            start = <unsigned> (<unsigned long long> thread_index * num_rows /
-                                num_threads)
+            start = <unsigned> (<unsigned long long> thread_index *
+                                num_values / num_threads)
             end = <unsigned> (<unsigned long long> (thread_index + 1) *
-                              num_rows / num_threads)
+                              num_values / num_threads)
             for row in range(start, end):
                 # (Assigned first so Cython makes it thread-private)
                 key = 0
-                memcpy(&key, &positions[row, dimension], sizeof(unsigned))
+                memcpy(&key, &values[row * stride], sizeof(unsigned))
                 key = key ^ ((<unsigned> 0 - (key >> 31)) | 0x80000000u)
                 if radix_pass == 0 or \
                         key >> (shift + 11) == prefix >> (shift + 11):
@@ -2737,7 +2739,7 @@ cdef inline float umap_select(const float[:, ::1] positions,
         prefix |= digit << shift
     prefix ^= ((prefix >> 31) - 1) | 0x80000000u
     memcpy(&value, &prefix, sizeof(float))
-    return value
+    return value, k
 
 
 cdef inline (float, float) umap_robust_spreads(
@@ -2759,12 +2761,13 @@ cdef inline (float, float) umap_robust_spreads(
                 5 if percentile == 0 else 95)
             low = numerator / 100
             fraction = (numerator % 100) / <float> 100
-            quantile = umap_select(positions, dimension, low, histograms,
-                                   num_threads)
+            quantile = umap_select(
+                &positions[0, dimension], 2, num_rows, low, histograms,
+                num_threads)[0]
             if fraction > <float> 0:
                 quantile += fraction * (umap_select(
-                    positions, dimension, low + 1, histograms, num_threads) -
-                    quantile)
+                    &positions[0, dimension], 2, num_rows, low + 1, histograms,
+                    num_threads)[0] - quantile)
             quantiles[percentile] = quantile
         spreads[dimension] = quantiles[1] - quantiles[0]
         if spreads[dimension] == <float> 0:
@@ -2847,24 +2850,23 @@ cdef inline void umap_init_level(const long long[::1] indptr,
     cdef unsigned node, other_node, neighbor, part, other_part, tally_index, \
         label, best_label, num_tallied, chunk, num_unlabeled, \
         previous_unlabeled, iteration, num_coarse_edges, thread_index, start, \
-        end, num_hubs, num_visited, visited_index, visited_slot, \
-        min_visited, window, level_threads, lookup_table_size, num_chunks, \
-        num_nodes = anchor.shape[0], max_degree = 0
+        end, num_hubs, num_ties, skip, num_visited, visited_index, \
+        visited_slot, min_visited, window, level_threads, lookup_table_size, \
+        num_chunks, num_nodes = anchor.shape[0], max_degree = 0
     cdef long long edge, member, total, max_part_degree
-    cdef unsigned long long position, state, \
+    cdef unsigned long long position, state, tie_rank, \
         level_seed = seed + (<unsigned long long> depth << 40)
     cdef bint found, use_share = depth > 1
-    cdef float weight, total_weight, max_vote, sum_x, sum_y, mean_x, \
-        mean_y, anchor_sum_x, anchor_sum_y, anchor_mean_x, anchor_mean_y, \
-        spread_x, spread_y, scale, transition_forward, transition_backward, \
-        c00, c01, c10, c11, angle, cos_angle, sin_angle, x, y
-    cdef pair[float, unsigned] threshold
+    cdef float weight, total_weight, threshold_weight, max_vote, sum_x, \
+        sum_y, mean_x, mean_y, anchor_sum_x, anchor_sum_y, anchor_mean_x, \
+        anchor_mean_y, spread_x, spread_y, scale, transition_forward, \
+        transition_backward, c00, c01, c10, c11, angle, cos_angle, sin_angle, \
+        x, y
     cdef unsigned* lookup_table
     cdef unsigned* tally_keys
     cdef unsigned* tally_slots
     cdef float* tally_weights
     cdef vector[vector[unsigned]] thread_stacks
-    cdef uninitialized_vector[pair[float, unsigned]] keys
     cdef uninitialized_vector[float] chunk_sums
     cdef uninitialized_vector[long long] thread_num_coarse_edges
     cdef uninitialized_vector[unsigned long long] histograms_buffer
@@ -2894,10 +2896,10 @@ cdef inline void umap_init_level(const long long[::1] indptr,
     level_threads = min(
         num_threads,
         max(<unsigned> 1, <unsigned> (indices.shape[0] / 65536)))
+    histograms_buffer.resize(<unsigned long long> level_threads * 2048)
+    histograms = <unsigned long long[:level_threads * 2048]> \
+        histograms_buffer.data()
     if num_nodes <= 1024:
-        histograms_buffer.resize(<unsigned long long> level_threads * 2048)
-        histograms = <unsigned long long[:level_threads * 2048]> \
-            histograms_buffer.data()
         with nogil:
             mean_x, mean_y = umap_mean(anchor, chunk_size, level_threads)
             spread_x, spread_y = umap_robust_spreads(anchor, histograms,
@@ -2914,45 +2916,39 @@ cdef inline void umap_init_level(const long long[::1] indptr,
     get_thread_offsets(indptr, thread_offsets.data(), level_threads)
 
     # Select the `num_parts` nodes with the highest weighted degree as hubs,
-    # breaking ties by index: partially sort (weighted degree, index) pairs to
-    # find the `num_parts`th largest, `threshold`
+    # breaking ties by index: find the `num_parts`th largest weighted degree
+    # via parallel radix select, then mark nodes above the threshold (`0`) and
+    # tied at it (`1`), skipping the first `tie_rank` ties when numbering hubs
+    # in ascending order of index
     weighted_degrees_buffer = numa_vector[float](level_threads)
     weighted_degrees_buffer.resize(num_nodes)
     weighted_degrees = <float[:num_nodes]> weighted_degrees_buffer.data()
-    keys.resize(num_nodes)
-    thread_max_degrees.resize(level_threads * 16)
-    with nogil, parallel(num_threads=level_threads):
-        thread_index = threadid()
-        max_degree = 0
-        for node in range(thread_offsets[thread_index],
-                          thread_offsets[thread_index + 1]):
-            total_weight = 0
-            for edge in range(indptr[node], indptr[node + 1]):
-                total_weight = total_weight + label_weights[edge]
-            weighted_degrees[node] = total_weight
-            keys[node].first = total_weight
-            keys[node].second = node
-            max_degree = \
-                max(max_degree, <unsigned> (indptr[node + 1] - indptr[node]))
-        thread_max_degrees[thread_index * 16] = max_degree
-    max_degree = 0
-    for thread_index in range(level_threads):
-        max_degree = max(max_degree, thread_max_degrees[thread_index * 16])
-    nth_element(keys.data(), keys.data() + (num_nodes - num_parts),
-                keys.data() + num_nodes)
-    threshold = keys[num_nodes - num_parts]
-    keys.clear()
-    keys.shrink_to_fit()
-
-    # Give each hub its own label, in ascending order of index, and leave other
-    # nodes unlabeled (`UINT_MAX`): mark hubs with 0 and count each thread's
-    # hubs, then number each thread's hubs starting after the previous threads'
-    # hubs
     labels_buffer = numa_vector[unsigned_](level_threads)
     labels_buffer.resize(num_nodes)
     labels = <unsigned[:num_nodes]> labels_buffer.data()
+    thread_max_degrees.resize(level_threads * 16)
     thread_num_hubs.resize(level_threads * 16)
     with nogil:
+        with parallel(num_threads=level_threads):
+            thread_index = threadid()
+            max_degree = 0
+            for node in range(thread_offsets[thread_index],
+                              thread_offsets[thread_index + 1]):
+                total_weight = 0
+                for edge in range(indptr[node], indptr[node + 1]):
+                    total_weight = total_weight + label_weights[edge]
+                weighted_degrees[node] = total_weight
+                max_degree = max(
+                    max_degree, <unsigned> (indptr[node + 1] - indptr[node]))
+            thread_max_degrees[thread_index * 16] = max_degree
+        max_degree = 0
+        for thread_index in range(level_threads):
+            max_degree = max(max_degree, thread_max_degrees[thread_index * 16])
+        threshold_weight, tie_rank = umap_select(
+            &weighted_degrees[0], 1, num_nodes, num_nodes - num_parts,
+            histograms, level_threads)
+        histograms_buffer.clear()
+        histograms_buffer.shrink_to_fit()
         with parallel(num_threads=level_threads):
             thread_index = threadid()
             start = <unsigned> (<unsigned long long> thread_index * num_nodes /
@@ -2960,20 +2956,27 @@ cdef inline void umap_init_level(const long long[::1] indptr,
             end = <unsigned> (<unsigned long long> (thread_index + 1) *
                               num_nodes / level_threads)
             num_hubs = 0
+            num_ties = 0
             for node in range(start, end):
-                if weighted_degrees[node] > threshold.first or (
-                        weighted_degrees[node] == threshold.first and
-                        node >= threshold.second):
+                if weighted_degrees[node] > threshold_weight:
                     labels[node] = 0
                     num_hubs = num_hubs + 1
+                elif weighted_degrees[node] == threshold_weight:
+                    labels[node] = 1
+                    num_ties = num_ties + 1
                 else:
                     labels[node] = UINT_MAX
             thread_num_hubs[thread_index * 16] = num_hubs
+            thread_num_hubs[thread_index * 16 + 1] = num_ties
         num_hubs = 0
         for thread_index in range(level_threads):
             label = thread_num_hubs[thread_index * 16]
+            num_ties = thread_num_hubs[thread_index * 16 + 1]
+            skip = <unsigned> min(tie_rank, <unsigned long long> num_ties)
+            tie_rank -= skip
             thread_num_hubs[thread_index * 16] = num_hubs
-            num_hubs += label
+            thread_num_hubs[thread_index * 16 + 1] = skip
+            num_hubs += label + (num_ties - skip)
         with parallel(num_threads=level_threads):
             thread_index = threadid()
             start = <unsigned> (<unsigned long long> thread_index * num_nodes /
@@ -2981,10 +2984,14 @@ cdef inline void umap_init_level(const long long[::1] indptr,
             end = <unsigned> (<unsigned long long> (thread_index + 1) *
                               num_nodes / level_threads)
             label = thread_num_hubs[thread_index * 16]
+            skip = thread_num_hubs[thread_index * 16 + 1]
             for node in range(start, end):
-                if labels[node] == 0:
+                if labels[node] == 0 or (labels[node] == 1 and skip == 0):
                     labels[node] = label
                     label = label + 1
+                elif labels[node] == 1:
+                    labels[node] = UINT_MAX
+                    skip = skip - 1
         weighted_degrees_buffer.clear()
         weighted_degrees_buffer.shrink_to_fit()
 
