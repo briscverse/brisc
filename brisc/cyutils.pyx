@@ -12,8 +12,8 @@ from libcpp.algorithm cimport sort
 from libcpp.vector cimport vector
 from signal import set_wakeup_fd
 from socket import socketpair
-from .cyutils cimport bit_width, check_sigint, get_thread_offset, integer, \
-    numa_allocate, numa_free, numa_vector, numeric, signed_integer, \
+from .cyutils cimport atomic_or, bit_width, check_sigint, get_thread_offset, \
+    integer, numa_allocate, numa_free, numa_vector, numeric, signed_integer, \
     uninitialized_vector
 
 
@@ -97,6 +97,60 @@ def bin_count(const integer[::1] arr,
             counts_pointer = thread_counts[thread_index].data()
             for i in range(num_bins):
                 counts[i] += counts_pointer[i]
+
+
+def check_finite(const float[:, ::1] array,
+                 unsigned num_threads):
+    # Check finiteness for a 2D float32 array with bit-level checks that
+    # `-Ofast` and `-ffinite-math-only` can't optimize away
+    cdef unsigned row, col, bits, max_abs, thread_index, start, end, \
+        num_rows = array.shape[0], num_cols = array.shape[1]
+    cdef bint has_nan = False, has_pos_inf = False, has_neg_inf = False, \
+        thread_nan, thread_pos_inf, thread_neg_inf
+
+    num_threads = min(num_threads, num_rows)
+    with nogil, parallel(num_threads=num_threads):
+        thread_index = threadid()
+        start = <unsigned> (<unsigned long long> thread_index * num_rows /
+                            num_threads)
+        end = <unsigned> (<unsigned long long> (thread_index + 1) * num_rows /
+                          num_threads)
+
+        # Single branchless pass over the thread's slice: in IEEE-754 float32,
+        # clearing the sign bit gives `< 0x7f800000` for every finite value,
+        # `== 0x7f800000` for `±inf`, and `> 0x7f800000` for any `NaN`
+        max_abs = 0
+        for row in range(start, end):
+            for col in range(num_cols):
+                # (Assigned first so Cython makes it thread-private)
+                bits = 0
+                memcpy(&bits, &array[row, col], sizeof(unsigned))
+                max_abs = max(max_abs, bits & 0x7fffffffu)
+
+        # Cold path: only rescan this thread's slice to distinguish `NaN`,
+        # `+inf`, and `-inf` if a non-finite value was seen
+        if max_abs >= 0x7f800000u:
+            thread_nan = thread_pos_inf = thread_neg_inf = False
+            for row in range(start, end):
+                for col in range(num_cols):
+                    bits = 0
+                    memcpy(&bits, &array[row, col], sizeof(unsigned))
+                    thread_nan = thread_nan | \
+                        ((bits & 0x7fffffffu) > 0x7f800000u)
+                    thread_pos_inf = thread_pos_inf | (bits == 0x7f800000u)
+                    thread_neg_inf = thread_neg_inf | (bits == 0xff800000u)
+            atomic_or(has_nan, thread_nan)
+            atomic_or(has_pos_inf, thread_pos_inf)
+            atomic_or(has_neg_inf, thread_neg_inf)
+
+    if has_nan:
+        return True, np.nan
+    elif has_pos_inf:
+        return True, np.inf
+    elif has_neg_inf:
+        return True, -np.inf
+    else:
+        return False, 0
 
 
 def concatenate_dense(list arrays, unsigned num_threads):

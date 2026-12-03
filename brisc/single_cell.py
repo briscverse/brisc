@@ -32,6 +32,7 @@ from .utils import array_equal, cast_to_Enum, check_bounds, check_dtype, \
     INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
 from .validated_dict import Obsm, Obsp, Uns, Varm, Varp
 import_cython({
+    'cyutils': 'check_finite',
     'doublets': ('call_doublets', 'compute_cxds', 'compute_obs', 'compute_S',
                  'get_hvgs', 'get_simulated_doublets_max_nnz',
                  'simulate_doublets'),
@@ -13000,11 +13001,14 @@ class SingleCell:
                 PCs = parallel_subset_2d(PCs, indices, num_threads)
 
         # Check that `PCs` contains no NaN or infinite values
-        if not np.isfinite(PCs).all():
-            error_message = (
-                f'obsm[{PC_key!r}] contains NaN or infinite values; if you '
-                f'computed {PC_key!r} with pca() using a QC_column, make sure '
-                f'to pass the same QC_column to neighbors()')
+        has_non_finite, non_finite_value = check_finite(PCs, num_threads)
+        if has_non_finite:
+            error_message = f'obsm[{PC_key!r}] contains {non_finite_value!r}'
+            if np.isnan(non_finite_value):
+                error_message += (
+                    f'; if you computed {PC_key!r} with pca() using a '
+                    f'QC_column, make sure to pass the same QC_column to '
+                    f'neighbors()')
             raise ValueError(error_message)
 
         # Check that there are at least two cells
@@ -14268,11 +14272,15 @@ class SingleCell:
             batch_labels = concatenate(batch_labels, num_threads=num_threads)
             num_batches = batch_index
         PCs = concatenate(all_PCs, num_threads=num_threads)
-        if not np.isfinite(PCs).all():
-            error_message = (
-                f'obsm[{PC_key!r}] contains NaN or infinite values{suffix}; '
-                f'if you computed {PC_key!r} with pca() using a QC_column, '
-                f'make sure to pass the same QC_column to harmonize()')
+        has_non_finite, non_finite_value = check_finite(PCs, num_threads)
+        if has_non_finite:
+            error_message = \
+                f'obsm[{PC_key!r}] contains {non_finite_value!r}{suffix}'
+            if np.isnan(non_finite_value):
+                error_message += (
+                    f'; if you computed {PC_key!r} with pca() using a '
+                    f'QC_column, make sure to pass the same QC_column to '
+                    f'harmonize()')
             raise ValueError(error_message)
         num_cells, num_PCs = PCs.shape
 
@@ -14884,19 +14892,27 @@ class SingleCell:
                 indices = np.flatnonzero(other_QC_column.to_numpy())
                 other_Harmony_embeddings = parallel_subset_2d(
                     other_Harmony_embeddings, indices, num_threads)
-        if not np.isfinite(self_Harmony_embeddings).all():
-            error_message = (
-                f'obsm[{Harmony_key!r}] contains NaN or infinite values; if '
-                f'you computed {Harmony_key!r} with harmonize() using a '
-                f'QC_column, make sure to pass the same QC_column to '
-                f'label_transfer_from()')
+        has_non_finite, non_finite_value = \
+            check_finite(self_Harmony_embeddings, num_threads)
+        if has_non_finite:
+            error_message = \
+                f'obsm[{Harmony_key!r}] contains {non_finite_value!r}'
+            if np.isnan(non_finite_value):
+                error_message += (
+                    f'; if you computed {Harmony_key!r} with harmonize() '
+                    f'using a QC_column, make sure to pass the same '
+                    f'QC_column to label_transfer_from()')
             raise ValueError(error_message)
-        if not np.isfinite(other_Harmony_embeddings).all():
-            error_message = (
-                f'other.obsm[{Harmony_key!r}] contains NaN or infinite '
-                f'values; if you computed {Harmony_key!r} with harmonize() '
-                f'using a QC_column, make sure to pass the same '
-                f'other_QC_column to label_transfer_from()')
+        has_non_finite, non_finite_value = \
+            check_finite(other_Harmony_embeddings, num_threads)
+        if has_non_finite:
+            error_message = \
+                f'other.obsm[{Harmony_key!r}] contains {non_finite_value!r}'
+            if np.isnan(non_finite_value):
+                error_message += (
+                    f'; if you computed {Harmony_key!r} with harmonize() '
+                    f'using a QC_column, make sure to pass the same '
+                    f'other_QC_column to label_transfer_from()')
             raise ValueError(error_message)
 
         # Get the number of cells in `self` and `other`
@@ -17579,17 +17595,24 @@ class SingleCell:
             raise ValueError(error_message)
 
         # Check that `PCs` and `distances` contain no NaN or infinite values
-        if not np.isfinite(PCs).all():
-            error_message = (
-                f'obsm[{PC_key!r}] contains NaN or infinite values; if you '
-                f'computed {PC_key!r} with pca() using a QC_column, make sure '
-                f'to pass the same QC_column to pacmap()')
+        has_non_finite, non_finite_value = check_finite(PCs, num_threads)
+        if has_non_finite:
+            error_message = f'obsm[{PC_key!r}] contains {non_finite_value!r}'
+            if np.isnan(non_finite_value):
+                error_message += (
+                    f'; if you computed {PC_key!r} with pca() using a '
+                    f'QC_column, make sure to pass the same QC_column to '
+                    f'pacmap()')
             raise ValueError(error_message)
-        if not np.isfinite(distances).all():
-            error_message = (
-                f'obsm[{distances_key!r}] contains NaN or infinite values; if '
-                f'you computed {distances_key!r} with neighbors() using a '
-                f'QC_column, make sure to pass the same QC_column to pacmap()')
+        has_non_finite, non_finite_value = check_finite(distances, num_threads)
+        if has_non_finite:
+            error_message = \
+                f'obsm[{distances_key!r}] contains {non_finite_value!r}'
+            if np.isnan(non_finite_value):
+                error_message += (
+                    f'; if you computed {distances_key!r} with neighbors() '
+                    f'using a QC_column, make sure to pass the same QC_column '
+                    f'to pacmap()')
             raise ValueError(error_message)
 
         # Run PaCMAP
@@ -18008,18 +18031,24 @@ class SingleCell:
             raise ValueError(error_message)
 
         # Check that `PCs` and `distances` contain no NaN or infinite values
-        if not np.isfinite(PCs).all():
-            error_message = (
-                f'obsm[{PC_key!r}] contains NaN or infinite values; if you '
-                f'computed {PC_key!r} with pca() using a QC_column, make sure '
-                f'to pass the same QC_column to localmap()')
+        has_non_finite, non_finite_value = check_finite(PCs, num_threads)
+        if has_non_finite:
+            error_message = f'obsm[{PC_key!r}] contains {non_finite_value!r}'
+            if np.isnan(non_finite_value):
+                error_message += (
+                    f'; if you computed {PC_key!r} with pca() using a '
+                    f'QC_column, make sure to pass the same QC_column to '
+                    f'localmap()')
             raise ValueError(error_message)
-        if not np.isfinite(distances).all():
-            error_message = (
-                f'obsm[{distances_key!r}] contains NaN or infinite values; if '
-                f'you computed {distances_key!r} with neighbors() using a '
-                f'QC_column, make sure to pass the same QC_column to '
-                f'localmap()')
+        has_non_finite, non_finite_value = check_finite(distances, num_threads)
+        if has_non_finite:
+            error_message = \
+                f'obsm[{distances_key!r}] contains {non_finite_value!r}'
+            if np.isnan(non_finite_value):
+                error_message += (
+                    f'; if you computed {distances_key!r} with neighbors() '
+                    f'using a QC_column, make sure to pass the same QC_column '
+                    f'to localmap()')
             raise ValueError(error_message)
 
         # Run LocalMAP
@@ -18323,6 +18352,27 @@ class SingleCell:
                 indices = np.flatnonzero(QC_column_NumPy)
                 neighbors = parallel_subset_2d(neighbors, indices, num_threads)
                 distances = parallel_subset_2d(distances, indices, num_threads)
+
+        # Check that `PCs` and `distances` contain no NaN or infinite values
+        has_non_finite, non_finite_value = check_finite(PCs, num_threads)
+        if has_non_finite:
+            error_message = f'obsm[{PC_key!r}] contains {non_finite_value!r}'
+            if np.isnan(non_finite_value):
+                error_message += (
+                    f'; if you computed {PC_key!r} with pca() using a '
+                    f'QC_column, make sure to pass the same QC_column to '
+                    f'umap()')
+            raise ValueError(error_message)
+        has_non_finite, non_finite_value = check_finite(distances, num_threads)
+        if has_non_finite:
+            error_message = \
+                f'obsm[{distances_key!r}] contains {non_finite_value!r}'
+            if np.isnan(non_finite_value):
+                error_message += (
+                    f'; if you computed {distances_key!r} with neighbors() '
+                    f'using a QC_column, make sure to pass the same QC_column '
+                    f'to umap()')
+            raise ValueError(error_message)
 
         # Check that there are at least 2 cells
         num_cells = len(PCs)
