@@ -36,7 +36,7 @@ import_cython({
     'doublets': ('call_doublets', 'compute_cxds', 'compute_obs', 'compute_S',
                  'get_hvgs', 'get_simulated_doublets_max_nnz',
                  'simulate_doublets'),
-    'embed': ('localmap', 'pacmap', 'umap'),
+    'embed': ('localmap', 'pacmap', 'umap', 'umap_curve_fit'),
     'harmonize': ('label_transfer', 'harmony', 'normalize_rows'),
     'hdf5': 'read_all_datasets',
     'hvg': ('clipped_sum_csc', 'clipped_sum_csr', 'gene_mean_and_variance_csc',
@@ -18389,14 +18389,7 @@ class SingleCell:
         # If `a` and `b` are `None`, select them based on `spread` and
         # `min_dist`
         if a is None and b is None:
-            from scipy.optimize import curve_fit
-            xv = np.linspace(0, spread * 3, 300)
-            yv = np.zeros(xv.shape)
-            yv[xv < min_dist] = 1
-            yv[xv >= min_dist] = \
-                np.exp(-(xv[xv >= min_dist] - min_dist) / spread)
-            a, b = curve_fit(
-                lambda x, a, b: 1.0 / (1.0 + a * x ** (2 * b)), xv, yv)[0]
+            a, b = umap_curve_fit(spread, min_dist)
 
         # Run UMAP. Like umap-learn, prune graph edges based on the number of
         # iterations, or on the number of cells if there are 10 or fewer
