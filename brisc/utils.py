@@ -252,10 +252,12 @@ def check_bounds(variable: Any,
     Args:
         variable: the variable to be checked
         variable_name: the name of the variable, used in the error message
-        lower_bound: the smallest allowed value for variable, or None to have
-                     no lower bound
-        upper_bound: the largest allowed value for variable, or None to have no
-                     upper bound
+        lower_bound: the smallest allowed value for variable, or None to only
+                     require variable to be at least INT32_MIN (for integers)
+                     or -FLT_MAX (for floats)
+        upper_bound: the largest allowed value for variable, or None to only
+                     require variable to be at most UINT32_MAX (for integers)
+                     or FLT_MAX (for floats)
         left_open: if True, require variable to be strictly greater than
                    lower_bound, rather than >= lower_bound; has no effect if
                    lower_bound is None
@@ -266,12 +268,30 @@ def check_bounds(variable: Any,
     if variable != variable:
         error_message = f'{variable_name} cannot be NaN'
         raise ValueError(error_message)
-    if upper_bound is None and isinstance(variable, (int, np.integer)) and \
-            variable > 4_294_967_295:
-        error_message = (
-            f'{variable_name} is {variable:,}, but must be ≤ 4,294,967,295 '
-            f'(UINT32_MAX)')
-        raise ValueError(error_message)
+    if isinstance(variable, (int, np.integer)):
+        if lower_bound is None and variable < -2_147_483_648:
+            error_message = (
+                f'{variable_name} is {variable:,}, but must be ≥ '
+                f'-2,147,483,648 (INT32_MIN)')
+            raise ValueError(error_message)
+        if upper_bound is None and variable > 4_294_967_295:
+            error_message = (
+                f'{variable_name} is {variable:,}, but must be ≤ '
+                f'4,294,967,295 (UINT32_MAX)')
+            raise ValueError(error_message)
+    else:
+        if lower_bound is None and \
+                variable < -340282346638528859811704183484516925440:
+            error_message = (
+                f'{variable_name} is {variable}, but must be ≥ -FLT_MAX '
+                f'(~-3.4 × 10^38)')
+            raise ValueError(error_message)
+        if upper_bound is None and \
+                variable > 340282346638528859811704183484516925440:
+            error_message = (
+                f'{variable_name} is {variable}, but must be ≤ FLT_MAX '
+                f'(~3.4 × 10^38)')
+            raise ValueError(error_message)
     if lower_bound is not None and (variable <= lower_bound if left_open
                                     else variable < lower_bound) or \
             upper_bound is not None and (variable >= upper_bound if right_open
