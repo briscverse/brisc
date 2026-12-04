@@ -3427,6 +3427,45 @@ cdef inline void umap_init_level(const long long[::1] indptr,
             result[node, 1] = y * cos_angle - x * sin_angle
 
 
+def umap_curve_fit(const double spread, const double min_dist):
+    # Fit UMAP's `a` and `b` like umap-learn, using Gauss-Newton in
+    # `(log(a), 2 * b)` coordinates at `spread = 1` (skipping `x = 0`, where
+    # curve and target are both 1) and rescaling `a` at the end
+    cdef unsigned i, iteration
+    cdef double x, alpha = 0, beta = 2, \
+        relative_min_dist = min_dist / spread, curve, d_alpha, weight, \
+        gradient, h_aa, h_ab, h_bb, g_a, g_b, determinant, step_alpha, \
+        step_beta
+    cdef double log_x[300]
+    cdef double y[300]
+
+    for i in range(1, 300):
+        x = i * (<double> 3 / 299)
+        log_x[i] = log(x)
+        y[i] = 1 if x < relative_min_dist else exp(relative_min_dist - x)
+    for iteration in range(100):
+        h_aa = h_ab = h_bb = g_a = g_b = 0
+        for i in range(1, 300):
+            curve = 1 / (1 + exp(alpha + beta * log_x[i]))
+            d_alpha = curve * (curve - 1)
+            weight = d_alpha * d_alpha
+            gradient = d_alpha * (curve - y[i])
+            h_aa += weight
+            h_ab += weight * log_x[i]
+            h_bb += weight * log_x[i] * log_x[i]
+            g_a += gradient
+            g_b += gradient * log_x[i]
+        determinant = h_aa * h_bb - h_ab * h_ab
+        step_alpha = (h_ab * g_b - h_bb * g_a) / determinant
+        step_beta = (h_ab * g_a - h_aa * g_b) / determinant
+        alpha += step_alpha
+        beta += step_beta
+        if abs(step_alpha) <= 1e-15 * (1 + abs(alpha)) and \
+                abs(step_beta) <= 1e-15 * (1 + abs(beta)):
+            break
+    return exp(alpha) * pow(spread, -beta), beta / 2
+
+
 def umap(float[:, ::1] embedding,
          float[:, ::1] embedding_buffer,
          const float[:, ::1] PCs,
