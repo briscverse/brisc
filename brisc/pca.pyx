@@ -10,19 +10,33 @@ from .cyutils cimport get_thread_offsets, norm, numa_vector, random_normal, \
     sgemm, sgemv, signed_integer, srand, uninitialized_vector
 
 
+cdef inline float clip_and_shift(const float value,
+                                 const float lower_bound,
+                                 const float upper_bound) noexcept nogil:
+    # Clip `value` to `[lower_bound, upper_bound]`, then subtract the value
+    # that 0 would get clipped to so that 0s stay 0
+
+    return min(max(value, lower_bound), upper_bound) - \
+        max(<float> 0, lower_bound)
+
+
 cdef inline void inv_stddev_csr(const float[::1] data,
                                 const signed_integer[::1] indices,
                                 const unsigned long long num_cells,
                                 const unsigned num_genes,
                                 float clip_val,
-                                float[::1] inv_stddev):
+                                const float max_value,
+                                float[::1] inv_stddev,
+                                float[::1] lower_bounds,
+                                float[::1] upper_bounds):
     # Compute `1 / X.std(axis=0)` where `X` is CSR, zeroing out genes whose
-    # standard deviation is below `clip_val`. Only used when `num_threads=1`
-    # and `match_parallel=False`.
+    # standard deviation is below `clip_val`, and each gene's clipping bounds,
+    # `mean ± max_value * stddev`. Only used when `num_threads=1` and
+    # `match_parallel=False`.
 
     cdef unsigned long long num_elements, i
     cdef unsigned gene
-    cdef float stddev
+    cdef float stddev, mean
     cdef double value, variance, \
         inv_num_pairs_of_cells = 1.0 / (num_cells * (num_cells - 1))
     cdef vector[double] sum_buffer, sum_of_squares_buffer
@@ -40,85 +54,166 @@ cdef inline void inv_stddev_csr(const float[::1] data,
         sum[gene] += value
         sum_of_squares[gene] += value * value
 
-    # Calculate inverse standard deviations from the sums and squared sums
+    # Calculate inverse standard deviations and clipping bounds from the sums
+    # and squared sums
     for gene in range(num_genes):
         variance = inv_num_pairs_of_cells * (
             num_cells * sum_of_squares[gene] - sum[gene] * sum[gene])
-        stddev = <float> sqrt(variance) if variance > 0.0 else <float> 0.0
+        stddev = <float> sqrt(max(variance, 0))
         inv_stddev[gene] = \
-            <float> 0.0 if stddev < clip_val else <float> 1 / stddev
+            <float> 1 / stddev if stddev >= clip_val else <float> 0
+        mean = <float> (sum[gene] / num_cells)
+        lower_bounds[gene] = mean - max_value * stddev
+        upper_bounds[gene] = mean + max_value * stddev
+
+
+cdef inline void clip_csr(const float* data,
+                          float* clipped_data,
+                          const signed_integer[::1] indices,
+                          const signed_integer[::1] indptr,
+                          const float[::1] lower_bounds,
+                          const float[::1] upper_bounds,
+                          const unsigned num_threads,
+                          const unsigned* thread_offsets) noexcept nogil:
+    # Clip `X`, where `X` is CSR, using the clipping bounds from
+    # `inv_stddev_csc()` or `inv_stddev_csr()`. Write the result to
+    # `clipped_data` (which may point to `data` if clipping can be done
+    # in-place).
+
+    cdef unsigned thread_index
+    cdef signed_integer gene
+    cdef unsigned long long i, start, end
+
+    with parallel(num_threads=num_threads):
+        thread_index = threadid()
+        start = <unsigned long long> indptr[thread_offsets[thread_index]]
+        end = <unsigned long long> indptr[thread_offsets[thread_index + 1]]
+        for i in range(start, end):
+            gene = indices[i]
+            clipped_data[i] = \
+                clip_and_shift(data[i], lower_bounds[gene], upper_bounds[gene])
 
 
 cdef inline void inv_stddev_csc(const float[::1] data,
+                                float* clipped_data,
                                 const signed_integer[::1] indptr,
                                 const unsigned long long num_cells,
                                 const unsigned num_genes,
                                 float clip_val,
                                 const bint scale,
+                                const bint clip,
+                                const float max_value,
                                 float[::1] inv_stddev,
-                                double[::1] col_sums,
-                                unsigned num_threads,
+                                float[::1] col_sums,
+                                float[::1] lower_bounds,
+                                float[::1] upper_bounds,
+                                const unsigned num_threads,
                                 const unsigned* thread_offsets) noexcept nogil:
     # Compute gene column sums `col_sums` and (when `scale=True`)
     # `1 / X.std(axis=0)` where `X` is CSC, zeroing out genes whose standard
-    # deviation is below `clip_val`.
+    # deviation is below `clip_val`. When `clip=True`, which implies
+    # `scale=True`, also clip each gene as described in point #10 of `pca()`,
+    # writing the clipped elements to `clipped_data` (which may point to `data`
+    # if clipping can be done in-place) and their sum to `col_sums`.
 
-    cdef unsigned gene, thread_index, start_col, end_col
-    cdef unsigned long long i
-    cdef float stddev
+    cdef unsigned gene, thread_index
+    cdef unsigned long long i, start, end
+    cdef float stddev, mean, lower_bound, upper_bound, clipped_value, col_sum
     cdef double value, variance, sum, sum_of_squares, \
         inv_num_pairs_of_cells = 1.0 / (num_cells * (num_cells - 1))
 
-    num_threads = min(num_threads, num_genes)
     if num_threads <= 1:
-        for gene in range(num_genes):
-            # Calculate the sum and squared sum for this gene, across cells
-            # with non-zero counts for the gene
-            sum = 0
-            sum_of_squares = 0
-            for i in range(<unsigned long long> indptr[gene],
-                           <unsigned long long> indptr[gene + 1]):
-                value = <double> data[i]
-                sum += value
-                if scale:
+        if scale:
+            for gene in range(num_genes):
+                # Calculate the sum and squared sum for this gene, across
+                # cells with non-zero counts for the gene
+                start = <unsigned long long> indptr[gene]
+                end = <unsigned long long> indptr[gene + 1]
+                sum = 0
+                sum_of_squares = 0
+                for i in range(start, end):
+                    value = <double> data[i]
+                    sum += value
                     sum_of_squares += value * value
-            col_sums[gene] = sum
+                col_sum = <float> sum
 
-            # Calculate the inverse standard deviation from the sum and
-            # squared sum
-            if scale:
+                # Calculate the inverse standard deviation from the sum and
+                # squared sum. Rounding can make the variance slightly
+                # negative, so clamp it to 0 to avoid taking the square root
+                # of a negative number.
                 variance = inv_num_pairs_of_cells * (
                     num_cells * sum_of_squares - sum * sum)
-                stddev = \
-                    <float> sqrt(variance) if variance > 0.0 else <float> 0.0
+                stddev = <float> sqrt(max(variance, 0))
                 inv_stddev[gene] = \
-                    <float> 0.0 if stddev < clip_val else <float> 1 / stddev
-            else:
-                inv_stddev[gene] = <float> 1
+                    <float> 1 / stddev if stddev >= clip_val else <float> 0
+
+                # Clip to `mean ± max_value * stddev`, and replace the column
+                # sum with the sum of the clipped elements. Genes whose
+                # inverse standard deviation was zeroed out get clipped too,
+                # which is harmless since they don't contribute to the PCs.
+                if clip:
+                    mean = <float> (sum / num_cells)
+                    lower_bound = mean - max_value * stddev
+                    upper_bound = mean + max_value * stddev
+                    col_sum = 0
+                    for i in range(start, end):
+                        clipped_value = \
+                            clip_and_shift(data[i], lower_bound, upper_bound)
+                        clipped_data[i] = clipped_value
+                        col_sum += clipped_value
+                    lower_bounds[gene] = lower_bound
+                    upper_bounds[gene] = upper_bound
+                col_sums[gene] = col_sum
+        else:
+            for gene in range(num_genes):
+                col_sum = 0
+                for i in range(<unsigned long long> indptr[gene],
+                               <unsigned long long> indptr[gene + 1]):
+                    col_sum += data[i]
+                col_sums[gene] = col_sum
+                inv_stddev[gene] = 1
     else:
         with parallel(num_threads=num_threads):
             thread_index = threadid()
-            start_col = thread_offsets[thread_index]
-            end_col = thread_offsets[thread_index + 1]
-            for gene in range(start_col, end_col):
-                sum = 0
-                sum_of_squares = 0
-                for i in range(<unsigned long long> indptr[gene],
-                               <unsigned long long> indptr[gene + 1]):
-                    value = <double> data[i]
-                    sum = sum + value
-                    if scale:
+            if scale:
+                for gene in range(thread_offsets[thread_index],
+                                  thread_offsets[thread_index + 1]):
+                    start = <unsigned long long> indptr[gene]
+                    end = <unsigned long long> indptr[gene + 1]
+                    sum = 0
+                    sum_of_squares = 0
+                    for i in range(start, end):
+                        value = <double> data[i]
+                        sum = sum + value
                         sum_of_squares = sum_of_squares + value * value
-                col_sums[gene] = sum
-                if scale:
+                    col_sum = <float> sum
                     variance = inv_num_pairs_of_cells * (
                         num_cells * sum_of_squares - sum * sum)
-                    stddev = <float> sqrt(variance) \
-                        if variance > 0.0 else <float> 0.0
-                    inv_stddev[gene] = <float> 0.0 \
-                        if stddev < clip_val else <float> 1 / stddev
-                else:
-                    inv_stddev[gene] = <float> 1
+                    stddev = <float> sqrt(max(variance, 0))
+                    inv_stddev[gene] = <float> 1 / stddev \
+                        if stddev >= clip_val else <float> 0
+                    if clip:
+                        mean = <float> (sum / num_cells)
+                        lower_bound = mean - max_value * stddev
+                        upper_bound = mean + max_value * stddev
+                        col_sum = 0
+                        for i in range(start, end):
+                            clipped_value = clip_and_shift(
+                                data[i], lower_bound, upper_bound)
+                            clipped_data[i] = clipped_value
+                            col_sum = col_sum + clipped_value
+                        lower_bounds[gene] = lower_bound
+                        upper_bounds[gene] = upper_bound
+                    col_sums[gene] = col_sum
+            else:
+                for gene in range(thread_offsets[thread_index],
+                                  thread_offsets[thread_index + 1]):
+                    col_sum = 0
+                    for i in range(<unsigned long long> indptr[gene],
+                                   <unsigned long long> indptr[gene + 1]):
+                        col_sum = col_sum + data[i]
+                    col_sums[gene] = col_sum
+                    inv_stddev[gene] = 1
 
 
 cdef void matvec_csr_fast(const float[::1] data,
@@ -311,8 +406,8 @@ cdef void rmatvec_csc_parallel_raw(
         const signed_integer[::1] indptr,
         const float[::1] V,
         const float[::1] inv_stddev,
-        const double[::1] col_sums,
-        const double v_mean,
+        const float[::1] col_sums,
+        const float v_mean,
         float* num_genes_buffer,
         const unsigned num_genes,
         const unsigned num_threads,
@@ -341,8 +436,7 @@ cdef void rmatvec_csc_parallel_raw(
     # Exact centering correction and variance scaling
     for i in range(num_genes):
         num_genes_buffer[i] = \
-            <float> (<double> num_genes_buffer[i] - v_mean * col_sums[i]) * \
-            inv_stddev[i]
+            (num_genes_buffer[i] - v_mean * col_sums[i]) * inv_stddev[i]
 
 
 cdef inline int svd_workspace_size(float[::1, :] B,
@@ -550,37 +644,43 @@ def irlba(const float[::1] data_matvec,
           const unsigned max_iterations,
           const long long seed,
           const bint scale,
+          const bint clip,
+          const float max_value,
+          const bint can_mutate_matvec,
+          const bint can_mutate_rmatvec,
           const bint match_parallel,
           const bint is_csr,
           const unsigned num_threads,
           const unsigned chunk_size,
           float[:, ::1] PCs):
-
     cdef unsigned num_matvec_threads, num_rmatvec_threads, iteration, i, j, \
         row, col, num_converged, k_current = 0, \
         num_threads_or_cells = min(num_threads, num_cells)
+    cdef unsigned long long num_elements = data_rmatvec.shape[0]
+    cdef bint fast_single_threaded = num_threads == 1 and not match_parallel
+    cdef float* clipped_data_matvec = NULL
+    cdef float* clipped_data_rmatvec = NULL
+    cdef numa_vector[float] data_matvec_copy, data_rmatvec_copy
     cdef unsigned long long state = srand(seed), block, block_start, \
         block_end, num_blocks_cells = (num_cells + chunk_size - 1) / chunk_size
     cdef float inverse_norm, dot_product, alpha, inverse_alpha, beta, \
         inverse_beta, remainder_norm, residual, Sbj, block_partial, \
-        squared_norm, mean, breakdown_tol, \
+        squared_norm, mean, u_mean, breakdown_tol, \
         clip_val = <float> 1e-8, \
         eps23 = <float> 2.4221817809573368e-05, \
         Smax = <float> 2.4221817809573368e-05  # (float32 eps) ** (2 / 3)
-    cdef double u_mean
     cdef int lwork
     cdef bint converged = False
-    cdef uninitialized_vector[float] inv_stddev_buffer, V_buffer, \
+    cdef uninitialized_vector[float] inv_stddev_buffer, lower_bounds_buffer, \
+        upper_bounds_buffer, col_sums_buffer, V_buffer, \
         V_new_buffer, B_buffer, Ub_buffer, Sb_buffer, Vbt_buffer, \
         remainder_buffer, work, block_sums_buffer, partial_work_buffer
-    cdef uninitialized_vector[double] col_sums_buffer
     cdef numa_vector[float] U_buffer, U_new_buffer
     cdef uninitialized_vector[int] iwork
     cdef uninitialized_vector[unsigned] matvec_thread_offsets_buffer, \
         rmatvec_thread_offsets_buffer
     cdef float[::1, :] U, U_new, V, V_new, B, Ub, Vbt, temp
-    cdef float[::1] inv_stddev, Sb
-    cdef double[::1] col_sums
+    cdef float[::1] inv_stddev, lower_bounds, upper_bounds, col_sums, Sb
     cdef float[:, ::1] partial_work
     cdef unsigned* matvec_thread_offsets
     cdef unsigned* rmatvec_thread_offsets
@@ -588,11 +688,16 @@ def irlba(const float[::1] data_matvec,
     cdef matvec_function matvec
     cdef rmatvec_function rmatvec
 
-    # Allocate the inverse standard deviation and column sum of each gene
+    # Allocate the inverse standard deviation, clipping bounds and column sum
+    # of each gene
     inv_stddev_buffer.resize(num_genes)
     inv_stddev = <float[:num_genes]> inv_stddev_buffer.data()
+    lower_bounds_buffer.resize(num_genes)
+    lower_bounds = <float[:num_genes]> lower_bounds_buffer.data()
+    upper_bounds_buffer.resize(num_genes)
+    upper_bounds = <float[:num_genes]> upper_bounds_buffer.data()
     col_sums_buffer.resize(num_genes)
-    col_sums = <double[:num_genes]> col_sums_buffer.data()
+    col_sums = <float[:num_genes]> col_sums_buffer.data()
 
     # Allocate `U` and `U_new`: the left singular vectors
     U_buffer = numa_vector[float](num_threads)
@@ -637,53 +742,79 @@ def irlba(const float[::1] data_matvec,
     num_rmatvec_threads = min(num_threads, num_genes)
 
     # Get the row offset of the start of each thread when performing the matvec
-    # and rmatvec, if running in parallel. This allows for load-balancing: each
-    # thread handles about the same number of elements, even if different cells
-    # express different numbers of highly variable genes. When running in
-    # single-threaded mode, also decide which function to use for matvec and
-    # rmatvec.
-    if num_threads == 1 and not match_parallel:
+    # and rmatvec. This allows for load-balancing: each thread handles about
+    # the same number of elements, even if different cells express different
+    # numbers of highly variable genes. In single-threaded mode, only the
+    # matvec offsets are used, to clip CSR data with one thread.
+    matvec_thread_offsets_buffer.resize(num_matvec_threads + 1)
+    matvec_thread_offsets = matvec_thread_offsets_buffer.data()
+    get_thread_offsets(indptr_matvec, matvec_thread_offsets,
+                       num_matvec_threads)
+    rmatvec_thread_offsets_buffer.resize(num_rmatvec_threads + 1)
+    rmatvec_thread_offsets = rmatvec_thread_offsets_buffer.data()
+    get_thread_offsets(indptr_rmatvec, rmatvec_thread_offsets,
+                       num_rmatvec_threads)
+
+    # When running in single-threaded mode, decide which function to use for
+    # matvec and rmatvec. Otherwise, allocate buffers for fixed-block
+    # deterministic parallel reductions.
+    if fast_single_threaded:
         if is_csr:
             matvec = matvec_csr_fast
             rmatvec = rmatvec_csr
         else:
             matvec = matvec_csc
             rmatvec = rmatvec_csc
-        matvec_thread_offsets = NULL
-        rmatvec_thread_offsets = NULL
     else:
-        # Allocate buffers for fixed-block deterministic parallel reductions
         block_sums_buffer.resize(num_blocks_cells)
         block_sums = block_sums_buffer.data()
         partial_work_buffer.resize(num_blocks_cells * subspace_size)
         partial_work = <float[:num_blocks_cells, :subspace_size:1]> \
             partial_work_buffer.data()
 
-        # matvec
-        matvec_thread_offsets_buffer.resize(num_matvec_threads + 1)
-        matvec_thread_offsets = matvec_thread_offsets_buffer.data()
-        get_thread_offsets(indptr_matvec, matvec_thread_offsets,
-                           num_matvec_threads)
-
-        # rmatvec
-        rmatvec_thread_offsets_buffer.resize(num_rmatvec_threads + 1)
-        rmatvec_thread_offsets = rmatvec_thread_offsets_buffer.data()
-        get_thread_offsets(indptr_rmatvec, rmatvec_thread_offsets,
-                           num_rmatvec_threads)
+    # When clipping, get where to write the clipped data: in-place, or into
+    # copies first touched by the threads that will use them. When
+    # `fast_single_threaded=True`, `data_matvec` and `data_rmatvec` are the
+    # same array.
+    if clip:
+        if can_mutate_matvec:
+            clipped_data_matvec = <float*> &data_matvec[0]
+        else:
+            data_matvec_copy = numa_vector[float](num_matvec_threads)
+            data_matvec_copy.resize(num_elements)
+            clipped_data_matvec = data_matvec_copy.data()
+        if fast_single_threaded:
+            clipped_data_rmatvec = clipped_data_matvec
+        elif can_mutate_rmatvec:
+            clipped_data_rmatvec = <float*> &data_rmatvec[0]
+        else:
+            data_rmatvec_copy = numa_vector[float](num_rmatvec_threads)
+            data_rmatvec_copy.resize(num_elements)
+            clipped_data_rmatvec = data_rmatvec_copy.data()
 
     # Get the inverse standard deviation (and, in parallel mode, column sum) of
     # each gene; use CSC if available, for speed. Without scaling, multiply by
-    # 1, which leaves only the mean-centering.
-    if not scale and num_threads == 1 and not match_parallel:
+    # 1, which leaves only the mean-centering. When clipping, also clip the CSC
+    # data in the same pass, then the CSR data unless it's the same array.
+    if not scale and fast_single_threaded:
         for i in range(num_genes):
             inv_stddev[i] = 1
-    elif num_threads == 1 and not match_parallel and is_csr:
+    elif fast_single_threaded and is_csr:
         inv_stddev_csr(data_matvec, indices_matvec, num_cells, num_genes,
-                       clip_val, inv_stddev)
+                       clip_val, max_value, inv_stddev, lower_bounds,
+                       upper_bounds)
     else:
-        inv_stddev_csc(data_rmatvec, indptr_rmatvec, num_cells, num_genes,
-                       clip_val, scale, inv_stddev, col_sums,
+        inv_stddev_csc(data_rmatvec, clipped_data_rmatvec, indptr_rmatvec,
+                       num_cells, num_genes, clip_val, scale, clip, max_value,
+                       inv_stddev, col_sums, lower_bounds, upper_bounds,
                        num_rmatvec_threads, rmatvec_thread_offsets)
+    if clip:
+        if is_csr or not fast_single_threaded:
+            clip_csr(&data_matvec[0], clipped_data_matvec, indices_matvec,
+                     indptr_matvec, lower_bounds, upper_bounds,
+                     num_matvec_threads, matvec_thread_offsets)
+        data_matvec = <float[:num_elements]> clipped_data_matvec
+        data_rmatvec = <float[:num_elements]> clipped_data_rmatvec
 
     # Initialize the first column of `V` with a random normal vector
     for i in range(num_genes):
@@ -1002,7 +1133,7 @@ def irlba(const float[::1] data_matvec,
                             block_sums[block] = block_partial
                         u_mean = 0
                         for block in range(num_blocks_cells):
-                            u_mean += <double> block_sums[block]
+                            u_mean += block_sums[block]
                         u_mean /= num_cells
                         B[j, j] = alpha
                     else:
@@ -1014,7 +1145,7 @@ def irlba(const float[::1] data_matvec,
                             &state)
                         u_mean = 0
                         for row in range(num_cells):
-                            u_mean += <double> U[row, j]
+                            u_mean += U[row, j]
                         u_mean /= num_cells
 
                     if j < subspace_size - 1:

@@ -12169,6 +12169,7 @@ class SingleCell:
             chunk_size: int | np.integer = 1024,
             seed: int | np.integer = 0,
             scale: bool = True,
+            max_value: int | np.integer | float | np.floating | None = 10,
             match_parallel: bool = False,
             overwrite: bool = False,
             verbose: bool = False,
@@ -12240,6 +12241,10 @@ class SingleCell:
                    `ScaleData()`. If `False`, only mean-center each gene, like
                    Scanpy's `pca()`, so genes with higher variance contribute
                    more to the PCs.
+            max_value: if `scale=True`, clip the scaled values to
+                       `[-max_value, max_value]`, like Scanpy's
+                       `scale(max_value=10)`. Set to `None` to disable
+                       clipping. Ignored when `scale=False`.
             match_parallel: if `False`, use a different order of operations for
                             single-threaded PCA. This gives a moderate (~2x)
                             boost in single-threaded performance, and lower
@@ -12277,16 +12282,6 @@ class SingleCell:
             via the `others` argument, a length-`1 + len(others)` tuple of
             SingleCell datasets with the PCs added: `self`, followed by each
             dataset in `others`.
-
-        Note:
-            Unlike Seurat's
-            [`RunPCA()`](https://satijalab.org/seurat/reference/runpca)
-            function, which requires
-            [`ScaleData()`](https://satijalab.org/seurat/reference/scaledata)
-            to be run first, this function does not require the data to be
-            scaled beforehand. Instead, it implicitly scales the data to zero
-            mean and unit variance while performing PCA (or only to zero mean,
-            when `scale=False`).
         """
         # If `others` was specified, check that all elements of `others` are
         # SingleCell datasets
@@ -12394,6 +12389,14 @@ class SingleCell:
 
         # Check that `scale` is Boolean
         check_type(scale, 'scale', bool, 'Boolean')
+
+        # Check that `max_value` is a positive number or `None`. Disable
+        # clipping if it's `None` or `scale=False`.
+        if max_value is not None:
+            check_type(max_value, 'max_value', (int, float),
+                       'a positive number')
+            check_bounds(max_value, 'max_value', 0, left_open=True)
+        clip = scale and max_value is not None
 
         # Get the matrix to compute PCA across: a sparse matrix of counts for
         # highly variable genes (or all genes, if `hvg_column` is `None`)
@@ -12586,6 +12589,16 @@ class SingleCell:
         #    but match_parallel=True is not allowed when num_threads > 1, so
         #    the parallel path only has to be self-consistent across thread
         #    counts.
+        # 10. Clipping the scaled data to `[-max_value, max_value]` isn't
+        #     linear, so it can't be folded into `W`. But it's the same as
+        #     clipping each gene's values to `mean ± max_value * stddev` before
+        #     scaling, leaving `W` unchanged. All of a gene's zeros clip to the
+        #     same value, so subtracting that value from its non-zero values
+        #     keeps `X` sparse and only shifts the gene by a constant, which
+        #     `C` removes. So clipping only changes the non-zero values of `X`,
+        #     along with the column sums from point #9. `X` is usually a
+        #     temporary subset of the datasets' `X`, in which case it can be
+        #     clipped in-place.
 
         # Get the data, indices and indptr to be used for the matvec and
         # rmatvec. When `match_parallel=True`, this requires calculating the
@@ -12624,6 +12637,15 @@ class SingleCell:
                 indices_matvec = X_csr.indices
                 indptr_matvec = X_csr.indptr
 
+        # Get whether `data_matvec` and `data_rmatvec` can be clipped in-place:
+        # `X.data` can unless it's one of the datasets' `X` or a view of it,
+        # while the output of `X.tocsc()` or `X.tocsr()` always can
+        can_mutate_X = X.data.flags.writeable and not any(
+            np.may_share_memory(X.data, dataset._X.data)
+            for dataset in datasets)
+        can_mutate_matvec = data_matvec is not X.data or can_mutate_X
+        can_mutate_rmatvec = data_rmatvec is not X.data or can_mutate_X
+
         # Run PCA with irlba
         PCs = numa_zeros((num_cells, num_PCs), dtype=np.float32,
                          num_threads=num_threads)
@@ -12640,8 +12662,11 @@ class SingleCell:
                     indptr_rmatvec=indptr_rmatvec, num_cells=num_cells,
                     num_genes=num_genes, k=num_PCs,
                     subspace_size=subspace_size, tolerance=tolerance,
-                    max_iterations=max_iterations, seed=seed,
-                    scale=scale, match_parallel=match_parallel, is_csr=is_csr,
+                    max_iterations=max_iterations, seed=seed, scale=scale,
+                    clip=clip, max_value=max_value if clip else 0,
+                    can_mutate_matvec=can_mutate_matvec,
+                    can_mutate_rmatvec=can_mutate_rmatvec,
+                    match_parallel=match_parallel, is_csr=is_csr,
                     num_threads=num_threads, chunk_size=chunk_size, PCs=PCs)
         finally:
             X._num_threads = original_num_threads
