@@ -2,11 +2,18 @@ from cython.parallel cimport parallel, threadid
 from libc.limits cimport UINT_MAX
 from libc.math cimport M_PI
 from libc.signal cimport SIGINT
+from libcpp cimport bool
 from libcpp.algorithm cimport lower_bound
 from libcpp.cmath cimport cos, log, sqrt
 from libcpp.vector cimport vector
 from scipy.linalg.cython_blas cimport sgemm as sgemm_, sgemv as sgemv_
 
+
+# Fused types. Functions are compiled once for every combination of fused types
+# in their inputs, which can be a lot of compile time, so where signedness
+# doesn't matter, pass unsigned views via `bitview()`: `bit_width` is used for
+# data that's only copied, and `unsigned_integer`/`unsigned_integer2` for
+# non-negative (e.g. already bounds-checked) indices.
 
 ctypedef fused bit_width:
     unsigned short
@@ -35,6 +42,46 @@ ctypedef fused numeric:
 ctypedef fused signed_integer:
     int
     long long
+
+
+ctypedef fused signed_integer2:
+    int
+    long long
+
+
+ctypedef fused unsigned_integer:
+    unsigned
+    unsigned long long
+
+
+ctypedef fused unsigned_integer2:
+    unsigned
+    unsigned long long
+
+
+ctypedef fused count_type:
+    unsigned
+    long long
+    unsigned long long
+    float
+    double
+
+
+ctypedef fused sum_type:
+    long long
+    unsigned long long
+    float
+    double
+
+
+ctypedef fused castable:
+    bool
+    signed char
+    short
+    int
+    long long
+    float
+    double
 
 
 cdef extern from * nogil:

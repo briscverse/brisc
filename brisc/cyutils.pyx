@@ -8,37 +8,17 @@ from cpython.buffer cimport PyBuffer_FillInfo
 from cpython.exc cimport PyErr_CheckSignals
 from cython.parallel cimport parallel, prange, threadid
 from libc.string cimport memcpy
-from libcpp cimport bool
 from libcpp.algorithm cimport sort
 from libcpp.vector cimport vector
 from signal import set_wakeup_fd
 from socket import socketpair
-from .cyutils cimport atomic_or, bit_width, check_sigint, get_thread_offset, \
-    integer, numa_allocate, numa_free, numa_vector, numeric, signed_integer, \
-    uninitialized_vector
+from .cyutils cimport atomic_or, bit_width, castable, check_sigint, \
+    count_type, get_thread_offset, numa_allocate, numa_free, numa_vector, \
+    numeric, signed_integer, uninitialized_vector, unsigned_integer
 
 
 cdef extern from "<omp.h>" nogil:
     int omp_get_thread_limit() noexcept
-
-
-ctypedef fused castable:
-    bool
-    signed char
-    short
-    int
-    long long
-    float
-    double
-
-
-ctypedef fused count_type:
-    int
-    unsigned
-    long long
-    unsigned long long
-    float
-    double
 
 
 cdef class NumaBuffer:
@@ -62,7 +42,7 @@ cdef class NumaBuffer:
         PyBuffer_FillInfo(buffer, self, self.pointer, self.num_bytes, 0, flags)
 
 
-def bin_count(const integer[::1] arr,
+def bin_count(const unsigned_integer[::1] arr,
               unsigned[::1] counts,
               unsigned num_threads):
     cdef unsigned long long start, end, i, num_bins, chunk_size, \
@@ -660,8 +640,8 @@ def getnnz_csr(const signed_integer[::1] indptr,
 
 
 def greater_than_or_equal(
-        const numeric[::1] values,
-        const numeric threshold,
+        const count_type[::1] values,
+        const count_type threshold,
         char[::1] output,
         unsigned num_threads):
     cdef unsigned long long i, num_major = output.shape[0]
@@ -688,7 +668,7 @@ def has_all_zero_columns(const numeric[:, ::1] X):
 
 
 def parallel_subset_1d_cython(const bit_width[::1] input_arr,
-                              const integer[::1] indices,
+                              const unsigned_integer[::1] indices,
                               bit_width[::1] output_arr,
                               const unsigned num_threads):
     cdef unsigned i, j, input_row, num_rows = indices.shape[0]
@@ -699,7 +679,7 @@ def parallel_subset_1d_cython(const bit_width[::1] input_arr,
 
 
 def parallel_subset_2d_cython(const bit_width[:, ::1] input_arr,
-                              const integer[::1] indices,
+                              const unsigned_integer[::1] indices,
                               bit_width[:, ::1] output_arr,
                               const unsigned num_threads):
     cdef unsigned i, j, input_row, num_rows = indices.shape[0], \
@@ -715,8 +695,8 @@ def weighted_bin_count(const signed_integer[::1] arr,
                        const numeric[::1] weights,
                        count_type[::1] counts,
                        unsigned num_threads):
-    # `counts` has the same data type as `weights`, except for 16-bit
-    # `weights`, where it is `unsigned` to avoid overflow
+    # `counts` is `long long` for signed integer `weights`, `unsigned long
+    # long` for unsigned, and the same type as `weights` for floating-point
     cdef unsigned long long start, end, i, num_bins, chunk_size, \
         num_elements = arr.shape[0]
     cdef unsigned thread_index

@@ -5,14 +5,7 @@ from cython.parallel cimport parallel, threadid
 from libcpp.algorithm cimport sort
 from libcpp.cmath cimport abs, exp, exp2, log, log2
 from libcpp.vector cimport vector
-from .cyutils cimport numeric, uninitialized_vector
-
-
-ctypedef fused sum_type:
-    long long
-    unsigned long long
-    float
-    double
+from .cyutils cimport numeric, sum_type, uninitialized_vector
 
 
 cdef extern from * nogil:

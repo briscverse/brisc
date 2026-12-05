@@ -4,7 +4,7 @@ description: "Install brisc with conda or pip on Linux, macOS or Windows, add th
 
 # Installation
 
-brisc supports Linux, macOS, and Windows on Python 3.9+. Install it with conda or pip:
+brisc supports Linux, macOS, and Windows on Python 3.11+. Install it with conda or pip:
 
 ::::{tab-set}
 :::{tab-item} conda (recommended)

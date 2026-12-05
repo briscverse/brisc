@@ -927,7 +927,7 @@ def _json_ld(description):
         "url": html_baseurl,
         "codeRepository": "https://github.com/briscverse/brisc",
         "programmingLanguage": "Python",
-        "runtimePlatform": "Python 3.9+",
+        "runtimePlatform": "Python 3.11+",
         "license": "https://opensource.org/license/mit",
         "keywords": ["single-cell", "scRNA-seq", "single-cell RNA-seq",
                      "bioinformatics", "AnnData", "Scanpy", "Seurat"],

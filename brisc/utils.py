@@ -146,7 +146,7 @@ def array_equal(a1: np.ndarray, a2: np.ndarray) -> bool:
         a1, a2, equal_nan=a1.dtype.kind in 'fc' and a2.dtype.kind in 'fc')
 
 
-def bincount(x: np.ndarray[np.dtype[np.uint32]],
+def bincount(x: np.ndarray[np.dtype[np.integer]],
              *,
              num_bins: int | np.integer,
              num_threads: int | np.integer,
@@ -157,7 +157,7 @@ def bincount(x: np.ndarray[np.dtype[np.uint32]],
     number of bins, lacks weights and supports multithreading.
 
     Args:
-        x: a 1D `uint32` NumPy array
+        x: a 1D NumPy array of non-negative 32- or 64-bit integers
         num_bins: the number of bins
         num_threads: the number of threads to use when counting
         counts: an optional preallocated array to store the bin counts in;
@@ -169,7 +169,7 @@ def bincount(x: np.ndarray[np.dtype[np.uint32]],
     """
     if counts is None:
         counts = np.empty(num_bins, dtype=np.uint32)
-    bin_count(arr=x, counts=counts, num_threads=num_threads)
+    bin_count(arr=bitview(x), counts=counts, num_threads=num_threads)
     return counts
 
 
@@ -1068,8 +1068,8 @@ def parallel_subset_1d(array: np.ndarray[np.dtype[np.integer | np.floating]],
     """
     subset_array = numa_zeros(len(indices), dtype=array.dtype,
                               num_threads=num_threads)
-    parallel_subset_1d_cython(bitview(array), indices, bitview(subset_array),
-                              num_threads)
+    parallel_subset_1d_cython(bitview(array), bitview(indices),
+                              bitview(subset_array), num_threads)
     return subset_array
 
 
@@ -1094,8 +1094,8 @@ def parallel_subset_2d(array: np.ndarray[np.dtype[np.integer | np.floating]],
     """
     subset_array = numa_zeros((len(indices), array.shape[1]),
                               dtype=array.dtype, num_threads=num_threads)
-    parallel_subset_2d_cython(bitview(array), indices, bitview(subset_array),
-                              num_threads)
+    parallel_subset_2d_cython(bitview(array), bitview(indices),
+                              bitview(subset_array), num_threads)
     return subset_array
 
 

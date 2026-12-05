@@ -21,7 +21,7 @@ Full documentation is available at **[brisc.run](https://brisc.run)**.
 
 ## Installation
 
-brisc supports Linux, macOS, and Windows on Python 3.9+.
+brisc supports Linux, macOS, and Windows on Python 3.11+.
 
 **conda (recommended)**
 

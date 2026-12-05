@@ -6,12 +6,7 @@ from libc.math cimport INFINITY
 from libcpp.algorithm cimport nth_element, sort
 from libcpp.cmath cimport abs, exp, log, log1p, sqrt
 from .cyutils cimport get_thread_offset, max_heap_pop, max_heap_replace_top, \
-    numeric, signed_integer, srand, rand, randint
-
-
-ctypedef fused sim_signed_integer:
-    int
-    long long
+    numeric, signed_integer, signed_integer2, srand, rand, randint
 
 
 cdef double log_one_half = -0.6931471805599453
@@ -468,8 +463,8 @@ def get_simulated_doublets_max_nnz(const signed_integer[::1] indptr,
 def simulate_doublets(const numeric[::1] data,
                       const signed_integer[::1] indices,
                       const signed_integer[::1] indptr,
-                      sim_signed_integer[::1] sim_indices,
-                      sim_signed_integer[::1] sim_indptr,
+                      signed_integer2[::1] sim_indices,
+                      signed_integer2[::1] sim_indptr,
                       const unsigned long long num_cells,
                       const long long seed):
 

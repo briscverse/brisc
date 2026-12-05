@@ -6,19 +6,7 @@ from libc.string cimport memcpy
 from libcpp.algorithm cimport lower_bound
 from libcpp.vector cimport vector
 from .cyutils cimport atomic_and, atomic_or, bit_width, get_thread_offset, \
-    integer, numa_vector, numeric, signed_integer
-
-
-ctypedef fused integer2:
-    int
-    unsigned
-    long long
-    unsigned long long
-
-
-ctypedef fused unsigned_integer:
-    unsigned
-    unsigned long long
+    numa_vector, numeric, signed_integer, unsigned_integer, unsigned_integer2
 
 
 # Code to sort two arrays, one with indices and one with corresponding data, by
@@ -549,7 +537,7 @@ def get_csr_submatrix2_sorted(const unsigned n_row,
 
 
 def csr_row_index(const unsigned n_row_idx,
-                  const integer[::1] rows,
+                  const unsigned_integer[::1] rows,
                   const signed_integer[::1] Ap,
                   const signed_integer[::1] Aj,
                   const bit_width[::1] Ax,
@@ -601,7 +589,7 @@ def csr_row_index(const unsigned n_row_idx,
 
 
 def csr_row_index_check(const unsigned n_row_idx,
-                        const integer[::1] rows,
+                        const unsigned_integer[::1] rows,
                         const signed_integer[::1] Ap,
                         const signed_integer[::1] Aj,
                         const bit_width[::1] Ax,
@@ -782,7 +770,7 @@ def csr_row_slice_check(const long long start,
 
 
 def csr_column_index1(const unsigned n_idx,
-                      const integer[::1] col_idxs,
+                      const unsigned_integer[::1] col_idxs,
                       const unsigned n_row,
                       const unsigned n_col,
                       const signed_integer[::1] Ap,
@@ -889,8 +877,8 @@ def csr_column_index2(const long long[::1] col_order,
                         PyErr_CheckSignals()
 
 
-def csr_outer_index1(const integer[::1] row_indices,
-                     const integer2[::1] col_indices,
+def csr_outer_index1(const unsigned_integer[::1] row_indices,
+                     const unsigned_integer2[::1] col_indices,
                      const unsigned num_columns,
                      const signed_integer[::1] Ap,
                      const signed_integer[::1] Aj,
@@ -936,7 +924,7 @@ def csr_outer_index1(const integer[::1] row_indices,
         col_offsets[j] += col_offsets[j - 1]
 
 
-def csr_outer_index2(const integer[::1] row_indices,
+def csr_outer_index2(const unsigned_integer[::1] row_indices,
                      const long long[::1] col_order,
                      const signed_integer[::1] col_offsets,
                      const signed_integer nnz,
@@ -997,8 +985,8 @@ def csr_sample_values(const unsigned n_row,
                       const signed_integer[::1] Aj,
                       const numeric[::1] Ax,
                       const signed_integer n_samples,
-                      const integer[::1] Bi,
-                      const integer2[::1] Bj,
+                      const unsigned_integer[::1] Bi,
+                      const unsigned_integer2[::1] Bj,
                       numeric[::1] Bx,
                       unsigned num_threads):
     cdef signed_integer n, i, j, row_start, row_end, offset, jj
@@ -1048,8 +1036,8 @@ def csr_sample_values_canonical(const unsigned n_row,
                                 const signed_integer[::1] Aj,
                                 const bit_width[::1] Ax,
                                 const signed_integer n_samples,
-                                const integer[::1] Bi,
-                                const integer2[::1] Bj,
+                                const unsigned_integer[::1] Bi,
+                                const unsigned_integer2[::1] Bj,
                                 bit_width[::1] Bx,
                                 unsigned num_threads):
     cdef signed_integer n, i, j, row_start, row_end, offset
@@ -1092,8 +1080,8 @@ def csr_sample_values_sorted(const unsigned n_row,
                              const signed_integer[::1] Aj,
                              const numeric[::1] Ax,
                              const signed_integer n_samples,
-                             const integer[::1] Bi,
-                             const integer2[::1] Bj,
+                             const unsigned_integer[::1] Bi,
+                             const unsigned_integer2[::1] Bj,
                              numeric[::1] Bx,
                              unsigned num_threads):
     cdef signed_integer n, i, j, row_start, row_end, offset

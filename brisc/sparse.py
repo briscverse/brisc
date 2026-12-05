@@ -527,16 +527,18 @@ class cs_matrix(_cs_matrix):
         if self._has_canonical_format:
             csr_sample_values_canonical(M, self.indptr, self.indices,
                                         bitview(self.data), major.size,
-                                        major.ravel(), minor.ravel(),
+                                        bitview(major.ravel()),
+                                        bitview(minor.ravel()),
                                         bitview(val), self._num_threads)
         elif self._has_sorted_indices:
             csr_sample_values_sorted(M, self.indptr, self.indices, self.data,
-                                     major.size, major.ravel(),
-                                     minor.ravel(), val, self._num_threads)
+                                     major.size, bitview(major.ravel()),
+                                     bitview(minor.ravel()), val,
+                                     self._num_threads)
         else:
             csr_sample_values(M, self.indptr, self.indices, self.data,
-                              major.size, major.ravel(), minor.ravel(), val,
-                              self._num_threads)
+                              major.size, bitview(major.ravel()),
+                              bitview(minor.ravel()), val, self._num_threads)
         if major.ndim == 1:
             return val
         result = self.__class__(val.reshape(major.shape))
@@ -563,17 +565,17 @@ class cs_matrix(_cs_matrix):
         index_dtype = indices.dtype
         col_offsets = np.empty(N, dtype=index_dtype)
         res_indptr = np.empty(len(row) + 1, dtype=index_dtype)
-        csr_outer_index1(row, col, N, indptr, indices, col_offsets,
-                         res_indptr, self._num_threads)
+        csr_outer_index1(bitview(row), bitview(col), N, indptr, indices,
+                         col_offsets, res_indptr, self._num_threads)
 
         # pass 2: copy indices/data for selected column indices
         col_order = np.argsort(col, kind='stable')
         nnz = res_indptr[-1]
         res_indices = np.empty(nnz, dtype=index_dtype)
         res_data = np.empty(nnz, dtype=self.dtype)
-        csr_outer_index2(row, col_order, col_offsets, len(indices), indptr,
-                         indices, bitview(self.data), res_indptr, res_indices,
-                         bitview(res_data), self._num_threads)
+        csr_outer_index2(bitview(row), col_order, col_offsets, len(indices),
+                         indptr, indices, bitview(self.data), res_indptr,
+                         res_indices, bitview(res_data), self._num_threads)
         result = self.__class__((res_data, res_indices, res_indptr),
                                 shape=new_shape)
         result._num_threads = self._num_threads
@@ -619,12 +621,13 @@ class cs_matrix(_cs_matrix):
         res_indices = np.empty(nnz, dtype=index_dtype)
         res_data = np.empty(nnz, dtype=self.dtype)
         if self._has_canonical_format:
-            csr_row_index(M, idx, indptr, indices, bitview(data), res_indptr,
-                          res_indices, bitview(res_data), self._num_threads)
+            csr_row_index(M, bitview(idx), indptr, indices, bitview(data),
+                          res_indptr, res_indices, bitview(res_data),
+                          self._num_threads)
             has_canonical_format, has_sorted_indices = True, True
         elif self._has_canonical_format is None:
             has_canonical_format, has_sorted_indices = csr_row_index_check(
-                M, idx, indptr, indices, bitview(data), res_indptr,
+                M, bitview(idx), indptr, indices, bitview(data), res_indptr,
                 res_indices, bitview(res_data), self._num_threads)
             # Propagate: can't confirm parent is canonical from a subset, but
             # can confirm it's non-canonical
@@ -633,8 +636,9 @@ class cs_matrix(_cs_matrix):
             if has_sorted_indices is False:
                 self._has_sorted_indices = False
         else:
-            csr_row_index(M, idx, indptr, indices, bitview(data), res_indptr,
-                          res_indices, bitview(res_data), self._num_threads)
+            csr_row_index(M, bitview(idx), indptr, indices, bitview(data),
+                          res_indptr, res_indices, bitview(res_data),
+                          self._num_threads)
             has_canonical_format = False
             has_sorted_indices = self._has_sorted_indices
 
@@ -739,8 +743,8 @@ class cs_matrix(_cs_matrix):
         index_dtype = indices.dtype
         col_offsets = np.empty(N, dtype=index_dtype)
         res_indptr = np.empty_like(indptr, dtype=index_dtype)
-        csr_column_index1(k, idx, M, N, indptr, indices, col_offsets,
-                          res_indptr, self._num_threads)
+        csr_column_index1(k, bitview(idx), M, N, indptr, indices,
+                          col_offsets, res_indptr, self._num_threads)
 
         # pass 2: copy indices/data for selected idxs
         col_order = np.argsort(idx, kind='stable')

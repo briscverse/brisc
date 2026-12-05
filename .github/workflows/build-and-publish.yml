@@ -63,14 +63,17 @@ jobs:
 
   # Test the built wheel (from build_wheels via download-artifact)
   # install --no-deps; deps + R + limma from conda-forge/bioconda; HF fixture.
+  # The cp311-abi3 wheel covers every Python from 3.11 on, so test it on the
+  # oldest and newest supported versions.
   test:
-    name: Test wheel
+    name: Test wheel (${{ matrix.os }}, Python ${{ matrix.python }})
     needs: [build_wheels]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+        python: ['3.11', '3.15']
     defaults:
       run:
         shell: bash -el {0}   # login shell -> conda env active
@@ -92,7 +95,7 @@ jobs:
           post-cleanup: none   # avoids a micromamba Windows deinit bug
           create-args: >-
             -c conda-forge
-            python=3.13 pytest pip huggingface_hub
+            python=${{ matrix.python }} pytest pip huggingface_hub
             anndata h5py matplotlib-base numpy pandas polars pyarrow
             ryp scipy
             ${{ startsWith(matrix.os, 'windows') && 'r-biocmanager' || '-c bioconda bioconductor-limma' }}

@@ -1,16 +1,38 @@
 import os
+import pickle
 import shutil
 import site
+import subprocess
 import sys
+import sysconfig
 import platform
 from setuptools import setup, Extension
 from setuptools.command.build_ext import build_ext
-from Cython.Build import cythonize
 import numpy as np
 
 
 class BuildExt(build_ext):
     def build_extensions(self):
+        # Cythonize in parallel in a `python -c` subprocess, to avoid worker
+        # processes from `cythonize()` re-running the main script
+        shared_module, = [ext for ext in self.extensions
+                          if ext.name == 'brisc._cyshared']
+        os.makedirs(self.build_temp, exist_ok=True)
+        shared_module.sources = [
+            os.path.join(self.build_temp, '_cyshared.cpp')]
+        subprocess.run(
+            [sys.executable, '-c', 'import pickle, sys; '
+             'from Cython.Build import cythonize; '
+             'cythonize(**pickle.load(sys.stdin.buffer))'],
+            input=pickle.dumps(dict(
+                module_list=self.extensions, nthreads=self.parallel,
+                shared_utility_qualified_name='brisc._cyshared',
+                cplus=True, compiler_directives=cython_directives)),
+            check=True)
+        for ext in self.extensions:
+            ext.sources = [os.path.splitext(source)[0] + '.cpp'
+                           for source in ext.sources]
+
         # Avoid "cl : Command line warning D9025 : overriding '/W3' with '/W4'"
         # on Windows
         if self.compiler.compiler_type == 'msvc':
@@ -21,9 +43,9 @@ class BuildExt(build_ext):
                 if opt != '/W3']
         else:
             # Let the compiler assume signed integer overflow never happens by
-            # removing -fwrapv and -fno-strict-overflow, which may be
-            # inherited from Python's CFLAGS. (Removing them is more robust
-            # than overriding them on Clang.)
+            # removing -fwrapv and -fno-strict-overflow, which may be inherited
+            # from Python's CFLAGS. (Removing them is more robust than
+            # overriding them on Clang.)
             for attr in ('compiler', 'compiler_so', 'compiler_cxx',
                          'compiler_so_cxx'):
                 command = getattr(self.compiler, attr, None)
@@ -92,11 +114,20 @@ source_directory = 'brisc'
 source_files = os.listdir(source_directory)
 pyx_files = [f for f in source_files if f.endswith('.pyx')]
 pxd_files = [f for f in source_files if f.endswith('.pxd')]
+cython_directives = {'language_level': '3', 'boundscheck': False,
+                     'wraparound': False, 'cdivision': True,
+                     'initializedcheck': False, 'warn.undeclared': False}
+
+# Use Cython's Limited API so we can get away with compiling a single wheel for
+# all Python versions
+limited_api = not sysconfig.get_config_var('Py_GIL_DISABLED')
+define_macros = [('NPY_NO_DEPRECATED_API', 'NPY_1_17_API_VERSION')]
+if limited_api:
+    define_macros.append(('Py_LIMITED_API', '0x030B0000'))
 
 try:
     for variant_name, march in variants:
         if windows:
-            import sysconfig
             compiler_flags = [
                 '/O2', '/fp:fast', '/std:c++17', '/openmp:llvm',
                 '/Zc:__cplusplus',
@@ -166,6 +197,13 @@ try:
             linker_flags = ['-fopenmp', '-s']
         if march:
             compiler_flags.append(march)
+        if variant_name == variants[0][0]:
+            # Put Cython's runtime support code into a single shared module
+            extensions.append(Extension(
+                name='brisc._cyshared', sources=[],
+                define_macros=define_macros, py_limited_api=limited_api,
+                extra_compile_args=compiler_flags,
+                extra_link_args=linker_flags))
         # normalize.pyx must be compiled without reassociation, which would
         # break log1p()'s rounding correction, and without reciprocal math or
         # finite-math assumptions (or fused multiply-add on Mac), which cause
@@ -203,8 +241,8 @@ try:
                 extensions.append(Extension(
                     name=ext_name, sources=[source_path],
                     include_dirs=[np.get_include()],
-                    define_macros=[('NPY_NO_DEPRECATED_API',
-                                    'NPY_1_17_API_VERSION')],
+                    define_macros=define_macros,
+                    py_limited_api=limited_api,
                     extra_compile_args=normalize_compiler_flags \
                         if base_name == 'normalize' else compiler_flags,
                     extra_link_args=linker_flags, language='c++'))
@@ -216,27 +254,19 @@ try:
                 extensions.append(Extension(
                     name=ext_name, sources=[source_path],
                     include_dirs=[np.get_include()],
-                    define_macros=[('NPY_NO_DEPRECATED_API',
-                                    'NPY_1_17_API_VERSION')],
+                    define_macros=define_macros,
+                    py_limited_api=limited_api,
                     extra_compile_args=normalize_compiler_flags \
                         if base_name == 'normalize' else compiler_flags,
                     extra_link_args=linker_flags, language='c++'))
-    if any(arg in sys.argv for arg in ['egg_info', 'dist_info', 'sdist']):
-        # Just a metadata pass; skip transpilation to C++ and just pass the raw
-        # Extension objects; setuptools just needs their metadata
-        ext_modules = extensions
-    else:
-        ext_modules = cythonize(extensions, compiler_directives={
-            'language_level': '3', 'boundscheck': False, 'wraparound': False,
-            'cdivision': True, 'initializedcheck': False,
-            'warn.undeclared': False})
-        # Prevent setuptools from trying to package system/NumPy headers into
-        # the wheel manifest, to avoid warnings about how certain dependencies
-        # "won't be automatically included in the manifest: the path must be
-        # relative"
-        for ext in ext_modules:
-            ext.depends = [d for d in ext.depends if not os.path.isabs(d)]
-    setup(ext_modules=ext_modules, cmdclass={'build_ext': BuildExt})
+    # Build in parallel (setuptools defaults to serial)
+    num_cpus = len(os.sched_getaffinity(0)) \
+        if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
+    options = {'build_ext': {'parallel': num_cpus}}
+    if limited_api:
+        options['bdist_wheel'] = {'py_limited_api': 'cp311'}
+    setup(ext_modules=extensions, cmdclass={'build_ext': BuildExt},
+          options=options)
 finally:
     # Remove the temporary directories
     for variant_name, _ in variants:
