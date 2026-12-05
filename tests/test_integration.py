@@ -41,7 +41,7 @@ def golden_label_transfer(sc_orig):
     sc, sc_ref = _prep_pair(sc_orig, subset=True)
     sc, sc_ref = sc.harmonize(sc_ref, verbose=False)
     return sc.label_transfer_from(
-        sc_ref, "cell_type", verbose=False, num_threads=1,
+        sc_ref, "cell_type", num_threads=1,
         cell_type_column="predicted_cell_type")
 
 
@@ -51,7 +51,7 @@ def test_label_transfer(sc_orig, golden_label_transfer, qc_column, num_threads):
     sc, sc_ref = _prep_pair(sc_orig, subset=not qc_column)
     sc, sc_ref = sc.harmonize(sc_ref, verbose=False)
     sc = sc.label_transfer_from(
-        sc_ref, "cell_type", verbose=False, num_threads=num_threads,
+        sc_ref, "cell_type", num_threads=num_threads,
         cell_type_column="predicted_cell_type")
     if qc_column:
         sc = sc.filter_obs("passed_QC").drop_obs("passed_QC")
