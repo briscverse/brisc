@@ -8,6 +8,7 @@ from cpython.buffer cimport PyBuffer_FillInfo
 from cpython.exc cimport PyErr_CheckSignals
 from cython.parallel cimport parallel, prange, threadid
 from libc.string cimport memcpy
+from libcpp cimport bool
 from libcpp.algorithm cimport sort
 from libcpp.vector cimport vector
 from signal import set_wakeup_fd
@@ -21,8 +22,14 @@ cdef extern from "<omp.h>" nogil:
     int omp_get_thread_limit() noexcept
 
 
-def get_omp_thread_limit():
-    return omp_get_thread_limit()
+ctypedef fused castable:
+    bool
+    signed char
+    short
+    int
+    long long
+    float
+    double
 
 
 ctypedef fused count_type:
@@ -99,6 +106,31 @@ def bin_count(const integer[::1] arr,
                 counts[i] += counts_pointer[i]
 
 
+def cast(np.ndarray input, np.ndarray output, const unsigned num_threads):
+    # Cast `input` to `output`'s dtype, writing to `output`. Both must be
+    # C-contiguous with the same number of elements.
+
+    cdef unsigned thread_index, itemsize = output.itemsize, \
+        input_itemsize = input.itemsize
+    cdef unsigned long long start, end, num_elements = input.size
+    cdef char* input_pointer = <char*> np.PyArray_DATA(input)
+    cdef char* output_pointer = <char*> np.PyArray_DATA(output)
+    cdef char input_kind = input.descr.kind, \
+        output_kind = output.descr.kind
+
+    if num_threads == 1:
+        copy_cast_to(output_pointer, output_kind, itemsize, input_pointer,
+                     input_kind, input_itemsize, num_elements, 0)
+    else:
+        with nogil, parallel(num_threads=num_threads):
+            thread_index = threadid()
+            start = thread_index * num_elements / num_threads
+            end = (thread_index + 1) * num_elements / num_threads
+            copy_cast_to(output_pointer + start * itemsize, output_kind,
+                         itemsize, input_pointer + start * input_itemsize,
+                         input_kind, input_itemsize, end - start, 0)
+
+
 def check_finite(const float[:, ::1] array,
                  unsigned num_threads):
     # Check finiteness for a 2D float32 array with bit-level checks that
@@ -153,77 +185,74 @@ def check_finite(const float[:, ::1] array,
         return False, 0
 
 
-def concatenate_dense(list arrays, unsigned num_threads):
-    cdef unsigned array_index, thread_index, chunk_size = 64, \
-        itemsize = arrays[0].itemsize, num_arrays = len(arrays)
-    cdef unsigned long long bytes_copied, bytes_to_copy, num_bytes, \
-        num_chunks, start_chunk, end_chunk, current_chunk, array_offset, \
-        prev_chunk, total_bytes = 0, total_chunks = 0, total_rows = 0
-    cdef uninitialized_vector[unsigned long long] byte_count_buffer, \
-        chunk_count_buffer, byte_offset_buffer, chunk_offset_buffer
+def concatenate_dense(list arrays,
+                      np.ndarray output,
+                      unsigned num_threads,
+                      const long long[::1] offsets=None):
+    # Copy `arrays` into `output`, casting any without `output`'s dtype and
+    # adding `offsets[i]` to each element of `arrays[i]`, if specified (only
+    # for int32 and int64 `output`, e.g. when concatenating indptrs)
+
+    # Chunks are 64 bytes' worth of elements (or one element, for dtypes
+    # wider than 64 bytes, like long strings)
+    cdef unsigned array_index, thread_index, src_itemsize, \
+        itemsize = output.itemsize, chunk_size = max(64 / itemsize, 1), \
+        num_arrays = len(arrays)
+    cdef unsigned long long num_elements, num_chunks, start_chunk, end_chunk, \
+        current_chunk, array_offset, prev_chunk, start, end, \
+        total_elements = 0, total_chunks = 0
+    cdef uninitialized_vector[unsigned long long] element_count_buffer, \
+        chunk_count_buffer, element_offset_buffer, chunk_offset_buffer
     cdef uninitialized_vector[char*] array_pointers
-    cdef unsigned long long[::1] byte_count, chunk_count, byte_offset, \
+    cdef uninitialized_vector[char] kinds
+    cdef uninitialized_vector[unsigned] itemsizes
+    cdef unsigned long long[::1] element_count, chunk_count, element_offset, \
         chunk_offset
-    cdef char* output_pointer
+    cdef char* output_pointer = <char*> np.PyArray_DATA(output)
     cdef char* src
     cdef char* dest
-    cdef np.ndarray array, output
+    cdef const long long* offsets_pointer = NULL
+    cdef np.ndarray array
+    cdef char output_kind = output.descr.kind
     cdef int read_fd, old_fd
     cdef bint interrupted = False, \
         main_thread = threading.current_thread() is threading.main_thread()
 
+    if offsets is not None:
+        offsets_pointer = &offsets[0]
     if num_threads == 1:
-        # Cache relevant information from each array:
-        array_pointers.resize(num_arrays)
-        byte_count_buffer.resize(num_arrays)
-        byte_count = <unsigned long long[:num_arrays]> byte_count_buffer.data()
-
+        # Copy each array, in 32-MB chunks to allow interrupt checks
+        chunk_size = max(33_554_432 / itemsize, 1)
         for array_index in range(num_arrays):
             array = arrays[array_index]
-
-            # 1) the pointer to each array's data
-            array_pointers[array_index] = <char*> np.PyArray_DATA(array)
-
-            # 2) the number of bytes per array
-            byte_count[array_index] = array.size * itemsize
-
-            # 3) the total number of rows across all arrays
-            total_rows += array.shape[0]
-
-        # Create the output array and get a pointer to its data
-        if array.ndim == 1:
-            output = np.empty(total_rows, dtype=array.dtype)
-        else:
-            output = np.empty((total_rows, array.shape[1]),
-                              dtype=array.dtype)
-        output_pointer = <char*> np.PyArray_DATA(output)
-
-        # Copy the data from each input array to the output array, in 32-MB
-        # chunks to allow interrupt checks
-        for array_index in range(num_arrays):
-            bytes_copied = 0
-            while bytes_copied < byte_count[array_index]:
-                bytes_to_copy = byte_count[array_index] - bytes_copied
-                if bytes_to_copy > 33_554_432:  # 32 MB
-                    bytes_to_copy = 33_554_432
-                memcpy(output_pointer + bytes_copied,
-                       array_pointers[array_index] + bytes_copied,
-                       bytes_to_copy)
-                bytes_copied += bytes_to_copy
+            src = <char*> np.PyArray_DATA(array)
+            src_itemsize = array.itemsize
+            num_elements = array.size
+            start = 0
+            while start < num_elements:
+                end = min(start + chunk_size, num_elements)
+                copy_cast_to(output_pointer, output_kind, itemsize,
+                             src + start * src_itemsize, array.descr.kind,
+                             src_itemsize, end - start,
+                             offsets_pointer[array_index]
+                             if offsets_pointer != NULL else 0)
+                output_pointer += (end - start) * itemsize
+                start = end
                 PyErr_CheckSignals()
-            output_pointer += byte_count[array_index]
     else:
         # Cache relevant information from each array:
         array_pointers.resize(num_arrays)
-        byte_count_buffer.resize(num_arrays)
-        byte_count = \
-            <unsigned long long[:num_arrays]> byte_count_buffer.data()
+        kinds.resize(num_arrays)
+        itemsizes.resize(num_arrays)
+        element_count_buffer.resize(num_arrays)
+        element_count = \
+            <unsigned long long[:num_arrays]> element_count_buffer.data()
         chunk_count_buffer.resize(num_arrays)
         chunk_count = \
             <unsigned long long[:num_arrays]> chunk_count_buffer.data()
-        byte_offset_buffer.resize(num_arrays)
-        byte_offset = \
-            <unsigned long long[:num_arrays]> byte_offset_buffer.data()
+        element_offset_buffer.resize(num_arrays)
+        element_offset = \
+            <unsigned long long[:num_arrays]> element_offset_buffer.data()
         chunk_offset_buffer.resize(num_arrays)
         chunk_offset = \
             <unsigned long long[:num_arrays]> chunk_offset_buffer.data()
@@ -231,37 +260,32 @@ def concatenate_dense(list arrays, unsigned num_threads):
         for array_index in range(num_arrays):
             array = arrays[array_index]
 
-            # 1) the pointer to each array's data
+            # 1) the pointer to each array's data, and its dtype's kind and
+            # itemsize
             array_pointers[array_index] = <char*> np.PyArray_DATA(array)
+            kinds[array_index] = array.descr.kind
+            itemsizes[array_index] = array.itemsize
 
-            # 2) the number of bytes per array
-            num_bytes = array.size * itemsize
-            byte_count[array_index] = num_bytes
+            # 2) the number of elements per array
+            num_elements = array.size
+            element_count[array_index] = num_elements
 
-            # 3) the number of `chunk_size`-byte chunks per array, rounding up
-            num_chunks = (num_bytes + chunk_size - 1) / chunk_size
+            # 3) the number of `chunk_size`-element chunks per array, rounding
+            # up
+            num_chunks = (num_elements + chunk_size - 1) / chunk_size
             chunk_count[array_index] = num_chunks
 
-            # 4) the total number of bytes and chunks up to the start of each
-            # array
-            byte_offset[array_index] = total_bytes
+            # 4) the total number of elements and chunks up to the start of
+            # each array
+            element_offset[array_index] = total_elements
             chunk_offset[array_index] = total_chunks
 
-            # 5) the total number of bytes, chunks, and rows across all arrays
-            total_bytes += num_bytes
+            # 5) the total number of elements and chunks across all arrays
+            total_elements += num_elements
             total_chunks += num_chunks
-            total_rows += array.shape[0]
-
-        # Create the output array and get a pointer to its data
-        if array.ndim == 1:
-            output = np.empty(total_rows, dtype=array.dtype)
-        else:
-            output = np.empty((total_rows, array.shape[1]),
-                              dtype=array.dtype)
-        output_pointer = <char*> np.PyArray_DATA(output)
 
         if total_chunks == 0:
-            return output
+            return
 
         # Ensure each thread has at least one chunk to work on
         num_threads = min(num_threads, total_chunks)
@@ -297,32 +321,37 @@ def concatenate_dense(list arrays, unsigned num_threads):
                     # Calculate the chunk offset within the current array
                     array_offset = current_chunk - chunk_offset[array_index]
 
-                    # Calculate the source and destination pointers
-                    src = \
-                        array_pointers[array_index] + array_offset * chunk_size
-                    dest = output_pointer + byte_offset[array_index] + \
-                        array_offset * chunk_size
+                    # Calculate the destination pointer
+                    start = array_offset * chunk_size
+                    dest = output_pointer + \
+                        (element_offset[array_index] + start) * itemsize
 
                     # Calculate the number of chunks to copy from the current
                     # array: min(remaining in array, remaining in thread)
                     num_chunks = min(chunk_count[array_index] - array_offset,
                                      end_chunk - current_chunk)
 
-                    # Get the number of bytes to copy from the current array:
-                    # min(num_chunks * chunk_size, remaining bytes in array)
-                    num_bytes = min(num_chunks * chunk_size,
-                                    byte_count[array_index] -
-                                    array_offset * chunk_size)
+                    # Get the number of elements to copy from the current
+                    # array: min(num_chunks * chunk_size, remaining elements in
+                    # array)
+                    num_elements = min(num_chunks * chunk_size,
+                                       element_count[array_index] - start)
 
-                    # Copy the data
-                    memcpy(dest, src, num_bytes)
+                    # Copy the data, casting if needed
+                    copy_cast_to(dest, output_kind, itemsize,
+                                 array_pointers[array_index] +
+                                 start * itemsizes[array_index],
+                                 kinds[array_index], itemsizes[array_index],
+                                 num_elements,
+                                 offsets_pointer[array_index]
+                                 if offsets_pointer != NULL else 0)
 
                     # Update the position and array index
                     prev_chunk = current_chunk
                     current_chunk = current_chunk + num_chunks
                     array_index = array_index + 1
 
-                    # Check for interrupts after every 32 MB copied
+                    # Check for interrupts every 2^19 chunks (32 MB)
                     if (prev_chunk >> 19) != (current_chunk >> 19):
                         if check_sigint(read_fd, interrupted):
                             break
@@ -336,527 +365,197 @@ def concatenate_dense(list arrays, unsigned num_threads):
             r.close()
             w.close()
 
-    return output
+
+cdef inline void copy_cast(castable* dest,
+                           const char* src,
+                           const char src_kind,
+                           const unsigned src_size,
+                           const unsigned long long n,
+                           const castable offset) noexcept nogil:
+    # Copy `n` elements from `src` to `dest`, casting from the numpy dtype with
+    # kind `src_kind` and itemsize `src_size`, and adding `offset`
+
+    cdef unsigned long long j
+    if src_kind == c'f':
+        if castable is not bool and sizeof(castable) <= 2:
+            # Convert floats to 1- and 2-byte integers via int (like compilers
+            # do anyway), so the bits are the same whether they're signed or
+            # unsigned
+            if src_size == 4:
+                for j in range(n):
+                    dest[j] = <castable> <int> (<const float*> src)[j] + offset
+            else:
+                for j in range(n):
+                    dest[j] = \
+                        <castable> <int> (<const double*> src)[j] + offset
+        elif src_size == 4:
+            for j in range(n):
+                dest[j] = <castable> (<const float*> src)[j] + offset
+        else:
+            for j in range(n):
+                dest[j] = <castable> (<const double*> src)[j] + offset
+    elif src_kind == c'i':
+        if src_size == 8:
+            for j in range(n):
+                dest[j] = <castable> (<const long long*> src)[j] + offset
+        elif src_size == 4:
+            for j in range(n):
+                dest[j] = <castable> (<const int*> src)[j] + offset
+        elif src_size == 2:
+            for j in range(n):
+                dest[j] = <castable> (<const short*> src)[j] + offset
+        else:
+            for j in range(n):
+                dest[j] = <castable> (<const signed char*> src)[j] + offset
+    else:  # unsigned integers and bools
+        if src_size == 4:
+            for j in range(n):
+                dest[j] = <castable> (<const unsigned*> src)[j] + offset
+        elif src_size == 2:
+            for j in range(n):
+                dest[j] = <castable> (<const unsigned short*> src)[j] + offset
+        elif src_size == 8:
+            for j in range(n):
+                dest[j] = \
+                    <castable> (<const unsigned long long*> src)[j] + offset
+        else:
+            for j in range(n):
+                dest[j] = <castable> (<const unsigned char*> src)[j] + offset
 
 
-def concatenate_indptrs_int32(list arrays, unsigned num_threads):
-    # The int32 version of `concatenate_indptrs_int64()`. We can safely use
-    # `unsigned` rather than `unsigned long long` for everything.
+cdef void copy_cast_to(char* dest,
+                       const char dest_kind,
+                       const unsigned dest_size,
+                       const char* src,
+                       const char src_kind,
+                       const unsigned src_size,
+                       const unsigned long long n,
+                       const long long offset) noexcept nogil:
+    # `copy_cast()` to a `dest` whose type is only known at runtime. A non-zero
+    # `offset` is only supported for int32 and int64 `dest`.
 
-    cdef unsigned array_index, num_elements, offset, num_chunks, \
-        thread_index, start_chunk, end_chunk, current_chunk, array_offset, i, \
-        chunk_size = 16, num_arrays = len(arrays), total_elements = 0, \
-        total_chunks = 0, total_nnz = 0
-    cdef uninitialized_vector[unsigned] element_count_buffer, \
-        chunk_count_buffer, element_offset_buffer, chunk_offset_buffer, \
-        nnz_offset_buffer
-    cdef uninitialized_vector[int*] array_pointers
-    cdef unsigned[::1] element_count, chunk_count, element_offset, \
-        chunk_offset, nnz_offset
-    cdef int* output_pointer
-    cdef int* array_pointer
-    cdef int* src
-    cdef int* dest
-    cdef np.ndarray array, output
-    cdef np.npy_intp total_elements_plus_one
-
-    if num_threads == 1:
-        # Cache relevant information from each array:
-        array_pointers.resize(num_arrays)
-        element_count_buffer.resize(num_arrays)
-        element_count = \
-            <unsigned[:num_arrays]> element_count_buffer.data()
-        element_offset_buffer.resize(num_arrays)
-        element_offset = \
-            <unsigned[:num_arrays]> element_offset_buffer.data()
-        nnz_offset_buffer.resize(num_arrays)
-        nnz_offset = <unsigned[:num_arrays]> nnz_offset_buffer.data()
-
-        for array_index in range(num_arrays):
-            array = arrays[array_index]
-
-            # 1) the pointer to each array's data, after the first 0
-            array_pointers[array_index] = (<int*> np.PyArray_DATA(array)) + 1
-
-            # 2) the number of elements per array (for the entirety of this
-            # function, by "elements", we mean elements after the first 0)
-            num_elements = array.shape[0] - 1
-            element_count[array_index] = num_elements
-
-            # 3) the total number of nnz up to the start of each array
-            nnz_offset[array_index] = total_nnz
-
-            # 4) the total number of elements and nnz across all arrays
-            total_elements += num_elements
-            total_nnz += array[num_elements]
-
-        # Create the output indptr and get a pointer to its data after the
-        # first element, which we set to 0
-        # output = np.empty(total_elements + 1, dtype=np.int32)
-        total_elements_plus_one = total_elements + 1
-        output = np.PyArray_EMPTY(1, &total_elements_plus_one, np.NPY_INT32, 0)
-        output_pointer = <int*> np.PyArray_DATA(output)
-        output_pointer[0] = 0
-        output_pointer += 1
-
-        # Copy the first indptr's data
-        num_elements = element_count[0]
-        memcpy(output_pointer, array_pointers[0],
-               num_elements * sizeof(int))
-        output_pointer += num_elements
-
-        # Copy the remaining indptrs' data, adding the nnz offset
-        for array_index in range(1, num_arrays):
-            num_elements = element_count[array_index]
-            offset = nnz_offset[array_index]
-            array_pointer = array_pointers[array_index]
-            for i in range(num_elements):
-                output_pointer[i] = array_pointer[i] + offset
-            output_pointer += num_elements
+    cdef unsigned long long j
+    if offset:
+        if dest_size == 8:
+            copy_cast(<long long*> dest, src, src_kind, src_size, n, offset)
+        else:
+            copy_cast(<int*> dest, src, src_kind, src_size, n, <int> offset)
+    elif dest_size == src_size and (
+            dest_kind == src_kind or
+            (dest_kind == c'i' or dest_kind == c'u') and src_kind != c'f'):
+        # Same dtype, or same-width integers (including bools to integers),
+        # which have the same bits, so no cast is needed
+        memcpy(dest, src, n * src_size)
+    elif dest_kind == c'f':
+        if dest_size == 4:
+            copy_cast(<float*> dest, src, src_kind, src_size, n, 0)
+        else:
+            copy_cast(<double*> dest, src, src_kind, src_size, n, 0)
+    elif dest_kind == c'b':
+        copy_cast(<bool*> dest, src, src_kind, src_size, n, 0)
+    elif src_kind != c'f' or dest_kind == c'i' or dest_size <= 2:
+        # An integer's bits don't depend on whether we write it as signed or
+        # unsigned, unless it comes from a float and is wider than 2 bytes
+        # (see `copy_cast()`)
+        if dest_size == 8:
+            copy_cast(<long long*> dest, src, src_kind, src_size, n, 0)
+        elif dest_size == 4:
+            copy_cast(<int*> dest, src, src_kind, src_size, n, 0)
+        elif dest_size == 2:
+            copy_cast(<short*> dest, src, src_kind, src_size, n, 0)
+        else:
+            copy_cast(<signed char*> dest, src, src_kind, src_size, n, 0)
+    elif dest_size == 4:
+        # Floats to 4- and 8-byte unsigned integers are the only casts that
+        # need unsigned `dest` types, so write them here rather than adding
+        # these types to `castable`
+        if src_size == 4:
+            for j in range(n):
+                (<unsigned*> dest)[j] = <unsigned> (<const float*> src)[j]
+        else:
+            for j in range(n):
+                (<unsigned*> dest)[j] = <unsigned> (<const double*> src)[j]
+    elif src_size == 4:
+        for j in range(n):
+            (<unsigned long long*> dest)[j] = \
+                <unsigned long long> (<const float*> src)[j]
     else:
-        # Cache relevant information from each array:
-        array_pointers.resize(num_arrays)
-        element_count_buffer.resize(num_arrays)
-        element_count = \
-            <unsigned[:num_arrays]> element_count_buffer.data()
-        chunk_count_buffer.resize(num_arrays)
-        chunk_count = <unsigned[:num_arrays]> chunk_count_buffer.data()
-        element_offset_buffer.resize(num_arrays)
-        element_offset = \
-            <unsigned[:num_arrays]> element_offset_buffer.data()
-        chunk_offset_buffer.resize(num_arrays)
-        chunk_offset = <unsigned[:num_arrays]> chunk_offset_buffer.data()
-        nnz_offset_buffer.resize(num_arrays)
-        nnz_offset = <unsigned[:num_arrays]> nnz_offset_buffer.data()
-
-        for array_index in range(num_arrays):
-            array = arrays[array_index]
-
-            # 1) the pointer to each array's data, after the first 0
-            array_pointers[array_index] = (<int*> np.PyArray_DATA(array)) + 1
-
-            # 2) the number of elements per array (for the entirety of this
-            # function, by "elements", we mean elements after the first 0)
-            num_elements = array.shape[0] - 1
-            element_count[array_index] = num_elements
-
-            # 3) the number of `chunk_size`-element chunks per array, rounding
-            # up
-            num_chunks = (num_elements + chunk_size - 1) / chunk_size
-            chunk_count[array_index] = num_chunks
-
-            # 4) the total number of elements, chunks, and nnz up to the start
-            # of each array
-            element_offset[array_index] = total_elements
-            chunk_offset[array_index] = total_chunks
-            nnz_offset[array_index] = total_nnz
-
-            # 5) the total number of elements, chunks, and nnz across all
-            # arrays
-            total_elements += num_elements
-            total_chunks += num_chunks
-            total_nnz += array[num_elements]
-
-        # Create the output indptr and get a pointer to its data after the
-        # first element, which we set to 0
-        # output = np.empty(total_elements + 1, dtype=np.int32)
-        total_elements_plus_one = total_elements + 1
-        output = np.PyArray_EMPTY(1, &total_elements_plus_one, np.NPY_INT32, 0)
-        output_pointer = <int*> np.PyArray_DATA(output)
-        output_pointer[0] = 0
-        output_pointer += 1
-
-        if total_chunks == 0:
-            return output
-
-        # Ensure each thread has at least one chunk to work on
-        num_threads = min(num_threads, total_chunks)
-
-        # Distribute threads across arrays, proportional to their number of
-        # chunks. Each thread operates on a contiguous range of chunks, which
-        # may span multiple arrays.
-        with nogil, parallel(num_threads=num_threads):
-            # Get the thread index
-            thread_index = threadid()
-
-            # Calculate the range of chunks this thread is responsible for
-            start_chunk = (<unsigned long long> thread_index *
-                           total_chunks) / num_threads
-            end_chunk = (<unsigned long long>(thread_index + 1) *
-                         total_chunks) / num_threads
-
-            # Find the (first) array that corresponds to this thread's chunk
-            # range, using a simple linear scan
-            array_index = 0
-            while chunk_offset[array_index] + \
-                    chunk_count[array_index] <= start_chunk:
-                array_index = array_index + 1
-
-            # Copy data from the input indptrs to the output indptr
-            current_chunk = start_chunk
-            while current_chunk < end_chunk:
-                # Calculate the chunk offset within the current array
-                array_offset = current_chunk - chunk_offset[array_index]
-
-                # Calculate the source and destination pointers
-                src = array_pointers[array_index] + array_offset * chunk_size
-                dest = output_pointer + element_offset[array_index] + \
-                    array_offset * chunk_size
-
-                # Calculate the number of chunks to copy from the current
-                # array: min(remaining in array, remaining in thread)
-                num_chunks = min(chunk_count[array_index] - array_offset,
-                                 end_chunk - current_chunk)
-
-                # Get the number of elements to copy from the current array:
-                # min(num_chunks * chunk_size, remaining elements in array)
-                num_elements = min(num_chunks * chunk_size,
-                                   element_count[array_index] -
-                                   array_offset * chunk_size)
-
-                # Copy the data, adding the nnz offset for all indptrs but the
-                # first
-                if array_index == 0:
-                    memcpy(dest, src, num_elements * sizeof(int))
-                else:
-                    offset = nnz_offset[array_index]
-                    for i in range(num_elements):
-                        dest[i] = src[i] + offset
-
-                # Update the position and array index
-                current_chunk = current_chunk + num_chunks
-                array_index = array_index + 1
-
-    return output
-
-
-def concatenate_indptrs_int64(list arrays, unsigned num_threads):
-    # Similar to `concatenate()`, but instead of a straight copy, skip the
-    # first element and add the cumulative nnz while copying, for every indptr
-    # but the first. This means we can't just use bytes and generic `char*`
-    # pointers, we need to use elements and `long long*` pointers. So our chunk
-    # size is now 8 elements, not 64 bytes.
-
-    cdef unsigned array_index, thread_index, chunk_size = 8, \
-        num_arrays = len(arrays)
-    cdef unsigned long long num_elements, offset, num_chunks, start_chunk, \
-        end_chunk, current_chunk, array_offset, i, total_elements = 0, \
-        total_chunks = 0, total_nnz = 0
-    cdef uninitialized_vector[unsigned long long] element_count_buffer, \
-        chunk_count_buffer, element_offset_buffer, chunk_offset_buffer, \
-        nnz_offset_buffer
-    cdef uninitialized_vector[long long*] array_pointers
-    cdef unsigned long long[::1] element_count, chunk_count, element_offset, \
-        chunk_offset, nnz_offset
-    cdef long long* output_pointer
-    cdef long long* array_pointer
-    cdef long long* src
-    cdef long long* dest
-    cdef np.ndarray array, output
-    cdef np.npy_intp total_elements_plus_one
-
-    if num_threads == 1:
-        # Cache relevant information from each array:
-        array_pointers.resize(num_arrays)
-        element_count_buffer.resize(num_arrays)
-        element_count = \
-            <unsigned long long[:num_arrays]> element_count_buffer.data()
-        element_offset_buffer.resize(num_arrays)
-        element_offset = \
-            <unsigned long long[:num_arrays]> element_offset_buffer.data()
-        nnz_offset_buffer.resize(num_arrays)
-        nnz_offset = <unsigned long long[:num_arrays]> nnz_offset_buffer.data()
-
-        for array_index in range(num_arrays):
-            array = arrays[array_index]
-
-            # 1) the pointer to each array's data, after the first 0
-            array_pointers[array_index] = \
-                (<long long*> np.PyArray_DATA(array)) + 1
-
-            # 2) the number of elements per array (for the entirety of this
-            # function, by "elements", we mean elements after the first 0)
-            num_elements = array.shape[0] - 1
-            element_count[array_index] = num_elements
-
-            # 3) the total number of nnz up to the start of each array
-            nnz_offset[array_index] = total_nnz
-
-            # 4) the total number of elements and nnz across all arrays
-            total_elements += num_elements
-            total_nnz += array[num_elements]
-
-        # Create the output indptr and get a pointer to its data after the
-        # first element, which we set to 0
-        # output = np.empty(total_elements + 1, dtype=np.int64)
-        total_elements_plus_one = total_elements + 1
-        output = np.PyArray_EMPTY(1, &total_elements_plus_one, np.NPY_INT64, 0)
-        output_pointer = <long long*> np.PyArray_DATA(output)
-        output_pointer[0] = 0
-        output_pointer += 1
-
-        # Copy the first indptr's data
-        num_elements = element_count[0]
-        memcpy(output_pointer, array_pointers[0],
-               num_elements * sizeof(long long))
-        output_pointer += num_elements
-
-        # Copy the remaining indptrs' data, adding the nnz offset
-        for array_index in range(1, num_arrays):
-            num_elements = element_count[array_index]
-            offset = nnz_offset[array_index]
-            array_pointer = array_pointers[array_index]
-            for i in range(num_elements):
-                output_pointer[i] = array_pointer[i] + offset
-            output_pointer += num_elements
-    else:
-        # Cache relevant information from each array:
-        array_pointers.resize(num_arrays)
-        element_count_buffer.resize(num_arrays)
-        element_count = \
-            <unsigned long long[:num_arrays]> element_count_buffer.data()
-        chunk_count_buffer.resize(num_arrays)
-        chunk_count = \
-            <unsigned long long[:num_arrays]> chunk_count_buffer.data()
-        element_offset_buffer.resize(num_arrays)
-        element_offset = \
-            <unsigned long long[:num_arrays]> element_offset_buffer.data()
-        chunk_offset_buffer.resize(num_arrays)
-        chunk_offset = \
-            <unsigned long long[:num_arrays]> chunk_offset_buffer.data()
-        nnz_offset_buffer.resize(num_arrays)
-        nnz_offset = \
-            <unsigned long long[:num_arrays]> nnz_offset_buffer.data()
-
-        for array_index in range(num_arrays):
-            array = arrays[array_index]
-
-            # 1) the pointer to each array's data, after the first 0
-            array_pointers[array_index] = \
-                (<long long*> np.PyArray_DATA(array)) + 1
-
-            # 2) the number of elements per array (for the entirety of this
-            # function, by "elements", we mean elements after the first 0)
-            num_elements = array.shape[0] - 1
-            element_count[array_index] = num_elements
-
-            # 3) the number of `chunk_size`-element chunks per array, rounding
-            # up
-            num_chunks = (num_elements + chunk_size - 1) / chunk_size
-            chunk_count[array_index] = num_chunks
-
-            # 4) the total number of elements, chunks, and nnz up to the start
-            # of each array
-            element_offset[array_index] = total_elements
-            chunk_offset[array_index] = total_chunks
-            nnz_offset[array_index] = total_nnz
-
-            # 5) the total number of elements, chunks, and nnz across all
-            # arrays
-            total_elements += num_elements
-            total_chunks += num_chunks
-            total_nnz += array[num_elements]
-
-        # Create the output indptr and get a pointer to its data after the
-        # first element, which we set to 0
-        # output = np.empty(total_elements + 1, dtype=np.int64)
-        total_elements_plus_one = total_elements + 1
-        output = np.PyArray_EMPTY(1, &total_elements_plus_one, np.NPY_INT64, 0)
-        output_pointer = <long long*> np.PyArray_DATA(output)
-        output_pointer[0] = 0
-        output_pointer += 1
-
-        if total_chunks == 0:
-            return output
-
-        # Ensure each thread has at least one chunk to work on
-        num_threads = min(num_threads, total_chunks)
-
-        # Distribute threads across arrays, proportional to their number of
-        # chunks. Each thread operates on a contiguous range of chunks, which
-        # may span multiple arrays.
-        with nogil, parallel(num_threads=num_threads):
-            # Get the thread index
-            thread_index = threadid()
-
-            # Calculate the range of chunks this thread is responsible for
-            start_chunk = (thread_index * total_chunks) / num_threads
-            end_chunk = ((thread_index + 1) * total_chunks) / num_threads
-
-            # Find the (first) array that corresponds to this thread's chunk
-            # range, using a simple linear scan
-            array_index = 0
-            while chunk_offset[array_index] + \
-                    chunk_count[array_index] <= start_chunk:
-                array_index = array_index + 1
-
-            # Copy data from the input indptrs to the output indptr
-            current_chunk = start_chunk
-            while current_chunk < end_chunk:
-                # Calculate the chunk offset within the current array
-                array_offset = current_chunk - chunk_offset[array_index]
-
-                # Calculate the source and destination pointers
-                src = array_pointers[array_index] + array_offset * chunk_size
-                dest = output_pointer + element_offset[array_index] + \
-                    array_offset * chunk_size
-
-                # Calculate the number of chunks to copy from the current
-                # array: min(remaining in array, remaining in thread)
-                num_chunks = min(chunk_count[array_index] - array_offset,
-                                 end_chunk - current_chunk)
-
-                # Get the number of elements to copy from the current array:
-                # min(num_chunks * chunk_size, remaining elements in array)
-                num_elements = min(num_chunks * chunk_size,
-                                   element_count[array_index] -
-                                   array_offset * chunk_size)
-
-                # Copy the data, adding the nnz offset for all indptrs but the
-                # first
-                if array_index == 0:
-                    memcpy(dest, src, num_elements * sizeof(long long))
-                else:
-                    offset = nnz_offset[array_index]
-                    for i in range(num_elements):
-                        dest[i] = src[i] + offset
-
-                # Update the position and array index
-                current_chunk = current_chunk + num_chunks
-                array_index = array_index + 1
-
-    return output
+        for j in range(n):
+            (<unsigned long long*> dest)[j] = \
+                <unsigned long long> (<const double*> src)[j]
 
 
 def csr_hstack(list arrays,
                const signed_integer[::1] offsets,
-               bit_width[::1] data,
+               np.ndarray data,
                signed_integer[::1] indices,
                signed_integer[::1] indptr,
-               const unsigned num_major,
                const unsigned num_threads):
-    # Closely based on SciPy's `csr_hstack()` function from sparsetools/csr.h
+    # Closely based on SciPy's `csr_hstack()` function from sparsetools/csr.h,
+    # but casts each array's `data` and `indices` to the output's dtypes
 
-    cdef unsigned array_index, i, num_arrays = len(arrays)
-    cdef np.ndarray array_data, array_indices, array_indptr
-    cdef signed_integer total_nnz, start, end, nnz, offset, output_offset, j
-    cdef uninitialized_vector[bit_width*] data_pointers
-    cdef uninitialized_vector[signed_integer*] indices_pointers, \
+    cdef unsigned array_index, i, num_arrays = len(arrays), \
+        num_major = indptr.shape[0] - 1, itemsize = data.itemsize
+    cdef char data_kind = data.descr.kind
+    cdef long long start, end, total_nnz
+    cdef char* data_pointer = <char*> np.PyArray_DATA(data)
+    cdef np.ndarray array_data, array_indices
+    cdef uninitialized_vector[char*] data_pointers, indices_pointers, \
         indptr_pointers
-    indptr_pointers.resize(num_arrays)
-    indices_pointers.resize(num_arrays)
+    cdef uninitialized_vector[char] data_kinds
+    cdef uninitialized_vector[unsigned] data_itemsizes, index_itemsizes
     data_pointers.resize(num_arrays)
+    indices_pointers.resize(num_arrays)
+    indptr_pointers.resize(num_arrays)
+    data_kinds.resize(num_arrays)
+    data_itemsizes.resize(num_arrays)
+    index_itemsizes.resize(num_arrays)
 
-    # Get pointers to the start of each sparse array's `data`,
-    # `indices` and `indptr`
+    # Get pointers to the start of each sparse array's `data`, `indices` and
+    # `indptr`, and their dtypes' kinds and itemsizes
     for array_index in range(num_arrays):
         array_data = arrays[array_index].data
         array_indices = arrays[array_index].indices
-        array_indptr = arrays[array_index].indptr
-        data_pointers[array_index] = <bit_width*> np.PyArray_DATA(array_data)
-        indices_pointers[array_index] = \
-            <signed_integer*> np.PyArray_DATA(array_indices)
+        data_pointers[array_index] = <char*> np.PyArray_DATA(array_data)
+        indices_pointers[array_index] = <char*> np.PyArray_DATA(array_indices)
         indptr_pointers[array_index] = \
-            <signed_integer*> np.PyArray_DATA(array_indptr)
+            <char*> np.PyArray_DATA(arrays[array_index].indptr)
+        data_kinds[array_index] = array_data.descr.kind
+        data_itemsizes[array_index] = array_data.itemsize
+        index_itemsizes[array_index] = array_indices.itemsize
 
-    if num_threads == 1:
-        # Populate `data`, `indices`, and `indptr`
-        indptr[0] = 0
+    indptr[0] = 0
+    for i in prange(num_major, nogil=True, num_threads=num_threads):
+        # Row i's position in the output is the total nnz before row i
+        # across all arrays
         total_nnz = 0
-        for i in range(num_major):
-            # First iteration (array_index == 0)
-            start = indptr_pointers[0][i]
-            end = indptr_pointers[0][i + 1]
-            nnz = end - start
+        for array_index in range(num_arrays):
+            if index_itemsizes[array_index] == 8:
+                total_nnz = total_nnz + \
+                    (<long long*> indptr_pointers[array_index])[i]
+            else:
+                total_nnz = total_nnz + \
+                    (<int*> indptr_pointers[array_index])[i]
 
-            # Copy data
-            memcpy(&data[total_nnz], &data_pointers[0][start],
-                   nnz * sizeof(bit_width))
-
-            # Copy indices (no offset needed)
-            memcpy(&indices[total_nnz], &indices_pointers[0][start],
-                   nnz * sizeof(signed_integer))
-
-            total_nnz += nnz
-
-            # Remaining iterations (array_index > 0)
-            for array_index in range(1, num_arrays):
-                start = indptr_pointers[array_index][i]
-                end = indptr_pointers[array_index][i + 1]
-                nnz = end - start
-
-                # Copy data
-                memcpy(&data[total_nnz],
-                       &data_pointers[array_index][start],
-                       nnz * sizeof(bit_width))
-
-                # Copy indices and apply offset
-                offset = offsets[array_index]
-                output_offset = total_nnz - start
-                for j in range(start, end):
-                    indices[output_offset + j] = \
-                        indices_pointers[array_index][j] + offset
-
-                total_nnz += nnz
-
-            indptr[i + 1] = total_nnz
-    else:
-        # Same as the single-threaded version, but cumsum `indptr` in a
-        # separate single-threaded loop, then populate `data` and `indices` in
-        # a second parallel loop once the offsets from `indptr` are known.
-
-        with nogil:
-            # Populate `indptr`
-            indptr[0] = 0
-            for i in prange(num_major, num_threads=num_threads):
-                total_nnz = 0
-                for array_index in range(num_arrays):
-                    start = indptr_pointers[array_index][i]
-                    end = indptr_pointers[array_index][i + 1]
-                    nnz = end - start
-                    total_nnz = total_nnz + nnz
-                indptr[i + 1] = total_nnz
-            for i in range(1, num_major):
-                indptr[i + 1] += indptr[i]
-
-            # Populate `data` and `indices`
-            for i in prange(num_major, num_threads=num_threads):
-                total_nnz = indptr[i]
-
-                # First iteration (array_index == 0)
-                start = indptr_pointers[0][i]
-                end = indptr_pointers[0][i + 1]
-                nnz = end - start
-
-                # Copy data
-                memcpy(&data[total_nnz], &data_pointers[0][start],
-                       nnz * sizeof(bit_width))
-
-                # Copy indices (no offset needed)
-                memcpy(&indices[total_nnz], &indices_pointers[0][start],
-                       nnz * sizeof(signed_integer))
-
-                total_nnz = total_nnz + nnz
-
-                # Remaining iterations (array_index > 0)
-                for array_index in range(1, num_arrays):
-                    start = indptr_pointers[array_index][i]
-                    end = indptr_pointers[array_index][i + 1]
-                    nnz = end - start
-
-                    # Copy data
-                    memcpy(&data[total_nnz],
-                           &data_pointers[array_index][start],
-                           nnz * sizeof(bit_width))
-
-                    # Copy indices and apply offset
-                    offset = offsets[array_index]
-                    for j in range(start, end):
-                        output_offset = total_nnz - start
-                        indices[output_offset + j] = \
-                            indices_pointers[array_index][j] + offset
-
-                    total_nnz = total_nnz + nnz
+        # Append each array's row i, adding the array's offset to its indices
+        for array_index in range(num_arrays):
+            if index_itemsizes[array_index] == 8:
+                start = (<long long*> indptr_pointers[array_index])[i]
+                end = (<long long*> indptr_pointers[array_index])[i + 1]
+            else:
+                start = (<int*> indptr_pointers[array_index])[i]
+                end = (<int*> indptr_pointers[array_index])[i + 1]
+            copy_cast_to(data_pointer + total_nnz * itemsize, data_kind,
+                         itemsize, data_pointers[array_index] +
+                         start * data_itemsizes[array_index],
+                         data_kinds[array_index], data_itemsizes[array_index],
+                         end - start, 0)
+            copy_cast(&indices[total_nnz], indices_pointers[array_index] +
+                      start * index_itemsizes[array_index], c'i',
+                      index_itemsizes[array_index], end - start,
+                      offsets[array_index])
+            total_nnz = total_nnz + end - start
+        indptr[i + 1] = total_nnz
 
 
 def get_count_at_least_threshold_csr(const numeric[::1] data,
@@ -924,19 +623,8 @@ def get_count_at_least_threshold_csr(const numeric[::1] data,
                     output[i] = unsigned_count >= threshold
 
 
-def getnnz_csr(const signed_integer[::1] indptr,
-               unsigned[::1] output,
-               unsigned num_threads):
-    cdef unsigned long long i, num_major = output.shape[0]
-
-    num_threads = min(num_threads, num_major)
-    if num_threads <= 1:
-        for i in range(num_major):
-            output[i] = indptr[i + 1] - indptr[i]
-    else:
-        for i in prange(num_major, nogil=True,
-                        num_threads=num_threads):
-            output[i] = indptr[i + 1] - indptr[i]
+def get_omp_thread_limit():
+    return omp_get_thread_limit()
 
 
 def getnnz_at_least_threshold_csr(
@@ -954,6 +642,21 @@ def getnnz_at_least_threshold_csr(
         for i in prange(num_major, nogil=True,
                         num_threads=num_threads):
             output[i] = (indptr[i + 1] - indptr[i]) >= threshold
+
+
+def getnnz_csr(const signed_integer[::1] indptr,
+               unsigned[::1] output,
+               unsigned num_threads):
+    cdef unsigned long long i, num_major = output.shape[0]
+
+    num_threads = min(num_threads, num_major)
+    if num_threads <= 1:
+        for i in range(num_major):
+            output[i] = indptr[i + 1] - indptr[i]
+    else:
+        for i in prange(num_major, nogil=True,
+                        num_threads=num_threads):
+            output[i] = indptr[i + 1] - indptr[i]
 
 
 def greater_than_or_equal(

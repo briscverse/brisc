@@ -17,7 +17,7 @@ import warnings
 from collections.abc import Iterable
 from contextlib import contextmanager
 from functools import reduce
-from typing import Any, Literal, NamedTuple, Sequence, Union
+from typing import Any, Literal, Sequence, Union
 from .type_aliases import Color
 
 
@@ -30,6 +30,11 @@ NUMERIC_DTYPES = FLOAT_DTYPES + INTEGER_DTYPES
 X_DTYPES = frozenset(map(np.dtype, (
     np.int16, np.uint16, np.int32, np.uint32, np.int64, np.uint64,
     np.float32, np.float64)))
+
+# The NumPy data types `cast()`, `concatenate()`, `sparse_major_stack()` and
+# `sparse_minor_stack()` can cast between
+CASTABLE_DTYPES = X_DTYPES | frozenset(map(np.dtype, (
+    np.bool_, np.int8, np.uint8)))
 
 
 def import_cython(imports: dict[str, Union[str, Sequence[str]]]) -> None:
@@ -63,8 +68,7 @@ def import_cython(imports: dict[str, Union[str, Sequence[str]]]) -> None:
 
 
 import_cython({'cyutils': (
-    'bin_count', 'concatenate_dense', 'concatenate_indptrs_int32',
-    'concatenate_indptrs_int64', 'csr_hstack',
+    'bin_count', 'concatenate_dense', 'csr_hstack',
     'get_count_at_least_threshold_csr', 'get_omp_thread_limit', 'getnnz_csr',
     'getnnz_at_least_threshold_csr', 'greater_than_or_equal',
     'NumaBuffer', 'parallel_subset_1d_cython', 'parallel_subset_2d_cython',
@@ -306,6 +310,31 @@ def check_bounds(variable: Any,
         raise ValueError(error_message)
 
 
+def check_concatenable(dtypes: Iterable[np.dtype],
+                        output_dtype: np.dtype) -> None:
+    """
+    Check that arrays with data types `dtypes` can be concatenated into an
+    array with data type `output_dtype`. Any data type is allowed except
+    object, which can't be copied without updating reference counts, but only
+    data types in `CASTABLE_DTYPES` can be cast.
+
+    Args:
+        dtypes: the data types of the arrays to be concatenated
+        output_dtype: the data type of the concatenated array
+    """
+    if output_dtype.hasobject:
+        error_message = 'arrays with object data types cannot be concatenated'
+        raise TypeError(error_message)
+    for dtype in dtypes:
+        if dtype != output_dtype and (dtype not in CASTABLE_DTYPES or
+                                      output_dtype not in CASTABLE_DTYPES):
+            error_message = (
+                f'cannot cast {dtype} to {output_dtype} when concatenating: '
+                f'only boolean, integer, float32 and float64 data types can '
+                f'be cast')
+            raise TypeError(error_message)
+
+
 def check_dtype(series: pl.Series,
                 series_name: str,
                 expected_dtypes: pl.datatypes.classes.DataTypeClass | str |
@@ -523,10 +552,14 @@ def concatenate(arrays: Sequence[np.ndarray] | Sequence[np.ndarray],
                 f'all 2D arrays must have the same number of columns, but got '
                 f'{trailing_shape[0]:,} and {array.shape[1]:,}')
             raise ValueError(error_message)
-    if output_dtype is None:
-        output_dtype = np.result_type(*(array.dtype for array in arrays))
-    return concatenate_dense([array.astype(output_dtype, copy=False)
-                              for array in arrays], num_threads)
+    dtypes = [array.dtype for array in arrays]
+    output_dtype = np.result_type(*dtypes) if output_dtype is None else \
+        np.dtype(output_dtype)
+    check_concatenable(dtypes, output_dtype)
+    output = np.empty((sum(len(array) for array in arrays),) + trailing_shape,
+                      dtype=output_dtype)
+    concatenate_dense(list(arrays), output, num_threads)
+    return output
 
 
 def fdr(pvalues: pl.Expr) -> pl.Expr:
@@ -1332,7 +1365,8 @@ def sparse_major_stack(arrays: Sequence['csr_array'] | Sequence['csc_array'],
 
     # Determine whether the output sparse array can get away with using int32
     # instead of int64 `indices` and `indptr`
-    total_nnz = sum(int(array.indptr[-1]) for array in arrays)
+    nnz = [int(array.indptr[-1]) for array in arrays]
+    total_nnz = sum(nnz)
     total_major = sum(array.shape[not is_csr] for array in arrays)
     num_minor = first_array.shape[is_csr]
     index_dtype = np.int64 \
@@ -1344,11 +1378,12 @@ def sparse_major_stack(arrays: Sequence['csr_array'] | Sequence['csc_array'],
                        num_threads=num_threads)
     indices = concatenate([array.indices for array in arrays],
                           num_threads=num_threads, output_dtype=index_dtype)
-    indptrs = [array.indptr.astype(index_dtype, copy=False)
-               for array in arrays]
-    indptr = concatenate_indptrs_int64(indptrs, num_threads) \
-        if index_dtype == np.int64 else \
-        concatenate_indptrs_int32(indptrs, num_threads)
+    # For `indptr`, skip each array's leading 0 and add the nnz of the arrays
+    # before it
+    indptr = np.empty(total_major + 1, dtype=index_dtype)
+    indptr[0] = 0
+    concatenate_dense([array.indptr[1:] for array in arrays], indptr[1:],
+                      num_threads, np.cumsum([0] + nnz[:-1], dtype=np.int64))
 
     # Construct the final sparse array
     num_major = len(indptr) - 1
@@ -1360,17 +1395,6 @@ def sparse_major_stack(arrays: Sequence['csr_array'] | Sequence['csc_array'],
         result = csc_array((data, indices, indptr), shape=shape)
     result._num_threads = first_array._num_threads
     return result
-
-
-class _ArrayContainer(NamedTuple):
-    # A container used in `sparse_minor_stack()` to hold a sparse array's
-    # `data`, `indices` and `indptr` after casting them to the output's dtypes.
-    # We don't construct a sparse array here because scipy chooses its own
-    # index dtype on construction and may downcast int64 indices back to int32,
-    # undoing the cast.
-    data: np.ndarray
-    indices: np.ndarray
-    indptr: np.ndarray
 
 
 def sparse_minor_stack(arrays: Sequence['csr_array'] | Sequence['csc_array'],
@@ -1406,21 +1430,17 @@ def sparse_minor_stack(arrays: Sequence['csr_array'] | Sequence['csc_array'],
         if num_minor > 2_147_483_647 or total_nnz > 2_147_483_647 else np.int32
 
     # Allocate output arrays
+    dtypes = [array.dtype for array in arrays]
+    data_dtype = np.result_type(*dtypes)
+    check_concatenable(dtypes, data_dtype)
     num_major = first_array.shape[not is_csr]
-    data_dtype = np.result_type(*(array.dtype for array in arrays))
     data = np.empty(total_nnz, dtype=data_dtype)
     indices = np.empty(total_nnz, dtype=index_dtype)
     indptr = np.empty(num_major + 1, dtype=index_dtype)
 
-    # Cast every input to the output's data types
-    arrays = [_ArrayContainer(array.data.astype(data_dtype, copy=False),
-                              array.indices.astype(index_dtype, copy=False),
-                              array.indptr.astype(index_dtype, copy=False))
-              for array in arrays]
-
     # Perform the concatenation, filling `data`, `indices`, and `indptr`
-    csr_hstack(arrays, offsets.astype(index_dtype, copy=False), bitview(data),
-               indices, indptr, num_major, num_threads)
+    csr_hstack(list(arrays), offsets.astype(index_dtype, copy=False), data,
+               indices, indptr, num_threads)
 
     # Construct the final sparse array
     if is_csr:

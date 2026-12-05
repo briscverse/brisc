@@ -16,17 +16,6 @@ ctypedef fused integer2:
     unsigned long long
 
 
-ctypedef fused numeric2:
-    short
-    unsigned short
-    int
-    unsigned
-    long long
-    unsigned long long
-    float
-    double
-
-
 ctypedef fused unsigned_integer:
     unsigned
     unsigned long long
@@ -120,20 +109,6 @@ cdef extern from * nogil:
     """
     cdef void sort_both_by_indices[I, T](I* Aj_start, I* Aj_end,
                                          T* Ax_start, T* Ax_end) noexcept
-
-
-def cast(const numeric[::1] input,
-         numeric2[::1] output,
-         const unsigned num_threads):
-    cdef unsigned long long i
-
-    if num_threads == 1:
-        for i in range(<unsigned long long> input.shape[0]):
-            output[i] = <numeric2> input[i]
-    else:
-        for i in prange(<unsigned long long> input.shape[0], nogil=True,
-                        num_threads=num_threads):
-            output[i] = <numeric2> input[i]
 
 
 def check_bounds_only(const unsigned_integer[::1] x,

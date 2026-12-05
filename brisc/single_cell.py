@@ -32,7 +32,7 @@ from .utils import array_equal, cast_to_Enum, check_bounds, check_dtype, \
     INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
 from .validated_dict import Obsm, Obsp, Uns, Varm, Varp
 import_cython({
-    'cyutils': 'check_finite',
+    'cyutils': ('cast', 'check_finite'),
     'doublets': ('call_doublets', 'compute_cxds', 'compute_obs', 'compute_S',
                  'get_hvgs', 'get_simulated_doublets_max_nnz',
                  'simulate_doublets'),
@@ -5362,6 +5362,63 @@ class SingleCell:
         return SingleCell(X=X, obs=obs, var=var, obsm=obsm, obsp=obsp, uns=uns,
                           num_threads=num_threads)
 
+    @staticmethod
+    def _to_dgCMatrix_dtypes(X: csr_array | csc_array) -> \
+            csr_array | csc_array:
+        """
+        Cast a sparse array to the dtypes of R's sparse matrix class
+        (dgCMatrix): float64 data and int32 indices and indptr. Shares
+        whichever of the three already have the right dtype.
+
+        Args:
+            X: the sparse array
+
+        Returns:
+            The cast sparse array.
+        """
+        X = X.astype(np.float64, copy=False)
+        if X.indices.dtype == np.int64:
+            indices = np.empty_like(X.indices, dtype=np.int32)
+            indptr = np.empty_like(X.indptr, dtype=np.int32)
+            cast(X.indices, indices, X._num_threads)
+            cast(X.indptr, indptr, X._num_threads)
+            X = type(X)((X.data, indices, indptr), shape=X.shape)
+        return X
+
+    def _to_R_dtype(self,
+                    value: np.ndarray,
+                    key: str,
+                    object_name: str) -> np.ndarray:
+        """
+        Cast an obsm array to R's types: float32 to float64, and integers to
+        int32. uint32 is not cast, since R can reinterpret it as int32.
+
+        Args:
+            value: the obsm array
+            key: the array's key in obsm, for error messages
+            object_name: the name of the R object being converted to, for
+                         error messages
+
+        Returns:
+            The cast array, or `value` itself if it does not need casting.
+        """
+        dtype = value.dtype
+        if dtype == np.float64 or dtype == np.int32 or dtype == np.uint32:
+            return value
+        if dtype == np.float32:
+            new_dtype = np.float64
+        elif np.issubdtype(dtype, np.integer):
+            new_dtype = np.int32
+        else:
+            error_message = (
+                f'obsm[{key!r}] has data type {dtype}, but it must be '
+                f'integer, float32 or float64 to be convertible to '
+                f'{object_name}')
+            raise TypeError(error_message)
+        new_value = np.empty(value.shape, dtype=new_dtype)
+        cast(value.ravel(), new_value.ravel(), self._num_threads)
+        return new_value
+
     def to_seurat(self,
                   seurat_object_name: str,
                   /,
@@ -5541,12 +5598,7 @@ class SingleCell:
                 f".str.replace_all('_', '-'))")
             raise ValueError(error_message)
 
-        # The R sparse matrix class Seurat uses (dgCMatrix) requires float64
-        # data and int32 indices and indptr. Convert each of these three to the
-        # correct type, if not already correct.
-        X = X.astype(np.float64, copy=False)
-        if X.indices.dtype == np.int64:
-            X = X.shrink_indices(copy=True)
+        X = self._to_dgCMatrix_dtypes(X)
         if obs_names.dtype in INTEGER_DTYPES:
             idents = obs_names.cast(pl.String)  # dummy idents
         elif obs_names.dtype == pl.String:
@@ -5610,21 +5662,7 @@ class SingleCell:
                     if isinstance(value, pl.DataFrame):
                         continue
 
-                    dtype = value.dtype
-                    if np.issubdtype(dtype, np.floating):
-                        value = value.astype(np.float64, copy=False)
-                    elif dtype == np.uint32:
-                        # ryp converts uint32 to int32 zero-copy, so skip the
-                        # cast
-                        pass
-                    elif np.issubdtype(dtype, np.integer):
-                        value = value.astype(np.int32, copy=False)
-                    else:
-                        error_message = (
-                            f'obsm[{original_key!r}] has data type {dtype}, '
-                            f'but it must be integer or floating-point to be '
-                            f'convertible to Seurat')
-                        raise TypeError(error_message)
+                    value = self._to_R_dtype(value, original_key, 'Seurat')
 
                     # Remove the initial X_ from the reduction name and suffix
                     # with `'_'` when creating the key, like
@@ -5643,25 +5681,21 @@ class SingleCell:
                 obsp = {}
                 for key, value in self._obsp.items():
                     dtype = value.dtype
-                    if np.issubdtype(dtype, np.floating):
-                        value = value.astype(np.float64, copy=False)
-                    elif dtype == np.uint32:
-                        # ryp converts uint32 to int32 zero-copy, so skip the
-                        # cast
-                        pass
-                    elif np.issubdtype(dtype, np.integer):
-                        value = value.astype(np.int32, copy=False)
-                    else:
+                    if not np.issubdtype(dtype, np.integer) and \
+                            not np.issubdtype(dtype, np.floating):
                         error_message = (
                             f'obsp[{key!r}] has data type {dtype}, but it '
                             f'must be integer or floating-point to be '
                             f'convertible to Seurat')
                         raise TypeError(error_message)
-                    if value.indices.dtype == np.int64:
-                        value = value.shrink_indices(copy=True)
-                    obsp[key] = value
-                to_r(obsp, '.SingleCell.obsp', rownames=obs_names,
-                     colnames=obs_names)
+                    if value.nnz > 2_147_483_647:
+                        error_message = (
+                            f'obsp[{key!r}] has {value.nnz:,} non-zero '
+                            f'elements, more than 2,147,483,647 (INT32_MAX), '
+                            f'the maximum supported in R')
+                        raise ValueError(error_message)
+                    obsp[key] = self._to_dgCMatrix_dtypes(value)
+                to_r(obsp, '.SingleCell.obsp')
                 r('''
                 for (i in seq_along(.SingleCell.obsp)) {
                   rownames(.SingleCell.obsp[[i]]) <- .SingleCell.obs_names
@@ -5986,26 +6020,21 @@ class SingleCell:
                         f'{dtype.base_type()!r}, which is not supported when '
                         f'converting to a SingleCellExperiment object')
                     raise TypeError(error_message)
+        obs_names = self.obs_names
+        var_names = self.var_names
+        for names, names_name in (obs_names, 'obs_names'), \
+                (var_names, 'var_names'):
+            null_count = names.null_count()
+            if null_count:
+                error_message = (
+                    f'{names_name} contains {null_count:,} null values, but '
+                    f'must not contain any when converting to a '
+                    f'SingleCellExperiment object')
+                raise ValueError(error_message)
 
-        # The R sparse matrix class SingleCellExperiment uses (dgCMatrix)
-        # requires float64 data and int32 indices and indptr. Convert each of
-        # these three to the correct type, if not already correct.
-        X = X.astype(np.float64, copy=False)
-        if X.indices.dtype == np.int64:
-            X = X.shrink_indices(copy=True)
+        X = self._to_dgCMatrix_dtypes(X)
 
         try:
-            obs_names = self.obs_names
-            var_names = self.var_names
-            for names, names_name in (obs_names, 'obs_names'), \
-                    (var_names, 'var_names'):
-                null_count = names.null_count()
-                if null_count:
-                    error_message = (
-                        f'{names_name} contains {null_count:,} null values, '
-                        f'but must not contain any when converting to a '
-                        f'SingleCellExperiment object')
-                    raise ValueError(error_message)
             to_r(X.T, '.SingleCell.X.T')
             to_r(self._obs.drop(obs_names.name), '.SingleCell.obs',
                  rownames=obs_names)
@@ -6025,6 +6054,9 @@ class SingleCell:
                 for key, value in self._obsm.items():
                     if isinstance(value, pl.DataFrame):
                         continue
+
+                    value = self._to_R_dtype(value, key,
+                                             'SingleCellExperiment')
                     to_r(value, '.SingleCell.value', colnames=[
                         f'{key}_{i}' for i in range(1, value.shape[1] + 1)])
                     r('rownames(.SingleCell.value) = .SingleCell.obs_names')
@@ -14296,7 +14328,8 @@ class SingleCell:
                     batch_index += 1
             batch_labels = concatenate(batch_labels, num_threads=num_threads)
             num_batches = batch_index
-        PCs = concatenate(all_PCs, num_threads=num_threads)
+        PCs = all_PCs[0] if len(all_PCs) == 1 else \
+            concatenate(all_PCs, num_threads=num_threads)
         has_non_finite, non_finite_value = check_finite(PCs, num_threads)
         if has_non_finite:
             error_message = \

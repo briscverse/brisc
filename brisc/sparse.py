@@ -8,10 +8,10 @@ import operator
 from scipy import sparse
 from scipy.sparse._compressed import _cs_matrix
 from typing import Any
-from .utils import bitview, import_cython, max_threads, \
-    process_num_threads, sparse_equal, X_DTYPES
+from .utils import bitview, CASTABLE_DTYPES, import_cython, max_threads, \
+    process_num_threads, sparse_equal
 import_cython({'cysparse': (
-    'cast', 'check_bounds_only', 'check_bounds_and_negative_indices',
+    'check_bounds_only', 'check_bounds_and_negative_indices',
     'check_bounds_and_wrap_around', 'csr_column_index1', 'csr_column_index2',
     'csr_eliminate_zeros', 'csr_has_canonical_format',
     'csr_has_sorted_indices', 'csr_outer_index1', 'csr_outer_index2',
@@ -20,7 +20,7 @@ import_cython({'cysparse': (
     'csr_sample_values_sorted', 'csr_sort_indices', 'csr_tocsc',
     'get_csr_submatrix1', 'get_csr_submatrix1_check',
     'get_csr_submatrix1_sorted', 'get_csr_submatrix2',
-    'get_csr_submatrix2_sorted', 'wrap_around')})
+    'get_csr_submatrix2_sorted', 'wrap_around'), 'cyutils': 'cast'})
 
 
 def get_csr_submatrix(n_row, n_col, Ap, Aj, Ax, ir0, ir1, ic0, ic1,
@@ -908,17 +908,25 @@ class cs_matrix(_cs_matrix):
             return self.copy() if copy else self
         old_data = self.data
         old_dtype = old_data.dtype
-        if casting == 'unsafe' and old_dtype in X_DTYPES and \
-                dtype in X_DTYPES:
-            # Fast path
+        if old_dtype not in CASTABLE_DTYPES or dtype not in CASTABLE_DTYPES:
+            error_message = (
+                f'cannot cast from {old_dtype} to {dtype}: only boolean, '
+                f'integer, float32 and float64 dtypes can be cast')
+            raise TypeError(error_message)
+        if not np.can_cast(old_dtype, dtype, casting):
+            error_message = (
+                f'cannot cast from {old_dtype} to {dtype} according to the '
+                f'rule {casting!r}')
+            raise TypeError(error_message)
+        if not copy and dtype.kind in 'iu' and old_dtype.kind in 'biu' and \
+                dtype.itemsize == old_dtype.itemsize:
+            # Same-width integers (and bools to 1-byte integers) have the same
+            # bits, so return a view
+            new_data = old_data.view(dtype)
+        else:
             new_data = np.empty_like(old_data, dtype=dtype)
             cast(old_data, new_data, self._num_threads)
-            result = self._with_data(new_data, copy=copy)
-        else:
-            # Slow path
-            result = self._with_data(
-                old_data.astype(dtype, casting=casting, copy=True),
-                copy=copy)
+        result = self._with_data(new_data, copy=copy)
         result._num_threads = self._num_threads
         result._has_sorted_indices = self._has_sorted_indices
         result._has_canonical_format = self._has_canonical_format
