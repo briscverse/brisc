@@ -330,7 +330,7 @@ Each resolution adds a column to {attr}`~brisc.SingleCell.obs`: `cluster_0` thro
 
 ## Embedding
 
-To visualize the data, brisc embeds the cells in two dimensions. Most single-cell workflows use [UMAP](https://arxiv.org/abs/1802.03426):
+To visualize the data, brisc embeds the cells in two dimensions. brisc supports three embedding methods: {meth}`~brisc.SingleCell.umap` ([UMAP](https://arxiv.org/abs/1802.03426)), which most single-cell workflows use; {meth}`~brisc.SingleCell.pacmap` ([PaCMAP](https://arxiv.org/abs/2012.04456)), a relative of UMAP that was designed to capture global structure better; and {meth}`~brisc.SingleCell.localmap` ([LocalMAP](https://arxiv.org/abs/2412.15426)), a variant of PaCMAP that aims to prevent distinct clusters from collapsing into one another. Here, we use UMAP:
 
 ```python
 sc = sc.umap()
@@ -348,9 +348,7 @@ sc.plot_umap('cell_type', 'umap.png')
 :align: center
 :::
 
-UMAP is the slowest of brisc's embeddings, and there are two ways to go faster. To speed up UMAP itself, pass `hogwild=True`, which parallelizes its otherwise single-threaded optimization with [Hogwild!](https://arxiv.org/abs/1106.5730) gradient descent — much faster, but no longer reproducible, with runs varying slightly even at a fixed `seed`.
-
-Or switch to a faster method: {meth}`~brisc.SingleCell.pacmap` ([PaCMAP](https://arxiv.org/abs/2012.04456)), a relative of UMAP that also captures global structure better, or {meth}`~brisc.SingleCell.localmap` ([LocalMAP](https://arxiv.org/abs/2412.15426)), a newer relative of PaCMAP that further sharpens local cluster separation. Each has its own plotter — {meth}`~brisc.SingleCell.plot_pacmap` and {meth}`~brisc.SingleCell.plot_localmap`.
+PaCMAP and LocalMAP work the same way, storing their embeddings in `obsm['pacmap']` and `obsm['localmap']`, and each has its own plotting function: {meth}`~brisc.SingleCell.plot_pacmap` and {meth}`~brisc.SingleCell.plot_localmap`.
 
 ## Marker genes
 

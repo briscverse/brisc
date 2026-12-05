@@ -112,13 +112,17 @@ def cast(np.ndarray input, np.ndarray output, const unsigned num_threads):
 
 
 def check_finite(const float[:, ::1] array,
-                 unsigned num_threads):
-    # Check finiteness for a 2D float32 array with bit-level checks that
-    # `-Ofast` and `-ffinite-math-only` can't optimize away
+                 unsigned num_threads,
+                 num_cols=None):
+    # Check finiteness of a 2D float32 array (or its first `num_cols` columns)
+    # with bit-level checks `-Ofast` / `-ffinite-math-only` can't optimize out
     cdef unsigned row, col, bits, max_abs, thread_index, start, end, \
-        num_rows = array.shape[0], num_cols = array.shape[1]
+        num_rows = array.shape[0], num_checked_cols = array.shape[1]
     cdef bint has_nan = False, has_pos_inf = False, has_neg_inf = False, \
         thread_nan, thread_pos_inf, thread_neg_inf
+
+    if num_cols is not None:
+        num_checked_cols = num_cols
 
     num_threads = min(num_threads, num_rows)
     with nogil, parallel(num_threads=num_threads):
@@ -133,7 +137,7 @@ def check_finite(const float[:, ::1] array,
         # `== 0x7f800000` for `±inf`, and `> 0x7f800000` for any `NaN`
         max_abs = 0
         for row in range(start, end):
-            for col in range(num_cols):
+            for col in range(num_checked_cols):
                 # (Assigned first so Cython makes it thread-private)
                 bits = 0
                 memcpy(&bits, &array[row, col], sizeof(unsigned))
@@ -144,7 +148,7 @@ def check_finite(const float[:, ::1] array,
         if max_abs >= 0x7f800000u:
             thread_nan = thread_pos_inf = thread_neg_inf = False
             for row in range(start, end):
-                for col in range(num_cols):
+                for col in range(num_checked_cols):
                     bits = 0
                     memcpy(&bits, &array[row, col], sizeof(unsigned))
                     thread_nan = thread_nan | \
