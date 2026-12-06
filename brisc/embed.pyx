@@ -1973,7 +1973,7 @@ cdef inline float umap_negative_force_ratio(
             num_valid += 1
     if num_valid == 0:
         return <float> 1
-    sort(log_ratios, log_ratios + num_valid)
+    sort(&log_ratios[0], &log_ratios[num_valid])
     lower = sorted_quantile(log_ratios, num_valid, <float> 0.1)
     upper = sorted_quantile(log_ratios, num_valid, <float> 0.9)
     for sample in range(num_valid):
