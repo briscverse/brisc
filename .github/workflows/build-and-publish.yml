@@ -31,6 +31,8 @@ jobs:
           fetch-depth: 0   # setuptools-scm needs tags to compute the version
       - name: Build wheel
         uses: pypa/cibuildwheel@v4.3  # requires specifying an explicit minor version
+        with:
+          extras: uv
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
@@ -70,7 +72,7 @@ jobs:
   # The cp311-abi3 wheel covers every Python from 3.11 on, so test each tested
   # platform on the oldest and newest supported versions.
   test_linux_x86_64:
-    name: Test wheel (linux-x86_64, Python ${{ matrix.python }})
+    name: Test wheel (linux-x86_64)
     needs: [build_linux_x86_64]
     runs-on: ubuntu-latest
     env:
@@ -126,7 +128,7 @@ jobs:
           pytest --durations=15 tests/
 
   test_linux_arm64:
-    name: Test wheel (linux-arm64, Python ${{ matrix.python }})
+    name: Test wheel (linux-arm64)
     needs: [build_linux_arm64]
     runs-on: ubuntu-24.04-arm
     env:
@@ -137,7 +139,7 @@ jobs:
     steps: *test-steps
 
   test_macos_arm64:
-    name: Test wheel (macos-arm64, Python ${{ matrix.python }})
+    name: Test wheel (macos-arm64)
     needs: [build_macos_arm64]
     runs-on: macos-latest
     env:
@@ -149,7 +151,7 @@ jobs:
     steps: *test-steps
 
   test_windows_x86_64:
-    name: Test wheel (windows-x86_64, Python ${{ matrix.python }})
+    name: Test wheel (windows-x86_64)
     needs: [build_windows_x86_64]
     runs-on: windows-latest
     env:
