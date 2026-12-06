@@ -122,9 +122,13 @@ cdef inline void inv_stddev_csc(const float[::1] data,
     cdef double value, variance, sum, sum_of_squares, \
         inv_num_pairs_of_cells = 1.0 / (num_cells * (num_cells - 1))
 
-    if num_threads <= 1:
+    # Use the parallel version even when single-threaded, to get the same order
+    # of operations for any number of threads
+    with parallel(num_threads=num_threads):
+        thread_index = threadid()
         if scale:
-            for gene in range(num_genes):
+            for gene in range(thread_offsets[thread_index],
+                              thread_offsets[thread_index + 1]):
                 # Calculate the sum and squared sum for this gene, across
                 # cells with non-zero counts for the gene
                 start = <unsigned long long> indptr[gene]
@@ -133,8 +137,8 @@ cdef inline void inv_stddev_csc(const float[::1] data,
                 sum_of_squares = 0
                 for i in range(start, end):
                     value = <double> data[i]
-                    sum += value
-                    sum_of_squares += value * value
+                    sum = sum + value
+                    sum_of_squares = sum_of_squares + value * value
                 col_sum = <float> sum
 
                 # Calculate the inverse standard deviation from the sum and
@@ -144,8 +148,8 @@ cdef inline void inv_stddev_csc(const float[::1] data,
                 variance = inv_num_pairs_of_cells * (
                     num_cells * sum_of_squares - sum * sum)
                 stddev = <float> sqrt(max(variance, 0))
-                inv_stddev[gene] = \
-                    <float> 1 / stddev if stddev >= clip_val else <float> 0
+                inv_stddev[gene] = <float> 1 / stddev \
+                    if stddev >= clip_val else <float> 0
 
                 # Clip to `mean ± max_value * stddev`, and replace the column
                 # sum with the sum of the clipped elements. Genes whose
@@ -157,63 +161,22 @@ cdef inline void inv_stddev_csc(const float[::1] data,
                     upper_bound = mean + max_value * stddev
                     col_sum = 0
                     for i in range(start, end):
-                        clipped_value = \
-                            clip_and_shift(data[i], lower_bound, upper_bound)
+                        clipped_value = clip_and_shift(
+                            data[i], lower_bound, upper_bound)
                         clipped_data[i] = clipped_value
-                        col_sum += clipped_value
+                        col_sum = col_sum + clipped_value
                     lower_bounds[gene] = lower_bound
                     upper_bounds[gene] = upper_bound
                 col_sums[gene] = col_sum
         else:
-            for gene in range(num_genes):
+            for gene in range(thread_offsets[thread_index],
+                              thread_offsets[thread_index + 1]):
                 col_sum = 0
                 for i in range(<unsigned long long> indptr[gene],
                                <unsigned long long> indptr[gene + 1]):
-                    col_sum += data[i]
+                    col_sum = col_sum + data[i]
                 col_sums[gene] = col_sum
                 inv_stddev[gene] = 1
-    else:
-        with parallel(num_threads=num_threads):
-            thread_index = threadid()
-            if scale:
-                for gene in range(thread_offsets[thread_index],
-                                  thread_offsets[thread_index + 1]):
-                    start = <unsigned long long> indptr[gene]
-                    end = <unsigned long long> indptr[gene + 1]
-                    sum = 0
-                    sum_of_squares = 0
-                    for i in range(start, end):
-                        value = <double> data[i]
-                        sum = sum + value
-                        sum_of_squares = sum_of_squares + value * value
-                    col_sum = <float> sum
-                    variance = inv_num_pairs_of_cells * (
-                        num_cells * sum_of_squares - sum * sum)
-                    stddev = <float> sqrt(max(variance, 0))
-                    inv_stddev[gene] = <float> 1 / stddev \
-                        if stddev >= clip_val else <float> 0
-                    if clip:
-                        mean = <float> (sum / num_cells)
-                        lower_bound = mean - max_value * stddev
-                        upper_bound = mean + max_value * stddev
-                        col_sum = 0
-                        for i in range(start, end):
-                            clipped_value = clip_and_shift(
-                                data[i], lower_bound, upper_bound)
-                            clipped_data[i] = clipped_value
-                            col_sum = col_sum + clipped_value
-                        lower_bounds[gene] = lower_bound
-                        upper_bounds[gene] = upper_bound
-                    col_sums[gene] = col_sum
-            else:
-                for gene in range(thread_offsets[thread_index],
-                                  thread_offsets[thread_index + 1]):
-                    col_sum = 0
-                    for i in range(<unsigned long long> indptr[gene],
-                                   <unsigned long long> indptr[gene + 1]):
-                        col_sum = col_sum + data[i]
-                    col_sums[gene] = col_sum
-                    inv_stddev[gene] = 1
 
 
 cdef void matvec_csr_fast(const float[::1] data,
