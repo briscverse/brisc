@@ -44,6 +44,7 @@ include = ["brisc", "brisc.*"]
 [tool.cibuildwheel]
 # A single cp311-abi3 wheel per platform covers Python 3.11+ (see setup.py)
 build = "cp311-*"
+build-frontend = "build[uv]"
 skip = "*musllinux* *i686* *ppc64le* *s390x*"
 
 [tool.cibuildwheel.linux]
