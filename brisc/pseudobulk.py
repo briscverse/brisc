@@ -6097,16 +6097,16 @@ class Pseudobulk:
             if grouping:
                 if verbose:
                     print(f'[{cell_type}] Running voomByGroup...')
-                r(f'{prefix}.voom.result = voomByGroup('
+                r(f'{prefix}.voom.result = suppressMessages(voomByGroup('
                   f'{prefix}.X.T, {prefix}.group, {prefix}.design.matrix, '
                   f'{prefix}.library.size, save.plot={prefix}.save.plot, '
-                  f'print=FALSE)')
+                  f'print=FALSE))')
             else:
                 if verbose:
                     print(f'[{cell_type}] Running voom...')
-                r(f'{prefix}.voom.result = voom('
+                r(f'{prefix}.voom.result = suppressMessages(voom('
                   f'{prefix}.X.T, {prefix}.design.matrix, '
-                  f'{prefix}.library.size, save.plot={prefix}.save.plot)')
+                  f'{prefix}.library.size, save.plot={prefix}.save.plot))')
                 r(f'dimnames({prefix}.voom.result$weights) = '
                   f'dimnames({prefix}.voom.result$E)')
             if return_voom_info:
