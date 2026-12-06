@@ -287,8 +287,20 @@ cdef inline double ddot(int n, const double* dx, int incx, const double* dy,
     return cython_blas.ddot(&n, <double*> dx, &incx, <double*> dy, &incy)
 
 
-cdef inline double dnrm2(int n, const double* x, int incx) noexcept nogil:
-    return cython_blas.dnrm2(&n, <double*> x, &incx)
+cdef inline double dnrm2(int n, const double* x) noexcept nogil:
+    # The Euclidean norm, computed as by the reference BLAS's dnrm2 (before
+    # LAPACK 3.10) rather than by calling the BLAS: MKL 2026.2's dnrm2 gives
+    # results that depend on the input's alignment in memory
+    cdef int i
+    cdef double scale = 0, ssq = 1, absxi
+    for i in range(n):
+        absxi = abs(x[i])
+        if absxi > scale:
+            ssq = 1 + ssq * (scale / absxi) * (scale / absxi)
+            scale = absxi
+        elif absxi > 0:
+            ssq += (absxi / scale) * (absxi / scale)
+    return scale * sqrt(ssq)
 
 
 cdef inline int idamax(int n, const double* dx, int incx) noexcept nogil:
@@ -636,7 +648,7 @@ cdef void ehg131(const double* x, const double* y, const double* rw,
         vhit[j - 1] = 0
     for i1 in range(1, d + 1):
         delta[i1 - 1] = v[(vc - 1) + (i1 - 1) * nvmax] - v[(i1 - 1) * nvmax]
-    fd[0] = fd[0] * dnrm2(d, delta, 1)
+    fd[0] = fd[0] * dnrm2(d, delta)
     for identi in range(1, n + 1):
         pi[identi - 1] = identi
     ehg124(1, n, d, n, nv, nc, ncmax, vc, x, pi, a, xi, lo, hi, c, v, vhit,

@@ -20,7 +20,8 @@ from .utils import array_equal, bonferroni, cast_to_Enum, check_bounds, \
     to_tuple_checked, FLOAT_DTYPES, INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
 from .validated_dict import Obs, Var, X_
 import_cython({'cyutils': 'has_all_zero_columns',
-               'norm_factors': 'calc_norm_factors'})
+               'norm_factors': 'calc_norm_factors',
+               'rblas': 'patch_r_dnrm2'})
 
 
 class Pseudobulk:
@@ -5640,6 +5641,11 @@ class Pseudobulk:
         from ryp import r, to_py, to_r
         r('suppressPackageStartupMessages(library(limma))')
         r(Pseudobulk._voomByGroup_source_code)
+
+        # MKL 2026.2's dnrm2, which R's QR decomposition (and thus limma)
+        # uses, gives results that depend on the alignment of its input in
+        # memory, so redirect R's dnrm2 calls to a deterministic implementation
+        patch_r_dnrm2()
 
         # Check that all variables referenced by `formula` are Categorical,
         # Enum, Boolean, integer, or floating-point columns of `obs`. Make a
