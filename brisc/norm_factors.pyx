@@ -83,18 +83,12 @@ def calc_norm_factors(const numeric[:, ::1] X,
         norm_factor, total_weight, variance, weight, scale
     cdef bint large_enough_logR
     cdef uninitialized_vector[float] inverse_relative_library_size_buffer, \
-        log_normalized_X_ref_buffer, logR_buffer, absE_buffer, \
-        logR_rank_buffer, absE_rank_buffer
-    cdef uninitialized_vector[numeric] counts_buffer, ref_counts_buffer
-    cdef uninitialized_vector[unsigned] indices_buffer
+        log_normalized_X_ref_buffer
     cdef vector[vector[float]] thread_logR, thread_absE, \
         thread_logR_rank, thread_absE_rank
     cdef vector[vector[numeric]] thread_counts, thread_ref_counts
     cdef vector[vector[unsigned]] thread_indices
-    cdef float[::1] inverse_relative_library_size, log_normalized_X_ref, \
-        logR, absE, logR_rank, absE_rank
-    cdef numeric[::1] counts, ref_counts
-    cdef unsigned[::1] indices
+    cdef float[::1] inverse_relative_library_size, log_normalized_X_ref
 
     inverse_relative_library_size_buffer.resize(num_samples)
     log_normalized_X_ref_buffer.resize(num_genes)
@@ -118,28 +112,35 @@ def calc_norm_factors(const numeric[:, ::1] X,
         log_normalized_X_ref[j] = \
             log2(<float> count * inverse_ref_library_size)
 
-    # Calculate the normalization factor for each sample
+    # Calculate the normalization factor for each sample, in parallel across
+    # samples. Run the same code (with one thread) when single-threaded, so
+    # that the results can't depend on the number of threads.
     num_threads = min(num_threads, num_samples)
-    if num_threads <= 1:
-        logR_buffer.resize(num_genes)
-        absE_buffer.resize(num_genes)
-        logR_rank_buffer.resize(num_genes)
-        absE_rank_buffer.resize(num_genes)
-        counts_buffer.resize(num_genes)
-        ref_counts_buffer.resize(num_genes)
-        indices_buffer.resize(num_genes)
+    thread_logR.resize(num_threads)
+    thread_absE.resize(num_threads)
+    thread_logR_rank.resize(num_threads)
+    thread_absE_rank.resize(num_threads)
+    thread_counts.resize(num_threads)
+    thread_ref_counts.resize(num_threads)
+    thread_indices.resize(num_threads)
 
-        logR = <float[:num_genes]> logR_buffer.data()
-        absE = <float[:num_genes]> absE_buffer.data()
-        logR_rank = <float[:num_genes]> logR_rank_buffer.data()
-        absE_rank = <float[:num_genes]> absE_rank_buffer.data()
-        counts = <numeric[:num_genes]> counts_buffer.data()
-        ref_counts = <numeric[:num_genes]> ref_counts_buffer.data()
-        indices = <unsigned[:num_genes]> indices_buffer.data()
+    with nogil, parallel(num_threads=num_threads):
+        thread_index = threadid()
+        thread_logR[thread_index].resize(num_genes)
+        thread_absE[thread_index].resize(num_genes)
+        thread_logR_rank[thread_index].resize(num_genes)
+        thread_absE_rank[thread_index].resize(num_genes)
+        thread_counts[thread_index].resize(num_genes)
+        thread_ref_counts[thread_index].resize(num_genes)
+        thread_indices[thread_index].resize(num_genes)
 
-        for i in range(num_samples):
+        start_sample = (thread_index * num_samples) / num_threads
+        end_sample = ((thread_index + 1) * num_samples) / num_threads \
+            if thread_index != num_threads - 1 else num_samples
+        for i in range(start_sample, end_sample):
             inverse_library_size = <float> 1 / <float> library_size[i]
-            inverse_relative_library_size_i = inverse_relative_library_size[i]
+            inverse_relative_library_size_i = \
+                inverse_relative_library_size[i]
             large_enough_logR = False
             n = 0
             for j in range(num_genes):
@@ -148,7 +149,6 @@ def calc_norm_factors(const numeric[:, ::1] X,
                 ref_count = X[ref_sample, j]
                 if not ref_count:
                     continue
-
                 count = X[i, j]
                 if not count:
                     continue
@@ -170,15 +170,16 @@ def calc_norm_factors(const numeric[:, ::1] X,
 
                 # Store `logR`, `absE`, and the count for genes passing the
                 # infinite value and `A_cutoff` filters above
-                logR[n] = logR_
-                absE[n] = absE_
-                counts[n] = count
-                ref_counts[n] = ref_count
-                n += 1
+                thread_logR[thread_index][n] = logR_
+                thread_absE[thread_index][n] = absE_
+                thread_counts[thread_index][n] = count
+                thread_ref_counts[thread_index][n] = ref_count
+                n = n + 1
 
                 # Keep track of whether any gene's `logR` is above 1e-6 in
                 # magnitude for this sample
-                large_enough_logR |= abs(logR_) >= <float> 1e-6
+                large_enough_logR = \
+                    large_enough_logR | (abs(logR_) >= <float> 1e-6)
 
             # If every gene's `logR` is below 1e-6 in magnitude for this sample
             # (i.e. expression is extremely low across the board), set the
@@ -192,8 +193,12 @@ def calc_norm_factors(const numeric[:, ::1] X,
             hiL = n - loL
             loS = <unsigned>(n * sum_trim)
             hiS = n - loS
-            rankdata(&logR[0], &indices[0], &logR_rank[0], n)
-            rankdata(&absE[0], &indices[0], &absE_rank[0], n)
+            rankdata(&thread_logR[thread_index][0],
+                     &thread_indices[thread_index][0],
+                     &thread_logR_rank[thread_index][0], n)
+            rankdata(&thread_absE[thread_index][0],
+                     &thread_indices[thread_index][0],
+                     &thread_absE_rank[thread_index][0], n)
 
             # Calculate the norm factors themselves. Find genes with
             # intermediate ranks of both `logR` and `absE` (this is the
@@ -206,103 +211,24 @@ def calc_norm_factors(const numeric[:, ::1] X,
             norm_factor = 0
             total_weight = 0
             for j in range(n):
-                if loL + 1 <= logR_rank[j] <= hiL and \
-                        loS + 1 <= absE_rank[j] <= hiS:
-                    variance = <float> 1 / <float> counts[j] + \
-                        <float> 1 / <float> ref_counts[j] - \
+                if loL + 1 <= thread_logR_rank[thread_index][j] <= hiL \
+                        and loS + 1 <= thread_absE_rank[thread_index][j] \
+                        <= hiS:
+                    variance = \
+                        <float> 1 / \
+                            <float> thread_counts[thread_index][j] + \
+                        <float> 1 / \
+                            <float> thread_ref_counts[thread_index][j] - \
                         total_inverse_library_size
                     weight = <float> 1 / variance
-                    norm_factor += weight * logR[j]
-                    total_weight += weight
+                    norm_factor = \
+                        norm_factor + weight * thread_logR[thread_index][j]
+                    total_weight = total_weight + weight
             # Results will be missing if the two libraries share no
             # features with positive counts; in this case, set to 1
             norm_factor = \
                 exp2(norm_factor / total_weight) if total_weight else 1
             norm_factors[i] = norm_factor
-    else:
-        # Same as the single-threaded version, but with per-thread buffers
-        thread_logR.resize(num_threads)
-        thread_absE.resize(num_threads)
-        thread_logR_rank.resize(num_threads)
-        thread_absE_rank.resize(num_threads)
-        thread_counts.resize(num_threads)
-        thread_ref_counts.resize(num_threads)
-        thread_indices.resize(num_threads)
-
-        with nogil, parallel(num_threads=num_threads):
-            thread_index = threadid()
-            thread_logR[thread_index].resize(num_genes)
-            thread_absE[thread_index].resize(num_genes)
-            thread_logR_rank[thread_index].resize(num_genes)
-            thread_absE_rank[thread_index].resize(num_genes)
-            thread_counts[thread_index].resize(num_genes)
-            thread_ref_counts[thread_index].resize(num_genes)
-            thread_indices[thread_index].resize(num_genes)
-
-            start_sample = (thread_index * num_samples) / num_threads
-            end_sample = ((thread_index + 1) * num_samples) / num_threads \
-                if thread_index != num_threads - 1 else num_samples
-            for i in range(start_sample, end_sample):
-                inverse_library_size = <float> 1 / <float> library_size[i]
-                inverse_relative_library_size_i = \
-                    inverse_relative_library_size[i]
-                large_enough_logR = False
-                n = 0
-                for j in range(num_genes):
-                    ref_count = X[ref_sample, j]
-                    if not ref_count:
-                        continue
-                    count = X[i, j]
-                    if not count:
-                        continue
-                    logR_ = log2(inverse_relative_library_size_i * (
-                        <float> count / <float> ref_count))
-                    absE_ = <float> 0.5 * (
-                        log2(<float> count * inverse_library_size) +
-                        log_normalized_X_ref[j])
-                    if absE_ <= A_cutoff:
-                        continue
-                    thread_logR[thread_index][n] = logR_
-                    thread_absE[thread_index][n] = absE_
-                    thread_counts[thread_index][n] = count
-                    thread_ref_counts[thread_index][n] = ref_count
-                    n = n + 1
-                    large_enough_logR = \
-                        large_enough_logR | (abs(logR_) >= <float> 1e-6)
-                if not large_enough_logR:
-                    norm_factors[i] = 1
-                    continue
-                loL = <unsigned>(n * logratio_trim)
-                hiL = n - loL
-                loS = <unsigned>(n * sum_trim)
-                hiS = n - loS
-                rankdata(&thread_logR[thread_index][0],
-                         &thread_indices[thread_index][0],
-                         &thread_logR_rank[thread_index][0], n)
-                rankdata(&thread_absE[thread_index][0],
-                         &thread_indices[thread_index][0],
-                         &thread_absE_rank[thread_index][0], n)
-                total_inverse_library_size = \
-                    inverse_library_size + inverse_ref_library_size
-                norm_factor = 0
-                total_weight = 0
-                for j in range(n):
-                    if loL + 1 <= thread_logR_rank[thread_index][j] <= hiL \
-                            and loS + 1 <= thread_absE_rank[thread_index][j] \
-                            <= hiS:
-                        variance = \
-                            <float> 1 / \
-                                <float> thread_counts[thread_index][j] + \
-                            <float> 1 / \
-                                <float> thread_ref_counts[thread_index][j] - \
-                            total_inverse_library_size
-                        weight = <float> 1 / variance
-                        norm_factor = \
-                            norm_factor + weight * thread_logR[thread_index][j]
-                        total_weight = total_weight + weight
-                norm_factor = \
-                    exp2(norm_factor / total_weight) if total_weight else 1
-                norm_factors[i] = norm_factor
 
     # Normalize factors across samples so that they multiply to 1
     scale = 0
