@@ -2,7 +2,6 @@
 
 from cython.parallel cimport parallel, prange, threadid
 from libc.float cimport FLT_MAX
-from libc.math cimport INFINITY
 from libcpp.algorithm cimport nth_element, sort
 from libcpp.cmath cimport abs, exp, log, log1p, sqrt
 from .cyutils cimport get_thread_offset, max_heap_pop, max_heap_replace_top, \
@@ -199,11 +198,9 @@ cdef inline double binom_logsf(const unsigned k,
     # Edgeworth-corrected normal right at the mean) when n * p * (1 - p) is
     # large and k is away from the endpoints (where betacf takes O(sqrt(n))
     # iterations), and exact betacf otherwise (which converges in <= ~25
-    # iterations there).
+    # iterations there). Requires k < n and p > 0.
     cdef double a, b, q, npq, mu, diff, sigma, z, z_corr, log_bt, log_q
 
-    if k >= n or p <= 0.0:
-        return -INFINITY
     if p >= 1.0:
         return 0.0
 

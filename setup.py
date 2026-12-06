@@ -205,20 +205,16 @@ try:
                 extra_compile_args=compiler_flags,
                 extra_link_args=linker_flags))
         # normalize.pyx must be compiled without reassociation, which would
-        # break log1p()'s rounding correction, and without reciprocal math or
-        # finite-math assumptions (or fused multiply-add on Mac), which cause
-        # roundoff differences between vectorized and non-vectorized code
-        # paths. MSVC can't disable these individually, so it uses /fp:precise
-        # instead of /fp:fast.
+        # break log1p()'s rounding correction and can order the same sum
+        # differently in the CSR and CSC loops, and without reciprocal math or
+        # finite-math assumptions, which let Clang and GCC respectively replace
+        # vectorized (but not scalar) division with a reciprocal approximation
+        # that is less accurate and, in log1p(), slower. MSVC can't disable
+        # these individually, so it uses /fp:precise instead of /fp:fast.
         if windows:
             normalize_compiler_flags = [
                 '/fp:precise' if flag == '/fp:fast' else flag
                 for flag in compiler_flags]
-        elif mac:
-            normalize_compiler_flags = compiler_flags + [
-                '-fno-associative-math', '-fno-reciprocal-math',
-                '-fno-finite-math-only', '-ffp-contract=off',
-                '-Wno-error=overriding-option']
         else:
             normalize_compiler_flags = compiler_flags + [
                 '-fno-associative-math', '-fno-reciprocal-math',
