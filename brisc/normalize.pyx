@@ -3,7 +3,7 @@ from libc.string cimport memcpy
 from libcpp.vector cimport vector
 from .cyutils cimport get_thread_offset
 from .numa cimport numa_vector, uninitialized_vector
-from .types cimport numeric, signed_integer, unsigned_long_long_
+from .types cimport signed_integer, unsigned_long_long_, unsigned_numeric
 
 
 cdef extern from *:
@@ -130,7 +130,7 @@ cdef inline float fixed_point_mean(const unsigned long long* sums,
                     num_QCed_cells)
 
 
-def normalize_csr(const numeric[::1] data,
+def normalize_csr(const unsigned_numeric[::1] data,
                   const signed_integer[::1] indices,
                   const signed_integer[::1] indptr,
                   char[::1] QC_column,
@@ -362,7 +362,7 @@ def normalize_csr(const numeric[::1] data,
                             normalized_data[j] *= new_inverse_size_factor
 
 
-def normalize_csc(const numeric[::1] data,
+def normalize_csc(const unsigned_numeric[::1] data,
                   const signed_integer[::1] indices,
                   const signed_integer[::1] indptr,
                   char[::1] QC_column,

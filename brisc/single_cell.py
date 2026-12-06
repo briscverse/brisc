@@ -12108,6 +12108,11 @@ class SingleCell:
             not checked for, due to speed considerations. In the unlikely event
             that your dataset contains explicit zeros, remove them by running
             `sc.X.eliminate_zeros()` (an in-place operation) first.
+
+        Note:
+            This function may give an incorrect output if the count matrix
+            contains negative values: this is not checked for, due to speed
+            considerations.
         """
         # Check that `X` is present
         if self._X is None:
@@ -12178,7 +12183,8 @@ class SingleCell:
             sparse_array = csc_array
         num_cells = X.shape[0]
         if inplace:
-            normalize(data=X.data, indices=X.indices, indptr=X.indptr,
+            normalize(data=X.data, indices=X.indices,
+                      indptr=X.indptr,
                       QC_column=QC_column.to_numpy()
                                 if QC_column is not None else
                                 np.array([], dtype=bool),
@@ -12191,7 +12197,8 @@ class SingleCell:
             normalized_data = numa_zeros(len(X.data), dtype=np.float32,
                                          num_threads=num_threads)
             original_num_threads = X._num_threads
-            normalize(data=X.data, indices=X.indices, indptr=X.indptr,
+            normalize(data=unsigned_view(X.data), indices=X.indices,
+                      indptr=X.indptr,
                       QC_column=QC_column.to_numpy()
                                 if QC_column is not None else
                                 np.array([], dtype=bool),

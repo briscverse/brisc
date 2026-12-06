@@ -14,17 +14,6 @@ ctypedef fused bit_width:
     unsigned long long
 
 
-ctypedef fused numeric:
-    short
-    unsigned short
-    int
-    unsigned
-    long long
-    unsigned long long
-    float
-    double
-
-
 ctypedef fused unsigned_numeric:
     unsigned short
     unsigned
