@@ -5,12 +5,10 @@ import pytest
 # neighbors()
 
 @pytest.fixture(scope="session")
-def golden_neighbors(sc_orig):
+def golden_neighbors(sc_pca, sc_neighbors):
     return {
-        kmeans: sc_orig.qc(subset=True, allow_float=True, verbose=False)
-                       .hvg().normalize().pca()
-                       .neighbors(num_threads=1, kmeans_barbar=kmeans)
-        for kmeans in (False, True)
+        False: sc_neighbors,
+        True: sc_pca.neighbors(num_threads=1, kmeans_barbar=True),
     }
 
 
@@ -18,11 +16,10 @@ def golden_neighbors(sc_orig):
                          ids=["random_init", "kmeans_barbar_init"])
 @pytest.mark.parametrize("qc_column", [False, True], ids=["subset", "qc_col"])
 @pytest.mark.parametrize("num_threads", [1, 2])
-def test_neighbors(sc_orig, golden_neighbors, kmeans_barbar, qc_column,
-                   num_threads):
-    sc = sc_orig.qc(allow_float=True, verbose=False, subset=not qc_column)\
-                .hvg().normalize().pca()\
-                .neighbors(num_threads=num_threads, kmeans_barbar=kmeans_barbar)
+def test_neighbors(sc_pca, sc_pca_col, golden_neighbors, kmeans_barbar,
+                   qc_column, num_threads):
+    sc = sc_pca_col if qc_column else sc_pca
+    sc = sc.neighbors(num_threads=num_threads, kmeans_barbar=kmeans_barbar)
     if qc_column:
         sc = sc.filter_obs("passed_QC").drop_obs("passed_QC")
     assert sc == golden_neighbors[kmeans_barbar]
@@ -30,20 +27,12 @@ def test_neighbors(sc_orig, golden_neighbors, kmeans_barbar, qc_column,
 
 # shared_neighbors()
 
-@pytest.fixture(scope="session")
-def golden_shared_neighbors(sc_orig):
-    return sc_orig.qc(subset=True, allow_float=True, verbose=False)\
-                  .hvg().normalize().pca().neighbors()\
-                  .shared_neighbors(num_threads=1)
-
-
 @pytest.mark.parametrize("qc_column", [False, True], ids=["subset", "qc_col"])
 @pytest.mark.parametrize("num_threads", [1, 2])
-def test_shared_neighbors(sc_orig, golden_shared_neighbors, qc_column,
+def test_shared_neighbors(sc_neighbors, sc_neighbors_col, sc_snn, qc_column,
                           num_threads):
-    sc = sc_orig.qc(allow_float=True, verbose=False, subset=not qc_column)\
-                .hvg().normalize().pca().neighbors()\
-                .shared_neighbors(num_threads=num_threads)
+    sc = sc_neighbors_col if qc_column else sc_neighbors
+    sc = sc.shared_neighbors(num_threads=num_threads)
     if qc_column:
         sc = sc.filter_obs("passed_QC").drop_obs("passed_QC")
-    assert sc == golden_shared_neighbors
+    assert sc == sc_snn

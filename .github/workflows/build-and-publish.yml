@@ -87,6 +87,10 @@ jobs:
           pattern: cibw-wheels-${{ matrix.os }}-*
           merge-multiple: true
           path: wheelhouse
+      - name: Exclude micromamba and cache from Windows Defender
+        if: startsWith(matrix.os, 'windows')
+        shell: pwsh
+        run: Add-MpPreference -ExclusionPath "$env:USERPROFILE\micromamba", "$env:USERPROFILE\.cache", "${{ runner.temp }}", "${{ github.workspace }}"
       - name: Create conda env
         uses: mamba-org/setup-micromamba@v3
         with:
@@ -95,9 +99,7 @@ jobs:
           post-cleanup: none   # avoids a micromamba Windows deinit bug
           create-args: >-
             -c conda-forge
-            python=${{ matrix.python }} pytest pip huggingface_hub
-            anndata h5py matplotlib-base numpy pandas polars pyarrow
-            ryp scipy
+            python=${{ matrix.python }} pytest pip h5py numpy polars pyarrow ryp scipy
             ${{ matrix.os == 'ubuntu-latest' && 'libblas=*=*mkl' || '' }}
             ${{ startsWith(matrix.os, 'macos') && 'libblas=*=*newaccelerate' || '' }}
             ${{ startsWith(matrix.os, 'windows') && 'r-biocmanager' || '-c bioconda bioconductor-limma' }}
@@ -114,7 +116,7 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then
             export VECLIB_MAXIMUM_THREADS=1
           fi
-          pytest tests/
+          pytest --durations=15 tests/
 
   publish:
     needs: [build_wheels, build_sdist, test]

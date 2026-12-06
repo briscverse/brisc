@@ -7,10 +7,9 @@ _METHODS = ["logCP10k", "log1pPF", "PFlog1pPF"]
 
 
 @pytest.fixture(scope="session")
-def golden_normalize(sc_orig):
+def golden_normalize(sc_qc):
     return {
-        method: sc_orig.qc(subset=True, allow_float=True, verbose=False)
-                       .normalize(method=method, num_threads=1)
+        method: sc_qc.normalize(method=method, num_threads=1)
         for method in _METHODS
     }
 
@@ -19,12 +18,11 @@ def golden_normalize(sc_orig):
 @pytest.mark.parametrize("csc", [False, True], ids=["csr", "csc"])
 @pytest.mark.parametrize("qc_column", [False, True], ids=["subset", "qc_col"])
 @pytest.mark.parametrize("num_threads", [1, 2])
-def test_normalize(sc_orig, golden_normalize, method, csc, qc_column,
-                   num_threads):
+def test_normalize(sc_qc, sc_qc_col, sc_qc_csc, sc_qc_col_csc,
+                   golden_normalize, method, csc, qc_column, num_threads):
     golden = golden_normalize[method]
-    sc = sc_orig.qc(allow_float=True, verbose=False, subset=not qc_column)
-    if csc:
-        sc = sc.tocsc()
+    sc = (sc_qc_col_csc if csc else sc_qc_col) if qc_column else \
+        (sc_qc_csc if csc else sc_qc)
     sc = sc.normalize(method=method, num_threads=num_threads)
     if qc_column:
         sc = sc.filter_obs("passed_QC")
