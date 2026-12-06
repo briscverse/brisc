@@ -2,8 +2,9 @@
 # pseudobulk-style approach)
 
 from cython.parallel cimport parallel, prange, threadid
-from .cyutils cimport get_thread_offset, numa_vector, numeric, \
-    signed_integer, unsigned_
+from .cyutils cimport get_thread_offset
+from .numa cimport numa_vector
+from .types cimport signed_integer, unsigned_, unsigned_numeric
 
 
 def get_detection_rate(const unsigned[:, ::1] detection_count,
@@ -231,7 +232,7 @@ def groupby_getnnz_csc_for_gene_subset(const signed_integer[::1] indices,
 
 
 def groupby_getnnz_and_total_csc_for_gene_subset(
-        const numeric[::1] data,
+        const unsigned_numeric[::1] data,
         const signed_integer[::1] indices,
         const signed_integer[::1] indptr,
         const int[::1] group_map,
@@ -487,7 +488,7 @@ def groupby_getnnz_csr_for_gene_subset(const signed_integer[::1] indices,
 
 
 def groupby_getnnz_and_total_csr_for_gene_subset(
-        const numeric[::1] data,
+        const unsigned_numeric[::1] data,
         const signed_integer[::1] indices,
         const signed_integer[::1] indptr,
         const unsigned[::1] group_indices,
@@ -604,7 +605,7 @@ def groupby_getnnz_and_total_csr_for_gene_subset(
                 total[group, gene_index] = gene_total
 
 
-def groupby_sum_csr(const numeric[::1] data,
+def groupby_sum_csr(const unsigned_numeric[::1] data,
                     const signed_integer[::1] indices,
                     const signed_integer[::1] indptr,
                     const unsigned[::1] group_indices,
@@ -651,7 +652,7 @@ def groupby_sum_csr(const numeric[::1] data,
                         <unsigned long long> data[gene]
 
 
-def groupby_sum_csc(const numeric[::1] data,
+def groupby_sum_csc(const unsigned_numeric[::1] data,
                     const signed_integer[::1] indices,
                     const signed_integer[::1] indptr,
                     const int[::1] group_map,

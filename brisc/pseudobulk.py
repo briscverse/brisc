@@ -17,7 +17,8 @@ from .type_aliases import Indexer, Scalar, SingleCellColumn, PseudobulkColumn
 from .utils import array_equal, bonferroni, cast_to_Enum, check_bounds, \
     check_dtype, check_seed, check_type, check_types, concatenate, fdr, \
     import_cython, is_in, max_threads, plural, process_num_threads, to_tuple, \
-    to_tuple_checked, FLOAT_DTYPES, INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
+    to_tuple_checked, unsigned_view, FLOAT_DTYPES, INTEGER_DTYPES, \
+    NUMERIC_DTYPES, X_DTYPES
 from .validated_dict import Obs, Var, X_
 import_cython({'cyutils': 'has_all_zero_columns',
                'norm_factors': 'calc_norm_factors',
@@ -4338,7 +4339,7 @@ class Pseudobulk:
             raise ValueError(error_message)
 
         # Raise an error if there are any all-zero columns (genes)
-        if has_all_zero_columns(X=X):
+        if has_all_zero_columns(X=unsigned_view(X)):
             error_message = (
                 f'[{cell_type}] some genes have all-zero counts; did you '
                 f'forget to run Pseudobulk.qc()?')
@@ -4363,9 +4364,10 @@ class Pseudobulk:
 
         # Calculate norm factors
         norm_factors = np.empty(num_samples, dtype=np.float32)
-        calc_norm_factors(X=X, logratio_trim=logratio_trim, sum_trim=sum_trim,
-                          A_cutoff=A_cutoff, ref_sample=ref_sample,
-                          norm_factors=norm_factors, library_size=library_size,
+        calc_norm_factors(X=unsigned_view(X), logratio_trim=logratio_trim,
+                          sum_trim=sum_trim, A_cutoff=A_cutoff,
+                          ref_sample=ref_sample, norm_factors=norm_factors,
+                          library_size=library_size.astype(np.float32),
                           num_threads=num_threads)
 
         return norm_factors  # this is actually `library_size * norm_factors`
@@ -4450,6 +4452,11 @@ class Pseudobulk:
             A new Pseudobulk dataset where `obs[library_size_column]` contains
             the norm factor-corrected library sizes for each cell type: raw
             library sizes (column sums) times norm factors.
+
+        Note:
+            This function may give an incorrect output if any count matrix
+            contains negative values: this is not checked for, due to speed
+            considerations.
         """
         # Get the list of cell types to calculate library sizes for
         cell_types, cell_type_description = \

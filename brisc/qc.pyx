@@ -3,8 +3,9 @@
 from cython.parallel cimport parallel, prange, threadid
 from libcpp.algorithm cimport lower_bound
 from libcpp.vector cimport vector
-from .cyutils cimport atomic_and, get_thread_offset, numa_vector, numeric, \
-    signed_integer
+from .cyutils cimport atomic_and, get_thread_offset
+from .numa cimport numa_vector
+from .types cimport signed_integer, unsigned_numeric
 
 
 def malat1_mask_csr(
@@ -128,7 +129,7 @@ def malat1_mask_csr_scan(
                         break
 
 
-def mito_mask_csr(const numeric[::1] data,
+def mito_mask_csr(const unsigned_numeric[::1] data,
                   const signed_integer[::1] indices,
                   const signed_integer[::1] indptr,
                   char[::1] mt_genes,
@@ -170,7 +171,7 @@ def mito_mask_csr(const numeric[::1] data,
                     <float> mt_sum / row_sum) <= max_mito_fraction
 
 
-def mito_mask_csc(const numeric[::1] data,
+def mito_mask_csc(const unsigned_numeric[::1] data,
                   const signed_integer[::1] indices,
                   const signed_integer[::1] indptr,
                   char[::1] mt_genes,
@@ -244,7 +245,7 @@ def mito_mask_csc(const numeric[::1] data,
                     <float> mt_sum / row_sum <= max_mito_fraction
 
 
-def qc_metrics_csr(const numeric[::1] data,
+def qc_metrics_csr(const unsigned_numeric[::1] data,
                    const signed_integer[::1] indices,
                    const signed_integer[::1] indptr,
                    char[::1] mt_genes,
@@ -289,7 +290,7 @@ def qc_metrics_csr(const numeric[::1] data,
                 mito_fraction[row] = <float> mt_sum / row_sum
 
 
-def qc_metrics_csc(const numeric[::1] data,
+def qc_metrics_csc(const unsigned_numeric[::1] data,
                    const signed_integer[::1] indices,
                    const signed_integer[::1] indptr,
                    char[::1] mt_genes,

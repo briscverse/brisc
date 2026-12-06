@@ -2,10 +2,11 @@
 
 from cython.parallel cimport parallel, prange, threadid
 from libcpp.vector cimport vector
-from .cyutils cimport get_thread_offset, numeric, signed_integer
+from .cyutils cimport get_thread_offset
+from .types cimport signed_integer, unsigned_numeric
 
 
-def gene_mean_and_variance_csr(const numeric[::1] data,
+def gene_mean_and_variance_csr(const unsigned_numeric[::1] data,
                                const signed_integer[::1] indices,
                                const signed_integer[::1] indptr,
                                const long long[::1] cell_indices,
@@ -138,7 +139,7 @@ def gene_mean_and_variance_csr(const numeric[::1] data,
                     <double> total_sum * <double> total_sum))
 
 
-def gene_mean_and_variance_csc(const numeric[::1] data,
+def gene_mean_and_variance_csc(const unsigned_numeric[::1] data,
                                const signed_integer[::1] indices,
                                const signed_integer[::1] indptr,
                                char[::1] cell_mask,
@@ -250,7 +251,7 @@ def gene_mean_and_variance_csc(const numeric[::1] data,
             <double> sum_arr[gene] * <double> sum_arr[gene]))
 
 
-def clipped_sum_csr(const numeric[::1] data,
+def clipped_sum_csr(const unsigned_numeric[::1] data,
                     const signed_integer[::1] indices,
                     const signed_integer[::1] indptr,
                     const unsigned long long num_cells,
@@ -377,7 +378,7 @@ def clipped_sum_csr(const numeric[::1] data,
                     num_out_of_range * clip_val[gene] * clip_val[gene]
 
 
-def clipped_sum_csc(const numeric[::1] data,
+def clipped_sum_csc(const unsigned_numeric[::1] data,
                     const signed_integer[::1] indices,
                     const signed_integer[::1] indptr,
                     char[::1] cell_mask,

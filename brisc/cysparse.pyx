@@ -5,8 +5,10 @@ from cython.parallel cimport parallel, prange, threadid
 from libc.string cimport memcpy
 from libcpp.algorithm cimport lower_bound
 from libcpp.vector cimport vector
-from .cyutils cimport atomic_and, atomic_or, bit_width, get_thread_offset, \
-    numa_vector, numeric, signed_integer, unsigned_integer, unsigned_integer2
+from .cyutils cimport atomic_and, atomic_or, get_thread_offset
+from .numa cimport numa_vector
+from .types cimport bit_width, signed_integer, unsigned_integer, \
+    unsigned_integer2, unsigned_numeric
 
 
 # Code to sort two arrays, one with indices and one with corresponding data, by
@@ -540,10 +542,11 @@ def csr_row_index(const unsigned n_row_idx,
                   const unsigned_integer[::1] rows,
                   const signed_integer[::1] Ap,
                   const signed_integer[::1] Aj,
-                  const bit_width[::1] Ax,
+                  const unsigned char[::1] Ax,
                   signed_integer[::1] Bp,
                   signed_integer[::1] Bj,
-                  bit_width[::1] Bx,
+                  unsigned char[::1] Bx,
+                  const unsigned long long itemsize,
                   unsigned num_threads):
 
     cdef unsigned i
@@ -561,8 +564,9 @@ def csr_row_index(const unsigned n_row_idx,
             # Bx[dest_row_start:dest_row_end] = Ax[row_start:row_end]
             memcpy(&Bj[dest_row_start], &Aj[row_start],
                    (row_end - row_start) * sizeof(signed_integer))
-            memcpy(&Bx[dest_row_start], &Ax[row_start],
-                   (row_end - row_start) * sizeof(bit_width))
+            memcpy(&Bx[dest_row_start * itemsize],
+                   &Ax[row_start * itemsize],
+                   (row_end - row_start) * itemsize)
             dest_row_start = dest_row_end
 
             # Check for KeyboardInterrupts
@@ -579,8 +583,9 @@ def csr_row_index(const unsigned n_row_idx,
             # Bx[dest_row_start:dest_row_end] = Ax[row_start:row_end]
             memcpy(&Bj[dest_row_start], &Aj[row_start],
                    (row_end - row_start) * sizeof(signed_integer))
-            memcpy(&Bx[dest_row_start], &Ax[row_start],
-                   (row_end - row_start) * sizeof(bit_width))
+            memcpy(&Bx[dest_row_start * itemsize],
+                   &Ax[row_start * itemsize],
+                   (row_end - row_start) * itemsize)
 
             # Check for KeyboardInterrupts
             if i % 8192 == 8191:
@@ -592,10 +597,11 @@ def csr_row_index_check(const unsigned n_row_idx,
                         const unsigned_integer[::1] rows,
                         const signed_integer[::1] Ap,
                         const signed_integer[::1] Aj,
-                        const bit_width[::1] Ax,
+                        const unsigned char[::1] Ax,
                         signed_integer[::1] Bp,
                         signed_integer[::1] Bj,
-                        bit_width[::1] Bx,
+                        unsigned char[::1] Bx,
+                        const unsigned long long itemsize,
                         unsigned num_threads):
     cdef unsigned i
     cdef signed_integer row, row_start, row_end, dest_row_start, \
@@ -619,8 +625,9 @@ def csr_row_index_check(const unsigned n_row_idx,
             # Bx[dest_row_start:dest_row_end] = Ax[row_start:row_end]
             memcpy(&Bj[dest_row_start], &Aj[row_start],
                    (row_end - row_start) * sizeof(signed_integer))
-            memcpy(&Bx[dest_row_start], &Ax[row_start],
-                   (row_end - row_start) * sizeof(bit_width))
+            memcpy(&Bx[dest_row_start * itemsize],
+                   &Ax[row_start * itemsize],
+                   (row_end - row_start) * itemsize)
             dest_row_start = dest_row_end
 
             if i % 8192 == 8191:
@@ -641,8 +648,9 @@ def csr_row_index_check(const unsigned n_row_idx,
             # Bx[dest_row_start:dest_row_end] = Ax[row_start:row_end]
             memcpy(&Bj[dest_row_start], &Aj[row_start],
                    (row_end - row_start) * sizeof(signed_integer))
-            memcpy(&Bx[dest_row_start], &Ax[row_start],
-                   (row_end - row_start) * sizeof(bit_width))
+            memcpy(&Bx[dest_row_start * itemsize],
+                   &Ax[row_start * itemsize],
+                   (row_end - row_start) * itemsize)
 
             if i % 8192 == 8191:
                 with gil:
@@ -656,10 +664,11 @@ def csr_row_slice(const long long start,
                   const unsigned num_iterations,
                   const signed_integer[::1] Ap,
                   const signed_integer[::1] Aj,
-                  const bit_width[::1] Ax,
+                  const unsigned char[::1] Ax,
                   signed_integer[::1] Bp,
                   signed_integer[::1] Bj,
-                  bit_width[::1] Bx,
+                  unsigned char[::1] Bx,
+                  const unsigned long long itemsize,
                   unsigned num_threads):
 
     cdef unsigned i, row
@@ -677,8 +686,9 @@ def csr_row_slice(const long long start,
             # Bx[dest_row_start:dest_row_end] = Ax[row_start:row_end]
             memcpy(&Bj[dest_row_start], &Aj[row_start],
                    (row_end - row_start) * sizeof(signed_integer))
-            memcpy(&Bx[dest_row_start], &Ax[row_start],
-                   (row_end - row_start) * sizeof(bit_width))
+            memcpy(&Bx[dest_row_start * itemsize],
+                   &Ax[row_start * itemsize],
+                   (row_end - row_start) * itemsize)
             dest_row_start = dest_row_end
 
             # Check for KeyboardInterrupts
@@ -696,8 +706,9 @@ def csr_row_slice(const long long start,
             # Bx[dest_row_start:dest_row_end] = Ax[row_start:row_end]
             memcpy(&Bj[dest_row_start], &Aj[row_start],
                    (row_end - row_start) * sizeof(signed_integer))
-            memcpy(&Bx[dest_row_start], &Ax[row_start],
-                   (row_end - row_start) * sizeof(bit_width))
+            memcpy(&Bx[dest_row_start * itemsize],
+                   &Ax[row_start * itemsize],
+                   (row_end - row_start) * itemsize)
 
             # Check for KeyboardInterrupts
             if i % 8192 == 8191:
@@ -710,10 +721,11 @@ def csr_row_slice_check(const long long start,
                         const unsigned num_iterations,
                         const signed_integer[::1] Ap,
                         const signed_integer[::1] Aj,
-                        const bit_width[::1] Ax,
+                        const unsigned char[::1] Ax,
                         signed_integer[::1] Bp,
                         signed_integer[::1] Bj,
-                        bit_width[::1] Bx,
+                        unsigned char[::1] Bx,
+                        const unsigned long long itemsize,
                         unsigned num_threads):
 
     cdef unsigned i, row
@@ -737,8 +749,9 @@ def csr_row_slice_check(const long long start,
             # Bx[dest_row_start:dest_row_end] = Ax[row_start:row_end]
             memcpy(&Bj[dest_row_start], &Aj[row_start],
                    (row_end - row_start) * sizeof(signed_integer))
-            memcpy(&Bx[dest_row_start], &Ax[row_start],
-                   (row_end - row_start) * sizeof(bit_width))
+            memcpy(&Bx[dest_row_start * itemsize],
+                   &Ax[row_start * itemsize],
+                   (row_end - row_start) * itemsize)
             dest_row_start = dest_row_end
 
             if i % 8192 == 8191:
@@ -759,8 +772,9 @@ def csr_row_slice_check(const long long start,
             # Bx[dest_row_start:dest_row_end] = Ax[row_start:row_end]
             memcpy(&Bj[dest_row_start], &Aj[row_start],
                    (row_end - row_start) * sizeof(signed_integer))
-            memcpy(&Bx[dest_row_start], &Ax[row_start],
-                   (row_end - row_start) * sizeof(bit_width))
+            memcpy(&Bx[dest_row_start * itemsize],
+                   &Ax[row_start * itemsize],
+                   (row_end - row_start) * itemsize)
 
             if i % 8192 == 8191:
                 with gil:
@@ -983,14 +997,14 @@ def csr_outer_index2(const unsigned_integer[::1] row_indices,
 def csr_sample_values(const unsigned n_row,
                       const signed_integer[::1] Ap,
                       const signed_integer[::1] Aj,
-                      const numeric[::1] Ax,
+                      const unsigned_numeric[::1] Ax,
                       const signed_integer n_samples,
                       const unsigned_integer[::1] Bi,
                       const unsigned_integer2[::1] Bj,
-                      numeric[::1] Bx,
+                      unsigned_numeric[::1] Bx,
                       unsigned num_threads):
     cdef signed_integer n, i, j, row_start, row_end, offset, jj
-    cdef numeric x
+    cdef unsigned_numeric x
 
     num_threads = min(num_threads, <unsigned> n_samples)
     if num_threads <= 1:
@@ -1078,14 +1092,14 @@ def csr_sample_values_canonical(const unsigned n_row,
 def csr_sample_values_sorted(const unsigned n_row,
                              const signed_integer[::1] Ap,
                              const signed_integer[::1] Aj,
-                             const numeric[::1] Ax,
+                             const unsigned_numeric[::1] Ax,
                              const signed_integer n_samples,
                              const unsigned_integer[::1] Bi,
                              const unsigned_integer2[::1] Bj,
-                             numeric[::1] Bx,
+                             unsigned_numeric[::1] Bx,
                              unsigned num_threads):
     cdef signed_integer n, i, j, row_start, row_end, offset
-    cdef numeric x
+    cdef unsigned_numeric x
 
     num_threads = min(num_threads, <unsigned> n_samples)
     if num_threads <= 1:

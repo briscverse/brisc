@@ -10,7 +10,8 @@ from libcpp.algorithm cimport sort
 from libcpp.vector cimport vector
 from signal import set_wakeup_fd
 from socket import socketpair
-from .cyutils cimport check_sigint, uninitialized_vector
+from .cyutils cimport check_sigint
+from .numa cimport uninitialized_vector
 
 
 cdef extern from * nogil:

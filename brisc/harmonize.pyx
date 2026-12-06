@@ -6,11 +6,12 @@ from libcpp.algorithm cimport fill
 from libcpp.cmath cimport abs, ceil, exp, log, pow, sqrt
 from libcpp.vector cimport vector
 from scipy.linalg.cython_blas cimport sgemm, sgemv
-from .cyutils cimport integer, numa_vector, randint, srand, \
-    uninitialized_vector, unsigned_
+from .cyutils cimport randint, srand
+from .numa cimport numa_vector, uninitialized_vector
+from .types cimport unsigned_
 
 
-cdef inline void bin_count_nogil(const integer[::1] arr,
+cdef inline void bin_count_nogil(const unsigned[::1] arr,
                                  unsigned[::1] counts,
                                  unsigned num_threads) noexcept nogil:
     cdef unsigned long long start, end, i, num_bins, chunk_size, \

@@ -72,7 +72,7 @@ import_cython({'cyutils': (
     'get_count_at_least_threshold_csr', 'get_omp_thread_limit', 'getnnz_csr',
     'getnnz_at_least_threshold_csr', 'greater_than_or_equal',
     'NumaBuffer', 'parallel_subset_1d_cython', 'parallel_subset_2d_cython',
-    'weighted_bin_count')})
+    'weighted_bin_count_float', 'weighted_bin_count_uint')})
 
 
 def max_threads() -> int:
@@ -203,6 +203,19 @@ def bitview(arr: np.ndarray) -> np.ndarray:
             f'X has unsupported type {arr.dtype!r} (size {itemsize} bytes); '
             'use .cast_X(dtype) to cast to a 16-, 32- or 64-bit data type')
         raise TypeError(error_message)
+
+
+def unsigned_view(arr: np.ndarray) -> np.ndarray:
+    """
+    Creates a zero-copy unsigned view of a signed integer NumPy array, leaving
+    unsigned integer and floating-point arrays unchanged.
+
+    This further facilitates Cython "type erasure": when operating on
+    non-negative counts or sign-agnostic operations, we can compile for
+    `unsigned_numeric` (5 types) instead of `numeric` (8 types), leaving out
+    the 3 signed integer types.
+    """
+    return bitview(arr) if arr.dtype.kind == 'i' else arr
 
 
 def bonferroni(pvalues: pl.Expr) -> pl.Expr:
@@ -828,18 +841,22 @@ def get_count_at_least_threshold(
         if output is None:
             output = np.empty(len(indptr) - 1, dtype=bool)
         get_count_at_least_threshold_csr(
-            data=data, indptr=indptr, threshold=threshold, output=output,
-            num_threads=num_threads)
+            data=unsigned_view(data), indptr=indptr, threshold=threshold,
+            output=output, num_threads=num_threads)
     else:
-        # Sum integer counts in a 64-bit accumulator to avoid overflow and
-        # signed-to-unsigned wrap-around
+        # Sum integer counts in an unsigned 64-bit accumulator to avoid
+        # overflow
         dtype = sparse_matrix.dtype
-        accumulator_dtype = np.int64 if dtype.kind == 'i' else \
-            np.uint64 if dtype.kind == 'u' else dtype
-        counts = np.zeros(sparse_matrix.shape[is_csr], dtype=accumulator_dtype)
-        weighted_bin_count(arr=sparse_matrix.indices,
-                           weights=sparse_matrix.data, counts=counts,
-                           num_threads=num_threads)
+        if dtype.kind in 'iu':
+            counts = np.zeros(sparse_matrix.shape[is_csr], dtype=np.uint64)
+            weighted_bin_count_uint(arr=sparse_matrix.indices,
+                                    weights=bitview(sparse_matrix.data),
+                                    counts=counts, num_threads=num_threads)
+        else:
+            counts = np.zeros(sparse_matrix.shape[is_csr], dtype=dtype)
+            weighted_bin_count_float(arr=sparse_matrix.indices,
+                                     weights=sparse_matrix.data,
+                                     counts=counts, num_threads=num_threads)
         if output is None:
             output = np.empty(len(counts), dtype=bool)
         greater_than_or_equal(values=counts, threshold=threshold,

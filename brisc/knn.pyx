@@ -6,8 +6,9 @@ from libc.float cimport FLT_MAX
 from libc.string cimport memcpy
 from libcpp.algorithm cimport sort
 from libcpp.vector cimport vector
-from .cyutils cimport max_heap_replace_top, max_heap_sort, numa_vector, \
-    partial_distances, uninitialized_vector, unsigned_
+from .cyutils cimport max_heap_replace_top, max_heap_sort, partial_distances
+from .numa cimport numa_vector, uninitialized_vector
+from .types cimport unsigned_
 
 
 def knn_self(const float[:, ::1] X,

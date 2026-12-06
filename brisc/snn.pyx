@@ -7,7 +7,8 @@ from cython.parallel cimport parallel, prange, threadid
 from libc.string cimport memcpy
 from libcpp.algorithm cimport sort
 from libcpp.vector cimport vector
-from .cyutils cimport get_thread_offset, numa_vector
+from .cyutils cimport get_thread_offset
+from .numa cimport numa_vector
 
 
 def snn(const unsigned[:, ::1] neighbors,

@@ -6,8 +6,10 @@ from libcpp.algorithm cimport fill
 from libcpp.cmath cimport abs, sqrt
 from libcpp.vector cimport vector
 from scipy.linalg.cython_lapack cimport sgesdd
-from .cyutils cimport get_thread_offsets, norm, numa_vector, random_normal, \
-    sgemm, sgemv, signed_integer, srand, uninitialized_vector
+from .cyutils cimport get_thread_offsets, norm, random_normal, sgemm, sgemv, \
+    srand
+from .numa cimport numa_vector, uninitialized_vector
+from .types cimport signed_integer
 
 
 cdef inline float clip_and_shift(const float value,

@@ -6,8 +6,9 @@ from cython.parallel cimport prange
 from libcpp.algorithm cimport fill
 from signal import set_wakeup_fd
 from socket import socketpair
-from .cyutils cimport atomic_or, check_sigint, numa_vector, randint, \
-    signed_integer, srand, PREFETCH
+from .cyutils cimport PREFETCH, atomic_or, check_sigint, randint, srand
+from .numa cimport numa_vector
+from .types cimport signed_integer
 
 
 cdef inline unsigned next_pow2_minus_1(unsigned x) noexcept nogil:

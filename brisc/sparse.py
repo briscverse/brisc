@@ -9,7 +9,7 @@ from scipy import sparse
 from scipy.sparse._compressed import _cs_matrix
 from typing import Any
 from .utils import bitview, CASTABLE_DTYPES, import_cython, max_threads, \
-    process_num_threads, sparse_equal
+    process_num_threads, unsigned_view, sparse_equal
 import_cython({'cysparse': (
     'check_bounds_only', 'check_bounds_and_negative_indices',
     'check_bounds_and_wrap_around', 'csr_column_index1', 'csr_column_index2',
@@ -531,14 +531,16 @@ class cs_matrix(_cs_matrix):
                                         bitview(minor.ravel()),
                                         bitview(val), self._num_threads)
         elif self._has_sorted_indices:
-            csr_sample_values_sorted(M, self.indptr, self.indices, self.data,
-                                     major.size, bitview(major.ravel()),
-                                     bitview(minor.ravel()), val,
-                                     self._num_threads)
+            csr_sample_values_sorted(M, self.indptr, self.indices,
+                                     unsigned_view(self.data), major.size,
+                                     bitview(major.ravel()),
+                                     bitview(minor.ravel()),
+                                     unsigned_view(val), self._num_threads)
         else:
-            csr_sample_values(M, self.indptr, self.indices, self.data,
-                              major.size, bitview(major.ravel()),
-                              bitview(minor.ravel()), val, self._num_threads)
+            csr_sample_values(M, self.indptr, self.indices,
+                              unsigned_view(self.data), major.size,
+                              bitview(major.ravel()), bitview(minor.ravel()),
+                              unsigned_view(val), self._num_threads)
         if major.ndim == 1:
             return val
         result = self.__class__(val.reshape(major.shape))
@@ -621,14 +623,16 @@ class cs_matrix(_cs_matrix):
         res_indices = np.empty(nnz, dtype=index_dtype)
         res_data = np.empty(nnz, dtype=self.dtype)
         if self._has_canonical_format:
-            csr_row_index(M, bitview(idx), indptr, indices, bitview(data),
-                          res_indptr, res_indices, bitview(res_data),
+            csr_row_index(M, bitview(idx), indptr, indices,
+                          data.view(np.uint8), res_indptr, res_indices,
+                          res_data.view(np.uint8), data.itemsize,
                           self._num_threads)
             has_canonical_format, has_sorted_indices = True, True
         elif self._has_canonical_format is None:
             has_canonical_format, has_sorted_indices = csr_row_index_check(
-                M, bitview(idx), indptr, indices, bitview(data), res_indptr,
-                res_indices, bitview(res_data), self._num_threads)
+                M, bitview(idx), indptr, indices, data.view(np.uint8),
+                res_indptr, res_indices, res_data.view(np.uint8),
+                data.itemsize, self._num_threads)
             # Propagate: can't confirm parent is canonical from a subset, but
             # can confirm it's non-canonical
             if has_canonical_format is False:
@@ -636,8 +640,9 @@ class cs_matrix(_cs_matrix):
             if has_sorted_indices is False:
                 self._has_sorted_indices = False
         else:
-            csr_row_index(M, bitview(idx), indptr, indices, bitview(data),
-                          res_indptr, res_indices, bitview(res_data),
+            csr_row_index(M, bitview(idx), indptr, indices,
+                          data.view(np.uint8), res_indptr, res_indices,
+                          res_data.view(np.uint8), data.itemsize,
                           self._num_threads)
             has_canonical_format = False
             has_sorted_indices = self._has_sorted_indices
@@ -694,15 +699,17 @@ class cs_matrix(_cs_matrix):
             res_data = np.empty(nnz, dtype=self.dtype)
             if self._has_canonical_format:
                 csr_row_slice(start, step, M, self.indptr, self.indices,
-                              bitview(self.data), res_indptr, res_indices,
-                              bitview(res_data), self._num_threads)
+                              self.data.view(np.uint8), res_indptr,
+                              res_indices, res_data.view(np.uint8),
+                              self.data.itemsize, self._num_threads)
                 has_canonical_format = True
                 has_sorted_indices = True
             elif self._has_canonical_format is None:
                 has_canonical_format, has_sorted_indices = csr_row_slice_check(
                     start, step, M, self.indptr, self.indices,
-                    bitview(self.data), res_indptr, res_indices,
-                    bitview(res_data), self._num_threads)
+                    self.data.view(np.uint8), res_indptr, res_indices,
+                    res_data.view(np.uint8), self.data.itemsize,
+                    self._num_threads)
                 # Propagate non-canonicalness to parent
                 if has_canonical_format is False:
                     self._has_canonical_format = False
@@ -710,8 +717,9 @@ class cs_matrix(_cs_matrix):
                     self._has_sorted_indices = False
             else:
                 csr_row_slice(start, step, M, self.indptr, self.indices,
-                              bitview(self.data), res_indptr, res_indices,
-                              bitview(res_data), self._num_threads)
+                              self.data.view(np.uint8), res_indptr,
+                              res_indices, res_data.view(np.uint8),
+                              self.data.itemsize, self._num_threads)
                 has_canonical_format = False
                 has_sorted_indices = self._has_sorted_indices
 

@@ -1,8 +1,9 @@
 from cython.parallel cimport parallel, prange, threadid
 from libc.string cimport memcpy
 from libcpp.vector cimport vector
-from .cyutils cimport get_thread_offset, numa_vector, numeric, \
-    signed_integer, uninitialized_vector, unsigned_long_long_
+from .cyutils cimport get_thread_offset
+from .numa cimport numa_vector, uninitialized_vector
+from .types cimport numeric, signed_integer, unsigned_long_long_
 
 
 cdef extern from *:

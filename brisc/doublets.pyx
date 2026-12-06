@@ -5,7 +5,8 @@ from libc.float cimport FLT_MAX
 from libcpp.algorithm cimport nth_element, sort
 from libcpp.cmath cimport abs, exp, log, log1p, sqrt
 from .cyutils cimport get_thread_offset, max_heap_pop, max_heap_replace_top, \
-    numeric, signed_integer, signed_integer2, srand, rand, randint
+    rand, randint, srand
+from .types cimport signed_integer, signed_integer2, unsigned_numeric
 
 
 cdef double log_one_half = -0.6931471805599453
@@ -457,7 +458,7 @@ def get_simulated_doublets_max_nnz(const signed_integer[::1] indptr,
     return max_nnz
 
 
-def simulate_doublets(const numeric[::1] data,
+def simulate_doublets(const unsigned_numeric[::1] data,
                       const signed_integer[::1] indices,
                       const signed_integer[::1] indptr,
                       signed_integer2[::1] sim_indices,
@@ -486,23 +487,23 @@ def simulate_doublets(const numeric[::1] data,
             elif indices[i] < indices[j]:
                 # `rand(&coinflip_state) & 1` gives a random Boolean; only
                 # coin-flip if `data[i] == 1`
-                if data[i] > <numeric> 1 or rand(&coinflip_state) & 1:
+                if data[i] > <unsigned_numeric> 1 or rand(&coinflip_state) & 1:
                     sim_indices[nnz] = indices[i]
                     nnz = nnz + 1
                 i = i + 1
             else:
-                if data[j] > <numeric> 1 or rand(&coinflip_state) & 1:
+                if data[j] > <unsigned_numeric> 1 or rand(&coinflip_state) & 1:
                     sim_indices[nnz] = indices[j]
                     nnz = nnz + 1
                 j = j + 1
         # Process the tails
         while i < i_end:
-            if data[i] > <numeric> 1 or rand(&coinflip_state) & 1:
+            if data[i] > <unsigned_numeric> 1 or rand(&coinflip_state) & 1:
                 sim_indices[nnz] = indices[i]
                 nnz = nnz + 1
             i = i + 1
         while j < j_end:
-            if data[j] > <numeric> 1 or rand(&coinflip_state) & 1:
+            if data[j] > <unsigned_numeric> 1 or rand(&coinflip_state) & 1:
                 sim_indices[nnz] = indices[j]
                 nnz = nnz + 1
             j = j + 1

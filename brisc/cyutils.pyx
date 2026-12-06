@@ -8,13 +8,15 @@ from cpython.buffer cimport PyBuffer_FillInfo
 from cpython.exc cimport PyErr_CheckSignals
 from cython.parallel cimport parallel, prange, threadid
 from libc.string cimport memcpy
+from libcpp cimport bool
 from libcpp.algorithm cimport sort
 from libcpp.vector cimport vector
 from signal import set_wakeup_fd
 from socket import socketpair
-from .cyutils cimport atomic_or, bit_width, castable, check_sigint, \
-    count_type, get_thread_offset, numa_allocate, numa_free, numa_vector, \
-    numeric, signed_integer, uninitialized_vector, unsigned_integer
+from .cyutils cimport atomic_or, check_sigint, get_thread_offset
+from .numa cimport numa_allocate, numa_free, numa_vector, uninitialized_vector
+from .types cimport bit_width, castable, count_type, floating, \
+    signed_integer, unsigned_integer, unsigned_numeric
 
 
 cdef extern from "<omp.h>" nogil:
@@ -86,7 +88,9 @@ def bin_count(const unsigned_integer[::1] arr,
                 counts[i] += counts_pointer[i]
 
 
-def cast(np.ndarray input, np.ndarray output, const unsigned num_threads):
+def cast(np.ndarray input,
+         np.ndarray output,
+         const unsigned num_threads):
     # Cast `input` to `output`'s dtype, writing to `output`. Both must be
     # C-contiguous with the same number of elements.
 
@@ -542,38 +546,30 @@ def csr_hstack(list arrays,
         indptr[i + 1] = total_nnz
 
 
-def get_count_at_least_threshold_csr(const numeric[::1] data,
+def get_count_at_least_threshold_csr(const unsigned_numeric[::1] data,
                                      const signed_integer[::1] indptr,
                                      const unsigned threshold,
                                      char[::1] output,
                                      unsigned num_threads):
     cdef unsigned long long i, j, num_major = output.shape[0]
     cdef unsigned thread_index
-    cdef numeric count
-    cdef long long signed_count
+    cdef unsigned_numeric count
     cdef unsigned long long unsigned_count
     cdef unsigned start_row, end_row
 
-    # Integer counts are summed in a 64-bit accumulator (`signed_count` for
-    # signed integers, `unsigned_count` for unsigned integers) to avoid
-    # overflow and signed-to-unsigned wrap-around; floating-point counts are
-    # summed in their own data type (`count`). The branches on `numeric` are
-    # resolved at compile time.
+    # Integer counts are summed in an unsigned 64-bit accumulator to avoid
+    # overflow; floating-point counts are summed in their own data type
+    # (`count`). The branches on `unsigned_numeric` are resolved at compile
+    # time.
     num_threads = min(num_threads, num_major)
     if num_threads <= 1:
         for i in range(num_major):
-            if numeric is float or numeric is double:
+            if unsigned_numeric is float or unsigned_numeric is double:
                 count = 0
                 for j in range(<unsigned long long> indptr[i],
                                <unsigned long long> indptr[i + 1]):
                     count += data[j]
-                output[i] = count >= <numeric> threshold
-            elif numeric is short or numeric in signed_integer:
-                signed_count = 0
-                for j in range(<unsigned long long> indptr[i],
-                               <unsigned long long> indptr[i + 1]):
-                    signed_count += data[j]
-                output[i] = signed_count >= <long long> threshold
+                output[i] = count >= <unsigned_numeric> threshold
             else:
                 unsigned_count = 0
                 for j in range(<unsigned long long> indptr[i],
@@ -587,18 +583,12 @@ def get_count_at_least_threshold_csr(const numeric[::1] data,
                 get_thread_offset(indptr, thread_index, num_threads)
 
             for i in range(start_row, end_row):
-                if numeric is float or numeric is double:
+                if unsigned_numeric is float or unsigned_numeric is double:
                     count = 0
                     for j in range(<unsigned long long> indptr[i],
                                    <unsigned long long> indptr[i + 1]):
                         count = count + data[j]
-                    output[i] = count >= <numeric> threshold
-                elif numeric is short or numeric in signed_integer:
-                    signed_count = 0
-                    for j in range(<unsigned long long> indptr[i],
-                                   <unsigned long long> indptr[i + 1]):
-                        signed_count = signed_count + data[j]
-                    output[i] = signed_count >= <long long> threshold
+                    output[i] = count >= <unsigned_numeric> threshold
                 else:
                     unsigned_count = 0
                     for j in range(<unsigned long long> indptr[i],
@@ -660,7 +650,7 @@ def greater_than_or_equal(
             output[i] = values[i] >= threshold
 
 
-def has_all_zero_columns(const numeric[:, ::1] X):
+def has_all_zero_columns(const unsigned_numeric[:, ::1] X):
     cdef unsigned i, j
     for j in range(X.shape[1]):
         for i in range(X.shape[0]):
@@ -695,23 +685,21 @@ def parallel_subset_2d_cython(const bit_width[:, ::1] input_arr,
             output_arr[i, j] = input_arr[input_row, j]
 
 
-def weighted_bin_count(const signed_integer[::1] arr,
-                       const numeric[::1] weights,
-                       count_type[::1] counts,
-                       unsigned num_threads):
-    # `counts` is `long long` for signed integer `weights`, `unsigned long
-    # long` for unsigned, and the same type as `weights` for floating-point
+def weighted_bin_count_float(const signed_integer[::1] arr,
+                             const floating[::1] weights,
+                             floating[::1] counts,
+                             unsigned num_threads):
     cdef unsigned long long start, end, i, num_bins, chunk_size, \
         num_elements = arr.shape[0]
     cdef unsigned thread_index
-    cdef vector[numa_vector[count_type]] thread_counts
-    cdef count_type* counts_pointer
+    cdef vector[numa_vector[floating]] thread_counts
+    cdef floating* counts_pointer
 
     num_threads = min(num_threads, num_elements)
     if num_threads <= 1:
         counts[:] = 0
         for i in range(num_elements):
-            counts[arr[i]] += <count_type> weights[i]
+            counts[arr[i]] += weights[i]
     else:
         # Store sums for each thread in a temporary buffer, then aggregate at
         # the end. As an optimization, put the sums for the last thread
@@ -726,13 +714,58 @@ def weighted_bin_count(const signed_integer[::1] arr,
                 end = num_elements
                 counts[:] = 0
                 for i in range(start, end):
-                    counts[arr[i]] += <count_type> weights[i]
+                    counts[arr[i]] += weights[i]
             else:
                 thread_counts[thread_index].resize(num_bins)
                 counts_pointer = thread_counts[thread_index].data()
                 end = min(start + chunk_size, num_elements)
                 for i in range(start, end):
-                    counts_pointer[arr[i]] += <count_type> weights[i]
+                    counts_pointer[arr[i]] += weights[i]
+
+        # Aggregate counts from all threads except the last
+        for thread_index in range(num_threads - 1):
+            counts_pointer = thread_counts[thread_index].data()
+            for i in range(num_bins):
+                counts[i] += counts_pointer[i]
+
+
+def weighted_bin_count_uint(const signed_integer[::1] arr,
+                            const bit_width[::1] weights,
+                            unsigned long long[::1] counts,
+                            unsigned num_threads):
+    # Identical to `weighted_bin_count_float()` except for the types
+    cdef unsigned long long start, end, i, num_bins, chunk_size, \
+        num_elements = arr.shape[0]
+    cdef unsigned thread_index
+    cdef vector[numa_vector[unsigned long long]] thread_counts
+    cdef unsigned long long* counts_pointer
+
+    num_threads = min(num_threads, num_elements)
+    if num_threads <= 1:
+        counts[:] = 0
+        for i in range(num_elements):
+            counts[arr[i]] += weights[i]
+    else:
+        # Store sums for each thread in a temporary buffer, then aggregate at
+        # the end. As an optimization, put the sums for the last thread
+        # directly into the final `counts` array.
+        thread_counts.resize(num_threads - 1)
+        num_bins = counts.shape[0]
+        chunk_size = (num_elements + num_threads - 1) / num_threads
+        with nogil, parallel(num_threads=num_threads):
+            thread_index = threadid()
+            start = thread_index * chunk_size
+            if thread_index == num_threads - 1:
+                end = num_elements
+                counts[:] = 0
+                for i in range(start, end):
+                    counts[arr[i]] += weights[i]
+            else:
+                thread_counts[thread_index].resize(num_bins)
+                counts_pointer = thread_counts[thread_index].data()
+                end = min(start + chunk_size, num_elements)
+                for i in range(start, end):
+                    counts_pointer[arr[i]] += weights[i]
 
         # Aggregate counts from all threads except the last
         for thread_index in range(num_threads - 1):

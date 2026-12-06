@@ -29,14 +29,15 @@ from .utils import array_equal, cast_to_Enum, check_bounds, check_dtype, \
     numa_zeros, parallel_subset_1d, parallel_subset_2d, plural, \
     process_num_threads, read_parallel_multiprocessing, sparse_equal, \
     sparse_major_stack, sparse_minor_stack, to_tuple, to_tuple_checked, \
-    INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
+    unsigned_view, INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
 from .validated_dict import Obsm, Obsp, Uns, Varm, Varp
 import_cython({
     'cyutils': ('cast', 'check_finite'),
     'doublets': ('call_doublets', 'compute_cxds', 'compute_obs', 'compute_S',
                  'get_hvgs', 'get_simulated_doublets_max_nnz',
                  'simulate_doublets'),
-    'embed': ('localmap', 'pacmap', 'umap', 'umap_curve_fit'),
+    'pacmap': ('localmap', 'pacmap'),
+    'umap': ('umap', 'umap_curve_fit'),
     'harmonize': ('label_transfer', 'harmony', 'normalize_rows'),
     'hdf5': 'read_all_datasets',
     'hvg': ('clipped_sum_csc', 'clipped_sum_csr', 'gene_mean_and_variance_csc',
@@ -9731,6 +9732,11 @@ class SingleCell:
             not checked for, due to speed considerations. In the unlikely event
             that your dataset contains explicit zeros, remove them by running
             `sc.X.eliminate_zeros()` (an in-place operation) first.
+
+        Note:
+            This function may give an incorrect output if the count matrix
+            contains negative values: this is not checked for, due to speed
+            considerations.
         """
         check_type(overwrite, 'overwrite', bool, 'Boolean')
         for column_name, column in (
@@ -9794,15 +9800,15 @@ class SingleCell:
             var_names = var_names.cast(pl.String)
         mt_genes = var_names.str.to_uppercase().str.starts_with('MT-')
         if isinstance(X, csr_array):
-            qc_metrics_csr(data=X.data, indices=X.indices, indptr=X.indptr,
-                           mt_genes=mt_genes.to_numpy(), num_counts=num_counts,
-                           num_genes_per_cell=num_genes,
+            qc_metrics_csr(data=unsigned_view(X.data), indices=X.indices,
+                           indptr=X.indptr, mt_genes=mt_genes.to_numpy(),
+                           num_counts=num_counts, num_genes_per_cell=num_genes,
                            mito_fraction=mito_fraction,
                            num_threads=num_threads)
         else:
-            qc_metrics_csc(data=X.data, indices=X.indices, indptr=X.indptr,
-                           mt_genes=mt_genes.to_numpy(), num_counts=num_counts,
-                           num_genes_per_cell=num_genes,
+            qc_metrics_csc(data=unsigned_view(X.data), indices=X.indices,
+                           indptr=X.indptr, mt_genes=mt_genes.to_numpy(),
+                           num_counts=num_counts, num_genes_per_cell=num_genes,
                            mito_fraction=mito_fraction,
                            num_threads=num_threads)
 
@@ -9941,6 +9947,11 @@ class SingleCell:
             not checked for, due to speed considerations. In the unlikely event
             that your dataset contains explicit zeros, remove them by running
             `sc.X.eliminate_zeros()` (an in-place operation) first.
+
+        Note:
+            This function may give an incorrect output if the count matrix
+            contains negative values: this is not checked for, due to speed
+            considerations.
         """
         # Check that `QC_column` is a string
         check_type(QC_column, 'QC_column', str, 'a string')
@@ -10103,13 +10114,13 @@ class SingleCell:
                 raise ValueError(error_message)
             mito_mask = np.empty(X.shape[0], dtype=bool)
             if isinstance(X, csr_array):
-                mito_mask_csr(data=X.data, indices=X.indices, indptr=X.indptr,
-                              mt_genes=mt_genes.to_numpy(),
+                mito_mask_csr(data=unsigned_view(X.data), indices=X.indices,
+                              indptr=X.indptr, mt_genes=mt_genes.to_numpy(),
                               max_mito_fraction=max_mito_fraction,
                               mito_mask=mito_mask, num_threads=num_threads)
             else:
-                mito_mask_csc(data=X.data, indices=X.indices, indptr=X.indptr,
-                              mt_genes=mt_genes.to_numpy(),
+                mito_mask_csc(data=unsigned_view(X.data), indices=X.indices,
+                              indptr=X.indptr, mt_genes=mt_genes.to_numpy(),
                               max_mito_fraction=max_mito_fraction,
                               mito_mask=mito_mask, num_threads=num_threads)
             mito_mask = pl.Series(mito_mask)
@@ -10553,7 +10564,8 @@ class SingleCell:
                     sim_indptr = sim_indptr_buffer[:num_cells + 1]
                     sim_indices = np.empty(max_nnz,
                                            dtype=X_batch.indices.dtype)
-                simulate_doublets(data=X_batch.data, indices=X_batch.indices,
+                simulate_doublets(data=unsigned_view(X_batch.data),
+                                  indices=X_batch.indices,
                                   indptr=X_batch.indptr,
                                   sim_indices=sim_indices,
                                   sim_indptr=sim_indptr, num_cells=num_cells,
@@ -10706,6 +10718,11 @@ class SingleCell:
             not checked for, due to speed considerations. In the unlikely event
             that your dataset contains explicit zeros, remove them by running
             `sc.X.eliminate_zeros()` (an in-place operation) first.
+
+        Note:
+            This function may give an incorrect output if the count matrix
+            contains negative values: this is not checked for, due to speed
+            considerations.
         """
         # Check that `overwrite` is Boolean
         check_type(overwrite, 'overwrite', bool, 'Boolean')
@@ -11314,9 +11331,10 @@ class SingleCell:
                 .explode(empty_as_null=False)\
                 .to_numpy()
             group_ends = groups[num_cells_column_name].cum_sum().to_numpy()
-            groupby_sum_csr(data=X.data, indices=X.indices, indptr=X.indptr,
-                            group_indices=group_indices, group_ends=group_ends,
-                            result=result, num_threads=num_threads)
+            groupby_sum_csr(data=unsigned_view(X.data), indices=X.indices,
+                            indptr=X.indptr, group_indices=group_indices,
+                            group_ends=group_ends, result=result,
+                            num_threads=num_threads)
         else:
             group_map = pl.int_range(X.shape[0], dtype=pl.UInt32, eager=True)\
                 .to_frame('_SingleCell_group_indices')\
@@ -11333,9 +11351,10 @@ class SingleCell:
             if has_missing:
                 group_map = group_map.fill_null(-1)
             group_map = group_map.to_numpy()
-            groupby_sum_csc(data=X.data, indices=X.indices, indptr=X.indptr,
-                            group_map=group_map, has_missing=has_missing,
-                            result=result, num_threads=num_threads)
+            groupby_sum_csc(data=unsigned_view(X.data), indices=X.indices,
+                            indptr=X.indptr, group_map=group_map,
+                            has_missing=has_missing, result=result,
+                            num_threads=num_threads)
 
         # Sort genes, if `sort_genes=True`
         cell_type_var = self._var
@@ -11861,8 +11880,9 @@ class SingleCell:
                     squared_counts_sum = np.empty(num_dataset_genes,
                                                   dtype=np.uint64)
                     gene_mean_and_variance_csr(
-                        data=X.data, indices=X.indices, indptr=X.indptr,
-                        cell_indices=cell_indices, num_cells=num_cells,
+                        data=unsigned_view(X.data), indices=X.indices,
+                        indptr=X.indptr, cell_indices=cell_indices,
+                        num_cells=num_cells,
                         num_dataset_genes=num_dataset_genes,
                         thread_sums=thread_sums, counts_sum=counts_sum,
                         squared_counts_sum=squared_counts_sum, mean=mean,
@@ -11881,18 +11901,18 @@ class SingleCell:
                         # `np.promote_types(int64, float32) == float64`).
                         num_cells = int(cell_mask.sum())
                     gene_mean_and_variance_csc(
-                        data=X.data, indices=X.indices, indptr=X.indptr,
-                        cell_mask=cell_mask, num_cells=num_cells,
+                        data=unsigned_view(X.data), indices=X.indices,
+                        indptr=X.indptr, cell_mask=cell_mask,
+                        num_cells=num_cells,
                         num_dataset_genes=num_dataset_genes, mean=mean,
                         var=var, nonzero_count=nonzero_count,
                         num_threads=num_threads)
 
                 not_constant = var > 0
-                y = np.log10(var[not_constant])
-                x = np.log10(mean[not_constant])
+                y = np.log10(var[not_constant]).astype(np.float64)
+                x = np.log10(mean[not_constant]).astype(np.float64)
                 try:
-                    model = loess(x, y, span=span)
-                    model.fit()
+                    fitted_values = loess(x, y, span=span)
                 except ValueError as e:
                     error_message = (
                         f'LOESS model fitting failed; this typically happens '
@@ -11906,7 +11926,7 @@ class SingleCell:
 
                 estimated_variance = np.zeros(num_dataset_genes,
                                               dtype=np.float32)
-                estimated_variance[not_constant] = model.outputs.fitted_values
+                estimated_variance[not_constant] = fitted_values
                 estimated_stddev = np.sqrt(10 ** estimated_variance)
                 clip_val = mean + estimated_stddev * np.sqrt(num_cells,
                                                              dtype=np.float32)
@@ -11916,8 +11936,8 @@ class SingleCell:
                                                     dtype=np.float32)
                 if is_csr:
                     clipped_sum_csr(
-                        data=X.data, indices=X.indices, indptr=X.indptr,
-                        num_cells=num_cells,
+                        data=unsigned_view(X.data), indices=X.indices,
+                        indptr=X.indptr, num_cells=num_cells,
                         num_dataset_genes=num_dataset_genes,
                         cell_indices=cell_indices, clip_val=clip_val,
                         thread_sums=thread_sums, counts_sum=counts_sum,
@@ -11927,9 +11947,9 @@ class SingleCell:
                         num_threads=num_threads)
                 else:
                     clipped_sum_csc(
-                        data=X.data, indices=X.indices, indptr=X.indptr,
-                        cell_mask=cell_mask, clip_val=clip_val,
-                        batch_counts_sum=batch_counts_sum,
+                        data=unsigned_view(X.data), indices=X.indices,
+                        indptr=X.indptr, cell_mask=cell_mask,
+                        clip_val=clip_val, batch_counts_sum=batch_counts_sum,
                         squared_batch_counts_sum=squared_batch_counts_sum,
                         num_threads=num_threads)
                 norm_gene_var = pl.Series(
@@ -16996,10 +17016,11 @@ class SingleCell:
             else:
                 total_expression = np.empty((num_cell_types, num_genes))
                 groupby_getnnz_and_total_csr_for_gene_subset(
-                    data=X.data, indices=X.indices, indptr=X.indptr,
-                    group_indices=group_indices, group_ends=group_ends,
-                    gene_map=gene_map, nnz=detection_count,
-                    total=total_expression, num_threads=num_threads)
+                    data=unsigned_view(X.data), indices=X.indices,
+                    indptr=X.indptr, group_indices=group_indices,
+                    group_ends=group_ends, gene_map=gene_map,
+                    nnz=detection_count, total=total_expression,
+                    num_threads=num_threads)
         else:
             group_map = pl.int_range(X.shape[0], dtype=pl.UInt32, eager=True)\
                 .to_frame('_SingleCell_group_indices')\
@@ -17037,8 +17058,8 @@ class SingleCell:
             else:
                 total_expression = np.empty((num_cell_types, num_genes))
                 groupby_getnnz_and_total_csc_for_gene_subset(
-                    data=X.data, indices=X.indices, indptr=X.indptr,
-                    group_map=group_map, gene_map=gene_map,
+                    data=unsigned_view(X.data), indices=X.indices,
+                    indptr=X.indptr, group_map=group_map, gene_map=gene_map,
                     has_missing=has_missing, nnz=detection_count,
                     total=total_expression, num_threads=num_threads)
 

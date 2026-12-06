@@ -6,9 +6,10 @@ from libc.float cimport FLT_MAX
 from libc.string cimport memcpy
 from libcpp.algorithm cimport fill
 from libcpp.vector cimport vector
-from .cyutils cimport min_heap_replace_top, min_heap_sort, numa_vector, \
-    partial_distances, randint, random_uniform, sgemm, srand, \
-    uninitialized_vector, unsigned_
+from .cyutils cimport min_heap_replace_top, min_heap_sort, \
+    partial_distances, randint, random_uniform, sgemm, srand
+from .numa cimport numa_vector, uninitialized_vector
+from .types cimport unsigned_
 
 
 cdef inline void raise_insufficient_distinct(

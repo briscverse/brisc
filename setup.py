@@ -1,7 +1,6 @@
 import os
 import pickle
 import shutil
-import site
 import subprocess
 import sys
 import sysconfig
@@ -13,25 +12,77 @@ import numpy as np
 
 class BuildExt(build_ext):
     def build_extensions(self):
-        # Cythonize in parallel in a `python -c` subprocess, to avoid worker
-        # processes from `cythonize()` re-running the main script
+        # Cythonize each .pyx file once in parallel in a `python -c`
+        # subprocess (avoiding worker processes re-running setup.py), then
+        # reuse the generated .cpp across all architecture variants
         shared_module, = [ext for ext in self.extensions
                           if ext.name == 'brisc._cyshared']
         os.makedirs(self.build_temp, exist_ok=True)
-        shared_module.sources = [
-            os.path.join(self.build_temp, '_cyshared.cpp')]
-        subprocess.run(
-            [sys.executable, '-c', 'import pickle, sys; '
-             'from Cython.Build import cythonize; '
-             'cythonize(**pickle.load(sys.stdin.buffer))'],
-            input=pickle.dumps(dict(
-                module_list=self.extensions, nthreads=self.parallel,
-                shared_utility_qualified_name='brisc._cyshared',
-                cplus=True, compiler_directives=cython_directives)),
-            check=True)
+        shared_module.sources = ['_cyshared.cpp']
+
+        seen_sources = set()
+        cython_modules = [shared_module]
         for ext in self.extensions:
-            ext.sources = [os.path.splitext(source)[0] + '.cpp'
-                           for source in ext.sources]
+            if ext is shared_module:
+                continue
+            source = ext.sources[0]
+            if source not in seen_sources:
+                seen_sources.add(source)
+                base_name = ext.name.rsplit('.', 1)[-1]
+                cython_modules.append(Extension(
+                    name=f'brisc.{base_name}', sources=[source],
+                    include_dirs=ext.include_dirs,
+                    define_macros=ext.define_macros,
+                    py_limited_api=ext.py_limited_api,
+                    language=ext.language))
+
+        cython_build_dir = os.path.join(self.build_temp, '_cython')
+        sources_map_path = os.path.join(self.build_temp, '_cython_sources.pkl')
+        subprocess.run(
+            [sys.executable, '-c',
+             'import pickle, sys; '
+             'from Cython.Build import cythonize; '
+             'from Cython.Compiler import Options; '
+             'Options.emit_code_comments = False; '
+             'kwargs, out_path = pickle.load(sys.stdin.buffer); '
+             'exts = cythonize(**kwargs); '
+             'open(out_path, "wb").write(pickle.dumps('
+             '{e.name: e.sources for e in exts}))'],
+            input=pickle.dumps((dict(
+                module_list=cython_modules, build_dir=cython_build_dir,
+                nthreads=self.parallel,
+                shared_utility_qualified_name='brisc._cyshared',
+                cplus=True, compiler_directives=cython_directives),
+                sources_map_path)),
+            check=True)
+        with open(sources_map_path, 'rb') as f:
+            cython_sources = pickle.load(f)
+
+        for ext in self.extensions:
+            if ext is shared_module:
+                ext.sources = cython_sources['brisc._cyshared']
+                continue
+            parts = ext.name.split('.')
+            base_name = parts[-1]
+            variant_name = parts[1] if len(parts) == 3 else ''
+            generated_cpp = cython_sources[f'brisc.{base_name}'][0]
+            if variant_name:
+                variant_dir = os.path.join(self.build_temp, variant_name)
+                os.makedirs(variant_dir, exist_ok=True)
+                variant_cpp = os.path.join(variant_dir, f'{base_name}.cpp')
+                if not os.path.exists(variant_cpp) or \
+                        os.path.getmtime(generated_cpp) != \
+                        os.path.getmtime(variant_cpp):
+                    shutil.copy2(generated_cpp, variant_cpp)
+                ext.sources = [variant_cpp]
+            else:
+                ext.sources = [generated_cpp]
+
+        # Compile largest .cpp files first (LPT scheduling) to minimize tail
+        # latency during parallel builds
+        self.extensions.sort(
+            key=lambda ext: sum(os.path.getsize(s) for s in ext.sources),
+            reverse=True)
 
         # Avoid "cl : Command line warning D9025 : overriding '/W3' with '/W4'"
         # on Windows
@@ -111,9 +162,8 @@ else:
 
 extensions = []
 source_directory = 'brisc'
-source_files = os.listdir(source_directory)
+source_files = sorted(os.listdir(source_directory))
 pyx_files = [f for f in source_files if f.endswith('.pyx')]
-pxd_files = [f for f in source_files if f.endswith('.pxd')]
 cython_directives = {'language_level': '3', 'boundscheck': False,
                      'wraparound': False, 'cdivision': True,
                      'initializedcheck': False, 'warn.undeclared': False}
@@ -220,41 +270,25 @@ try:
                 '-fno-associative-math', '-fno-reciprocal-math',
                 '-fno-finite-math-only']
         if variant_name:
-            # Copy each Cython source file to a separate temporary directory
-            # for each variant
+            # Create an empty package directory for this variant so setuptools
+            # includes `brisc/<variant>/__init__.py` in the wheel
             variant_dir = os.path.join(source_directory, variant_name)
             os.makedirs(variant_dir, exist_ok=True)
             with open(os.path.join(variant_dir, '__init__.py'), 'w') as f:
                 pass
-            for f in pyx_files + pxd_files:
-                source = os.path.join(source_directory, f)
-                destination = os.path.join(variant_dir, f)
-                shutil.copyfile(source, destination)
-            for pyx in pyx_files:
-                base_name = pyx.removesuffix('.pyx')
-                ext_name = f'brisc.{variant_name}.{base_name}'
-                source_path = os.path.join(variant_dir, pyx)
-                extensions.append(Extension(
-                    name=ext_name, sources=[source_path],
-                    include_dirs=[np.get_include()],
-                    define_macros=define_macros,
-                    py_limited_api=limited_api,
-                    extra_compile_args=normalize_compiler_flags \
-                        if base_name == 'normalize' else compiler_flags,
-                    extra_link_args=linker_flags, language='c++'))
-        else:
-            for pyx in pyx_files:
-                base_name = pyx.removesuffix('.pyx')
-                ext_name = f'brisc.{base_name}'
-                source_path = os.path.join(source_directory, pyx)
-                extensions.append(Extension(
-                    name=ext_name, sources=[source_path],
-                    include_dirs=[np.get_include()],
-                    define_macros=define_macros,
-                    py_limited_api=limited_api,
-                    extra_compile_args=normalize_compiler_flags \
-                        if base_name == 'normalize' else compiler_flags,
-                    extra_link_args=linker_flags, language='c++'))
+        for pyx in pyx_files:
+            base_name = pyx.removesuffix('.pyx')
+            ext_name = f'brisc.{variant_name}.{base_name}' \
+                if variant_name else f'brisc.{base_name}'
+            source_path = os.path.join(source_directory, pyx)
+            extensions.append(Extension(
+                name=ext_name, sources=[source_path],
+                include_dirs=[np.get_include()],
+                define_macros=define_macros,
+                py_limited_api=limited_api,
+                extra_compile_args=normalize_compiler_flags \
+                    if base_name == 'normalize' else compiler_flags,
+                extra_link_args=linker_flags, language='c++'))
     # Build in parallel (setuptools defaults to serial)
     num_cpus = len(os.sched_getaffinity(0)) \
         if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1
@@ -264,7 +298,7 @@ try:
     setup(ext_modules=extensions, cmdclass={'build_ext': BuildExt},
           options=options)
 finally:
-    # Remove the temporary directories
+    # Remove the temporary variant package directories
     for variant_name, _ in variants:
         if variant_name:
             variant_dir = os.path.join(source_directory, variant_name)

@@ -5,7 +5,8 @@ from cython.parallel cimport parallel, threadid
 from libcpp.algorithm cimport sort
 from libcpp.cmath cimport abs, exp, exp2, log, log2
 from libcpp.vector cimport vector
-from .cyutils cimport numeric, sum_type, uninitialized_vector
+from .numa cimport uninitialized_vector
+from .types cimport unsigned_numeric
 
 
 cdef extern from * nogil:
@@ -66,27 +67,25 @@ cdef inline void rankdata(const float* data,
             break
 
 
-def calc_norm_factors(const numeric[:, ::1] X,
+def calc_norm_factors(const unsigned_numeric[:, ::1] X,
                       const float logratio_trim,
                       const float sum_trim,
                       const float A_cutoff,
                       const unsigned ref_sample,
                       float[::1] norm_factors,
-                      sum_type[::1] library_size,
+                      const float[::1] library_size,
                       unsigned num_threads):
-    cdef numeric ref_count, count
-    cdef sum_type ref_library_size
     cdef unsigned i, j, n, loL, hiL, loS, hiS, thread_index, start_sample, \
         end_sample, num_samples = X.shape[0], num_genes = X.shape[1]
-    cdef float inverse_ref_library_size, inverse_relative_library_size_i, \
-        logR_, absE_, inverse_library_size, total_inverse_library_size, \
-        norm_factor, total_weight, variance, weight, scale
+    cdef float ref_count, count, ref_library_size, inverse_ref_library_size, \
+        inverse_relative_library_size_i, logR_, absE_, inverse_library_size, \
+        total_inverse_library_size, norm_factor, total_weight, variance, \
+        weight, scale
     cdef bint large_enough_logR
     cdef uninitialized_vector[float] inverse_relative_library_size_buffer, \
         log_normalized_X_ref_buffer
     cdef vector[vector[float]] thread_logR, thread_absE, \
-        thread_logR_rank, thread_absE_rank
-    cdef vector[vector[numeric]] thread_counts, thread_ref_counts
+        thread_logR_rank, thread_absE_rank, thread_counts, thread_ref_counts
     cdef vector[vector[unsigned]] thread_indices
     cdef float[::1] inverse_relative_library_size, log_normalized_X_ref
 
@@ -101,16 +100,14 @@ def calc_norm_factors(const numeric[:, ::1] X,
     # reference sample's (to use in the `logR` calculation)
     ref_library_size = library_size[ref_sample]
     for i in range(num_samples):
-        inverse_relative_library_size[i] = \
-            <float> ref_library_size / <float> library_size[i]
+        inverse_relative_library_size[i] = ref_library_size / library_size[i]
 
     # Calculate each gene's log normalized expression (to use in the `absE`
     # calculation)
-    inverse_ref_library_size = <float> 1 / <float> ref_library_size
+    inverse_ref_library_size = <float> 1 / ref_library_size
     for j in range(num_genes):
-        count = X[ref_sample, j]
-        log_normalized_X_ref[j] = \
-            log2(<float> count * inverse_ref_library_size)
+        count = <float> X[ref_sample, j]
+        log_normalized_X_ref[j] = log2(count * inverse_ref_library_size)
 
     # Calculate the normalization factor for each sample, in parallel across
     # samples. Run the same code (with one thread) when single-threaded, so
@@ -138,7 +135,7 @@ def calc_norm_factors(const numeric[:, ::1] X,
         end_sample = ((thread_index + 1) * num_samples) / num_threads \
             if thread_index != num_threads - 1 else num_samples
         for i in range(start_sample, end_sample):
-            inverse_library_size = <float> 1 / <float> library_size[i]
+            inverse_library_size = <float> 1 / library_size[i]
             inverse_relative_library_size_i = \
                 inverse_relative_library_size[i]
             large_enough_logR = False
@@ -146,22 +143,22 @@ def calc_norm_factors(const numeric[:, ::1] X,
             for j in range(num_genes):
                 # Get the count and reference count for this gene; skip the
                 # gene if either are 0
-                ref_count = X[ref_sample, j]
+                ref_count = <float> X[ref_sample, j]
                 if not ref_count:
                     continue
-                count = X[i, j]
+                count = <float> X[i, j]
                 if not count:
                     continue
 
                 # Calculate the log ratio of expression accounting for library
                 # size
                 logR_ = log2(inverse_relative_library_size_i * (
-                    <float> count / <float> ref_count))
+                    count / ref_count))
 
                 # Calculate "absolute expression": the average log2 expression
                 # of this gene between this sample and the reference sample
                 absE_ = <float> 0.5 * (
-                    log2(<float> count * inverse_library_size) +
+                    log2(count * inverse_library_size) +
                     log_normalized_X_ref[j])
 
                 # Cutoff based on `A_cutoff`
@@ -215,10 +212,8 @@ def calc_norm_factors(const numeric[:, ::1] X,
                         and loS + 1 <= thread_absE_rank[thread_index][j] \
                         <= hiS:
                     variance = \
-                        <float> 1 / \
-                            <float> thread_counts[thread_index][j] + \
-                        <float> 1 / \
-                            <float> thread_ref_counts[thread_index][j] - \
+                        <float> 1 / thread_counts[thread_index][j] + \
+                        <float> 1 / thread_ref_counts[thread_index][j] - \
                         total_inverse_library_size
                     weight = <float> 1 / variance
                     norm_factor = \
@@ -240,4 +235,4 @@ def calc_norm_factors(const numeric[:, ::1] X,
 
     # Multiply norm factors by library sizes
     for i in range(num_samples):
-        norm_factors[i] *= <float> library_size[i]
+        norm_factors[i] *= library_size[i]
