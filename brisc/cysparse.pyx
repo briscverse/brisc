@@ -65,6 +65,8 @@ cdef extern from * nogil:
         IterTuple& operator=(const IterTuple&) noexcept = default;
         RefTuple<I, T> operator*() const noexcept {
             return RefTuple<I, T>(*i, *x); }
+        RefTuple<I, T> operator[](difference_type n) const noexcept {
+            return RefTuple<I, T>(i[n], x[n]); }
         IterTuple& operator++() noexcept { i++; x++; return *this; }
         IterTuple& operator--() noexcept { i--; x--; return *this; }
         IterTuple operator++(int) noexcept {
