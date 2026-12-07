@@ -85,13 +85,17 @@ class BuildExt(build_ext):
             reverse=True)
 
         # Avoid "cl : Command line warning D9025 : overriding '/W3' with '/W4'"
-        # on Windows
+        # on Windows, and skip /GL + /LTCG since each extension is a single
+        # translation unit (so LTCG just adds link-time codegen overhead)
         if self.compiler.compiler_type == 'msvc':
             if not self.compiler.initialized:
                 self.compiler.initialize()
             self.compiler.compile_options = [
                 opt for opt in self.compiler.compile_options
-                if opt != '/W3']
+                if opt not in ('/W3', '/GL')]
+            self.compiler.ldflags_shared = [
+                opt for opt in self.compiler.ldflags_shared
+                if opt != '/LTCG']
         else:
             # Let the compiler assume signed integer overflow never happens by
             # removing -fwrapv and -fno-strict-overflow, which may be inherited

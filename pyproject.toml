@@ -51,23 +51,40 @@ skip = "*musllinux* *i686* *ppc64le* *s390x*"
 manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"
 
-# [tool.cibuildwheel.macos]
-# archs = ["arm64"]
-# # Download a lowest-common-denominator OpenMP runtime old enough to be compatible with all ARM macOS versions
-# before-all = "mkdir -p openmp; curl -L https://anaconda.org/conda-forge/llvm-openmp/11.1.0/download/osx-arm64/llvm-openmp-11.1.0-hf3c4609_1.tar.bz2 | tar -xj -C openmp"
-
+# Once x86 Macs become obsolete, drop x86_64/osx-64 here and in setup.py
 [tool.cibuildwheel.macos]
 archs = ["arm64", "x86_64"]
+environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }
+# Download the latest conda-forge llvm-openmp targeting macOS >= 11.0
 before-all = """
-mkdir -p openmp openmp_x86_64 && \
-curl -L https://anaconda.org/conda-forge/llvm-openmp/11.1.0/download/osx-arm64/llvm-openmp-11.1.0-hf3c4609_1.tar.bz2 | tar -xj -C openmp && \
-curl -L https://anaconda.org/conda-forge/llvm-openmp/11.1.0/download/osx-64/llvm-openmp-11.1.0-hda6cdc1_1.tar.bz2 | tar -xj -C openmp_x86_64
+python3 -c '
+import io, json, os, subprocess, urllib.request, zipfile
+pkg = json.load(urllib.request.urlopen(
+    "https://api.anaconda.org/package/conda-forge/llvm-openmp"))
+for subdir, dest in [("osx-arm64", "openmp"), ("osx-64", "openmp_x86_64")]:
+    files = [f for f in pkg["files"]
+             if f["attrs"]["subdir"] == subdir
+             and "__osx >=11.0" in f["attrs"].get("depends", [])
+             and f["version"].replace(".", "").isdigit()]
+    best = max(files, key=lambda f: (
+        [int(x) for x in f["version"].split(".")],
+        f["attrs"]["build_number"]))
+    zf = zipfile.ZipFile(io.BytesIO(
+        urllib.request.urlopen("https:" + best["download_url"]).read()))
+    pkg_zst = next(n for n in zf.namelist()
+                   if n.startswith("pkg-") and n.endswith(".tar.zst"))
+    os.makedirs(dest, exist_ok=True)
+    tar = subprocess.run(["zstd", "-dc"], input=zf.read(pkg_zst),
+                         capture_output=True, check=True).stdout
+    subprocess.run(["tar", "-x", "-C", dest], input=tar, check=True)
+'
 """
-
-# Once x86 Macs become obsolete, remove the current tool.cibuildwheel.macos block and uncomment the currently commented-out one, and make the two changes mentioned in setup.py
 
 [tool.cibuildwheel.windows]
 archs = ["AMD64"]
+# Prepend System32 to PATH so delvewheel picks up MSVC's own DLLs instead of
+# third-party versions with the same name
+repair-wheel-command = "delvewheel repair --add-path C:\\Windows\\System32 -w {dest_dir} {wheel}"
 
 [tool.pytest.ini_options]
 filterwarnings = ["error"]
