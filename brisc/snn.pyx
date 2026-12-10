@@ -1,13 +1,12 @@
 # Functionality for shared-nearest neighbor graph construction
 
-cimport numpy as np
-np.import_array()
 from cpython.exc cimport PyErr_CheckSignals
 from cython.parallel cimport parallel, prange, threadid
-from libc.string cimport memcpy
 from libcpp.vector cimport vector
-from .cyutils cimport get_thread_offset, sort
+from .cyutils cimport sort
 from .numa cimport numa_vector, uninitialized_vector
+import numpy as np
+from brisc.utils import numa_zeros
 
 
 def snn(const unsigned[:, ::1] neighbors,
@@ -30,14 +29,12 @@ def snn(const unsigned[:, ::1] neighbors,
             neighbors.shape[0], \
         reserve_size = (<unsigned long long> neighbors.shape[1] + 1) * \
             (neighbors.shape[1] + 1)
-    cdef np.npy_intp nnz
+    cdef long long nnz
     cdef numa_vector[unsigned] reverse_indices_buffer
     cdef numa_vector[unsigned long long] reverse_indptr_buffer
     cdef vector[unsigned] shared_neighbors
     cdef vector[uninitialized_vector[unsigned]] thread_shared_neighbors
     cdef unsigned* shared_neighbors_pointer
-    cdef np.ndarray[np.uint32_t, ndim=1] indices
-    cdef np.ndarray[np.float32_t, ndim=1] data
     cdef unsigned[::1] reverse_indices, indices_view
     cdef unsigned long long[::1] reverse_indptr
     cdef float[::1] data_view
@@ -348,10 +345,8 @@ def snn(const unsigned[:, ::1] neighbors,
     # C-contiguity specified to force Cython to avoid generating slower code
     # that accounts for stride (not sure if this is necessary).
     nnz = indptr[indptr.shape[0] - 1]
-    # indices = np.empty(nnz, dtype=np.uint32)
-    indices = np.PyArray_EMPTY(1, &nnz, np.NPY_UINT32, 0)
-    # data = np.empty(nnz, dtype=np.float32)
-    data = np.PyArray_EMPTY(1, &nnz, np.NPY_FLOAT32, 0)
+    indices = numa_zeros(nnz, dtype=np.uint32, num_threads=num_threads)
+    data = numa_zeros(nnz, dtype=np.float32, num_threads=num_threads)
     indices_view = indices
     data_view = data
 
