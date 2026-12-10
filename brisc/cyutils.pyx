@@ -7,20 +7,91 @@ np.import_array()
 from cpython.buffer cimport PyBuffer_FillInfo
 from cpython.exc cimport PyErr_CheckSignals
 from cython.parallel cimport parallel, prange, threadid
+from libc.signal cimport SIGINT, SIG_IGN, raise_, sig_atomic_t
 from libc.string cimport memcpy
 from libcpp cimport bool
-from libcpp.algorithm cimport sort
-from libcpp.vector cimport vector
-from signal import set_wakeup_fd
-from socket import socketpair
-from .cyutils cimport atomic_or, check_sigint, get_thread_offset
+from .cyutils cimport atomic_or, get_thread_offset, sort
 from .numa cimport numa_allocate, numa_free, numa_vector, uninitialized_vector
 from .types cimport bit_width, castable, count_type, floating, \
-    signed_integer, unsigned_integer, unsigned_numeric
+    signed_integer, unsigned_, unsigned_integer, unsigned_long_long_, \
+    unsigned_numeric
 
 
 cdef extern from "<omp.h>" nogil:
     int omp_get_thread_limit() noexcept
+
+
+cdef extern from "Python.h":
+    ctypedef void (*PyOS_sighandler_t)(int) noexcept nogil
+    PyOS_sighandler_t PyOS_getsig(int) nogil
+    PyOS_sighandler_t PyOS_setsig(int, PyOS_sighandler_t) nogil
+    unsigned long PyThread_get_thread_ident() nogil
+
+
+# State for `SigintChecker`, shared by all instances
+cdef volatile sig_atomic_t sigint_received = 0
+cdef PyOS_sighandler_t previous_sigint_handler = NULL
+cdef unsigned nesting_depth = 0
+cdef unsigned long main_thread_ident = threading.main_thread().ident
+
+
+cdef void sigint_handler(int signal_number) noexcept nogil:
+    global sigint_received
+    sigint_received = 1
+    # Reinstall the handler, since Windows resets it after each signal
+    PyOS_setsig(SIGINT, sigint_handler)
+
+
+cdef class SigintChecker:
+    """
+    A context manager for checking for KeyboardInterrupts inside parallel
+    regions without acquiring the GIL:
+
+    cdef SigintChecker checker
+    with SigintChecker() as checker:
+        for i in prange(n, nogil=True, num_threads=num_threads):
+            ...
+            if i % 8192 == 8191 and checker.interrupted():
+                break
+
+    On entry, it replaces the SIGINT handler with one that just records that a
+    SIGINT arrived, which `interrupted()` reads. On exit, it restores the
+    previous handler and, if a SIGINT arrived, re-sends it to that handler,
+    which raises KeyboardInterrupt. If the previous handler does not raise,
+    it raises KeyboardInterrupt anyway, since the interrupted loop's outputs
+    are incomplete.
+
+    Only the main thread runs Python's signal handlers, so on other threads,
+    and when SIGINT is ignored, it does nothing and `interrupted()` always
+    returns False.
+    """
+    def __enter__(self):
+        global previous_sigint_handler, sigint_received, nesting_depth
+        self.active = PyThread_get_thread_ident() == main_thread_ident and \
+            PyOS_getsig(SIGINT) != <PyOS_sighandler_t> SIG_IGN
+        if self.active:
+            if nesting_depth == 0:
+                sigint_received = 0
+                previous_sigint_handler = PyOS_setsig(SIGINT, sigint_handler)
+            nesting_depth += 1
+        return self
+
+    def __exit__(self, exception_type, exception, traceback):
+        global nesting_depth
+        if not self.active:
+            return
+        nesting_depth -= 1
+        if nesting_depth == 0:
+            PyOS_setsig(SIGINT, previous_sigint_handler)
+            if sigint_received and exception_type is None:
+                raise_(SIGINT)
+                PyErr_CheckSignals()
+                raise KeyboardInterrupt
+        elif sigint_received and exception_type is None:
+            raise KeyboardInterrupt
+
+    cdef bint interrupted(self) noexcept nogil:
+        return self.active and sigint_received
 
 
 cdef class NumaBuffer:
@@ -50,7 +121,7 @@ def bin_count(const unsigned_integer[::1] arr,
     cdef unsigned long long start, end, i, num_bins, chunk_size, \
         num_elements = arr.shape[0]
     cdef unsigned thread_index
-    cdef vector[numa_vector[unsigned]] thread_counts
+    cdef numa_vector[unsigned] thread_counts
     cdef unsigned* counts_pointer
 
     num_threads = min(num_threads, num_elements)
@@ -63,8 +134,11 @@ def bin_count(const unsigned_integer[::1] arr,
         # the end. As an optimization, put the counts for the last thread
         # (`thread_index == num_threads - 1`) directly into the final `counts`
         # array.
-        thread_counts.resize(num_threads - 1)
         num_bins = counts.shape[0]
+        # Allocate outside the parallel region, since allocating inside would
+        # make each thread acquire the GIL
+        thread_counts = numa_vector[unsigned_](num_threads)
+        thread_counts.resize((num_threads - 1) * num_bins)
         chunk_size = (num_elements + num_threads - 1) / num_threads
         with nogil, parallel(num_threads=num_threads):
             thread_index = threadid()
@@ -75,15 +149,14 @@ def bin_count(const unsigned_integer[::1] arr,
                 for i in range(start, end):
                     counts[arr[i]] += 1
             else:
-                thread_counts[thread_index].resize(num_bins)
-                counts_pointer = thread_counts[thread_index].data()
+                counts_pointer = thread_counts.data() + thread_index * num_bins
                 end = min(start + chunk_size, num_elements)
                 for i in range(start, end):
                     counts_pointer[arr[i]] += 1
 
         # Aggregate counts from all threads except the last
         for thread_index in range(num_threads - 1):
-            counts_pointer = thread_counts[thread_index].data()
+            counts_pointer = thread_counts.data() + thread_index * num_bins
             for i in range(num_bins):
                 counts[i] += counts_pointer[i]
 
@@ -202,9 +275,7 @@ def concatenate_dense(list arrays,
     cdef const long long* offsets_pointer = NULL
     cdef np.ndarray array
     cdef char output_kind = output.descr.kind
-    cdef int read_fd, old_fd
-    cdef bint interrupted = False, \
-        main_thread = threading.current_thread() is threading.main_thread()
+    cdef SigintChecker checker
 
     if offsets is not None:
         offsets_pointer = &offsets[0]
@@ -281,77 +352,62 @@ def concatenate_dense(list arrays,
         # Distribute threads across arrays, proportional to their number of
         # chunks. Each thread operates on a contiguous range of chunks, which
         # may span multiple arrays.
-        r, w = socketpair()
-        r.setblocking(False)
-        w.setblocking(False)
-        read_fd = r.fileno()
-        if main_thread:
-            old_fd = set_wakeup_fd(w.fileno())
-        try:
-            with nogil, parallel(num_threads=num_threads):
-                # Get the thread index
-                thread_index = threadid()
+        with SigintChecker() as checker, nogil, \
+                parallel(num_threads=num_threads):
+            # Get the thread index
+            thread_index = threadid()
 
-                # Calculate the range of chunks this thread is responsible for
-                start_chunk = (thread_index * total_chunks) / num_threads
-                end_chunk = ((thread_index + 1) * total_chunks) / num_threads
+            # Calculate the range of chunks this thread is responsible for
+            start_chunk = (thread_index * total_chunks) / num_threads
+            end_chunk = ((thread_index + 1) * total_chunks) / num_threads
 
-                # Find the (first) array that corresponds to this thread's
-                # chunk range, using a simple linear scan
-                array_index = 0
-                while chunk_offset[array_index] + \
-                        chunk_count[array_index] <= start_chunk:
-                    array_index = array_index + 1
+            # Find the (first) array that corresponds to this thread's
+            # chunk range, using a simple linear scan
+            array_index = 0
+            while chunk_offset[array_index] + \
+                    chunk_count[array_index] <= start_chunk:
+                array_index = array_index + 1
 
-                # Copy data from the input arrays to the output array
-                current_chunk = start_chunk
-                while current_chunk < end_chunk:
-                    # Calculate the chunk offset within the current array
-                    array_offset = current_chunk - chunk_offset[array_index]
+            # Copy data from the input arrays to the output array
+            current_chunk = start_chunk
+            while current_chunk < end_chunk:
+                # Calculate the chunk offset within the current array
+                array_offset = current_chunk - chunk_offset[array_index]
 
-                    # Calculate the destination pointer
-                    start = array_offset * chunk_size
-                    dest = output_pointer + \
-                        (element_offset[array_index] + start) * itemsize
+                # Calculate the destination pointer
+                start = array_offset * chunk_size
+                dest = output_pointer + \
+                    (element_offset[array_index] + start) * itemsize
 
-                    # Calculate the number of chunks to copy from the current
-                    # array: min(remaining in array, remaining in thread)
-                    num_chunks = min(chunk_count[array_index] - array_offset,
-                                     end_chunk - current_chunk)
+                # Calculate the number of chunks to copy from the current
+                # array: min(remaining in array, remaining in thread)
+                num_chunks = min(chunk_count[array_index] - array_offset,
+                                 end_chunk - current_chunk)
 
-                    # Get the number of elements to copy from the current
-                    # array: min(num_chunks * chunk_size, remaining elements in
-                    # array)
-                    num_elements = min(num_chunks * chunk_size,
-                                       element_count[array_index] - start)
+                # Get the number of elements to copy from the current
+                # array: min(num_chunks * chunk_size, remaining elements in
+                # array)
+                num_elements = min(num_chunks * chunk_size,
+                                   element_count[array_index] - start)
 
-                    # Copy the data, casting if needed
-                    copy_cast_to(dest, output_kind, itemsize,
-                                 array_pointers[array_index] +
-                                 start * itemsizes[array_index],
-                                 kinds[array_index], itemsizes[array_index],
-                                 num_elements,
-                                 offsets_pointer[array_index]
-                                 if offsets_pointer != NULL else 0)
+                # Copy the data, casting if needed
+                copy_cast_to(dest, output_kind, itemsize,
+                             array_pointers[array_index] +
+                             start * itemsizes[array_index],
+                             kinds[array_index], itemsizes[array_index],
+                             num_elements,
+                             offsets_pointer[array_index]
+                             if offsets_pointer != NULL else 0)
 
-                    # Update the position and array index
-                    prev_chunk = current_chunk
-                    current_chunk = current_chunk + num_chunks
-                    array_index = array_index + 1
+                # Update the position and array index
+                prev_chunk = current_chunk
+                current_chunk = current_chunk + num_chunks
+                array_index = array_index + 1
 
-                    # Check for interrupts every 2^19 chunks (32 MB)
-                    if (prev_chunk >> 19) != (current_chunk >> 19):
-                        if check_sigint(read_fd, interrupted):
-                            break
-
-            if interrupted:
-                PyErr_CheckSignals()
-                raise KeyboardInterrupt
-        finally:
-            if main_thread:
-                set_wakeup_fd(old_fd)
-            r.close()
-            w.close()
+                # Check for interrupts every 2^19 chunks (32 MB)
+                if (prev_chunk >> 19) != (current_chunk >> 19):
+                    if checker.interrupted():
+                        break
 
 
 cdef inline void copy_cast(castable* dest,
@@ -692,7 +748,7 @@ def weighted_bin_count_float(const signed_integer[::1] arr,
     cdef unsigned long long start, end, i, num_bins, chunk_size, \
         num_elements = arr.shape[0]
     cdef unsigned thread_index
-    cdef vector[numa_vector[floating]] thread_counts
+    cdef numa_vector[floating] thread_counts
     cdef floating* counts_pointer
 
     num_threads = min(num_threads, num_elements)
@@ -704,8 +760,11 @@ def weighted_bin_count_float(const signed_integer[::1] arr,
         # Store sums for each thread in a temporary buffer, then aggregate at
         # the end. As an optimization, put the sums for the last thread
         # directly into the final `counts` array.
-        thread_counts.resize(num_threads - 1)
         num_bins = counts.shape[0]
+        # Allocate outside the parallel region, since allocating inside would
+        # make each thread acquire the GIL
+        thread_counts = numa_vector[floating](num_threads)
+        thread_counts.resize((num_threads - 1) * num_bins)
         chunk_size = (num_elements + num_threads - 1) / num_threads
         with nogil, parallel(num_threads=num_threads):
             thread_index = threadid()
@@ -716,15 +775,14 @@ def weighted_bin_count_float(const signed_integer[::1] arr,
                 for i in range(start, end):
                     counts[arr[i]] += weights[i]
             else:
-                thread_counts[thread_index].resize(num_bins)
-                counts_pointer = thread_counts[thread_index].data()
+                counts_pointer = thread_counts.data() + thread_index * num_bins
                 end = min(start + chunk_size, num_elements)
                 for i in range(start, end):
                     counts_pointer[arr[i]] += weights[i]
 
         # Aggregate counts from all threads except the last
         for thread_index in range(num_threads - 1):
-            counts_pointer = thread_counts[thread_index].data()
+            counts_pointer = thread_counts.data() + thread_index * num_bins
             for i in range(num_bins):
                 counts[i] += counts_pointer[i]
 
@@ -737,7 +795,7 @@ def weighted_bin_count_uint(const signed_integer[::1] arr,
     cdef unsigned long long start, end, i, num_bins, chunk_size, \
         num_elements = arr.shape[0]
     cdef unsigned thread_index
-    cdef vector[numa_vector[unsigned long long]] thread_counts
+    cdef numa_vector[unsigned long long] thread_counts
     cdef unsigned long long* counts_pointer
 
     num_threads = min(num_threads, num_elements)
@@ -749,8 +807,11 @@ def weighted_bin_count_uint(const signed_integer[::1] arr,
         # Store sums for each thread in a temporary buffer, then aggregate at
         # the end. As an optimization, put the sums for the last thread
         # directly into the final `counts` array.
-        thread_counts.resize(num_threads - 1)
         num_bins = counts.shape[0]
+        # Allocate outside the parallel region, since allocating inside would
+        # make each thread acquire the GIL
+        thread_counts = numa_vector[unsigned_long_long_](num_threads)
+        thread_counts.resize((num_threads - 1) * num_bins)
         chunk_size = (num_elements + num_threads - 1) / num_threads
         with nogil, parallel(num_threads=num_threads):
             thread_index = threadid()
@@ -761,14 +822,13 @@ def weighted_bin_count_uint(const signed_integer[::1] arr,
                 for i in range(start, end):
                     counts[arr[i]] += weights[i]
             else:
-                thread_counts[thread_index].resize(num_bins)
-                counts_pointer = thread_counts[thread_index].data()
+                counts_pointer = thread_counts.data() + thread_index * num_bins
                 end = min(start + chunk_size, num_elements)
                 for i in range(start, end):
                     counts_pointer[arr[i]] += weights[i]
 
         # Aggregate counts from all threads except the last
         for thread_index in range(num_threads - 1):
-            counts_pointer = thread_counts[thread_index].data()
+            counts_pointer = thread_counts.data() + thread_index * num_bins
             for i in range(num_bins):
                 counts[i] += counts_pointer[i]

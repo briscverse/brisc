@@ -88,9 +88,9 @@ from libc.float cimport DBL_EPSILON, DBL_MAX
 from libc.limits cimport INT_MAX
 from libc.stdio cimport snprintf
 from libc.stdlib cimport calloc, free
-from libcpp.cmath cimport abs, floor, pow, sqrt
 from libcpp.vector cimport vector
 from scipy.linalg cimport cython_blas, cython_lapack
+from .cyutils cimport abs, floor, pow, sqrt
 
 ###############################################################################
 # Error handling (`ehg182`, `ehg183a` and `ehg184a` from loessc.c)

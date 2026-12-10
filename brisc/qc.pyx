@@ -1,11 +1,9 @@
 # Functionality for quality control
 
 from cython.parallel cimport parallel, prange, threadid
-from libcpp.algorithm cimport lower_bound
-from libcpp.vector cimport vector
-from .cyutils cimport atomic_and, get_thread_offset
+from .cyutils cimport atomic_and, get_thread_offset, lower_bound
 from .numa cimport numa_vector
-from .types cimport signed_integer, unsigned_numeric
+from .types cimport signed_integer, unsigned_, unsigned_numeric
 
 
 def malat1_mask_csr(
@@ -184,7 +182,9 @@ def mito_mask_csc(const unsigned_numeric[::1] data,
     cdef unsigned long long cell, num_cells = mito_mask.shape[0]
     cdef unsigned start_col, end_col
     cdef numa_vector[unsigned] row_sums_buffer, mt_sums_buffer
-    cdef vector[numa_vector[unsigned]] thread_row_sums, thread_mt_sums
+    cdef numa_vector[unsigned] thread_row_sums, thread_mt_sums
+    cdef unsigned* row_sums_pointer
+    cdef unsigned* mt_sums_pointer
     cdef unsigned[::1] row_sums, mt_sums
 
     num_threads = min(num_threads, num_genes)
@@ -209,13 +209,19 @@ def mito_mask_csc(const unsigned_numeric[::1] data,
     else:
         # Store total counts per cell and total mitochondrial counts per cell
         # for each thread in temporary buffers, then aggregate at the end.
-        thread_row_sums.resize(num_threads)
-        thread_mt_sums.resize(num_threads)
+        # Allocate outside the parallel region, since allocating inside would
+        # make each thread acquire the GIL
+        thread_row_sums = numa_vector[unsigned_](num_threads)
+        thread_mt_sums = numa_vector[unsigned_](num_threads)
+        thread_row_sums.resize(num_threads * num_cells)
+        thread_mt_sums.resize(num_threads * num_cells)
         with nogil:
             with parallel(num_threads=num_threads):
                 thread_index = threadid()
-                thread_row_sums[thread_index].resize(num_cells)
-                thread_mt_sums[thread_index].resize(num_cells)
+                row_sums_pointer = \
+                    thread_row_sums.data() + thread_index * num_cells
+                mt_sums_pointer = \
+                    thread_mt_sums.data() + thread_index * num_cells
                 start_col, end_col = \
                     get_thread_offset(indptr, thread_index, num_threads)
                 for gene in range(start_col, end_col):
@@ -223,15 +229,15 @@ def mito_mask_csc(const unsigned_numeric[::1] data,
                         for cell in range(
                                 <unsigned long long> indptr[gene],
                                 <unsigned long long> indptr[gene + 1]):
-                            thread_row_sums[thread_index][indices[cell]] += \
+                            row_sums_pointer[indices[cell]] += \
                                 <unsigned> data[cell]
-                            thread_mt_sums[thread_index][indices[cell]] += \
+                            mt_sums_pointer[indices[cell]] += \
                                 <unsigned> data[cell]
                     else:
                         for cell in range(
                                 <unsigned long long> indptr[gene],
                                 <unsigned long long> indptr[gene + 1]):
-                            thread_row_sums[thread_index][indices[cell]] += \
+                            row_sums_pointer[indices[cell]] += \
                                 <unsigned> data[cell]
 
             # Populate the mask
@@ -239,8 +245,10 @@ def mito_mask_csc(const unsigned_numeric[::1] data,
                 row_sum = 0
                 mt_sum = 0
                 for thread_index in range(num_threads):
-                    row_sum = row_sum + thread_row_sums[thread_index][cell]
-                    mt_sum = mt_sum + thread_mt_sums[thread_index][cell]
+                    row_sum = row_sum + \
+                        thread_row_sums[thread_index * num_cells + cell]
+                    mt_sum = mt_sum + \
+                        thread_mt_sums[thread_index * num_cells + cell]
                 mito_mask[cell] = row_sum > 0 and \
                     <float> mt_sum / row_sum <= max_mito_fraction
 
@@ -305,8 +313,11 @@ def qc_metrics_csc(const unsigned_numeric[::1] data,
     cdef unsigned long long cell, num_cells = num_counts.shape[0]
     cdef unsigned start_col, end_col
     cdef numa_vector[unsigned] mt_sums_buffer
-    cdef vector[numa_vector[unsigned]] thread_row_sums, thread_mt_sums, \
+    cdef numa_vector[unsigned] thread_row_sums, thread_mt_sums, \
         thread_num_genes_per_cell
+    cdef unsigned* row_sums_pointer
+    cdef unsigned* mt_sums_pointer
+    cdef unsigned* num_genes_per_cell_pointer
     cdef unsigned[::1] mt_sums
 
     num_threads = min(num_threads, num_genes)
@@ -338,15 +349,23 @@ def qc_metrics_csc(const unsigned_numeric[::1] data,
         # Store total counts per cell, genes with non-zero expression per cell,
         # and total mitochondrial counts per cell for each thread in temporary
         # buffers, then aggregate at the end.
-        thread_row_sums.resize(num_threads)
-        thread_mt_sums.resize(num_threads)
-        thread_num_genes_per_cell.resize(num_threads)
+        # Allocate outside the parallel region, since allocating inside would
+        # make each thread acquire the GIL
+        thread_row_sums = numa_vector[unsigned_](num_threads)
+        thread_mt_sums = numa_vector[unsigned_](num_threads)
+        thread_num_genes_per_cell = numa_vector[unsigned_](num_threads)
+        thread_row_sums.resize(num_threads * num_cells)
+        thread_mt_sums.resize(num_threads * num_cells)
+        thread_num_genes_per_cell.resize(num_threads * num_cells)
         with nogil:
             with parallel(num_threads=num_threads):
                 thread_index = threadid()
-                thread_row_sums[thread_index].resize(num_cells)
-                thread_mt_sums[thread_index].resize(num_cells)
-                thread_num_genes_per_cell[thread_index].resize(num_cells)
+                row_sums_pointer = \
+                    thread_row_sums.data() + thread_index * num_cells
+                mt_sums_pointer = \
+                    thread_mt_sums.data() + thread_index * num_cells
+                num_genes_per_cell_pointer = \
+                    thread_num_genes_per_cell.data() + thread_index * num_cells
                 start_col, end_col = \
                     get_thread_offset(indptr, thread_index, num_threads)
                 for gene in range(start_col, end_col):
@@ -354,20 +373,18 @@ def qc_metrics_csc(const unsigned_numeric[::1] data,
                         for cell in range(
                                 <unsigned long long> indptr[gene],
                                 <unsigned long long> indptr[gene + 1]):
-                            thread_row_sums[thread_index][indices[cell]] += \
+                            row_sums_pointer[indices[cell]] += \
                                 <unsigned> data[cell]
-                            thread_mt_sums[thread_index][indices[cell]] += \
+                            mt_sums_pointer[indices[cell]] += \
                                 <unsigned> data[cell]
-                            thread_num_genes_per_cell[thread_index][
-                                indices[cell]] += 1
+                            num_genes_per_cell_pointer[indices[cell]] += 1
                     else:
                         for cell in range(
                                 <unsigned long long> indptr[gene],
                                 <unsigned long long> indptr[gene + 1]):
-                            thread_row_sums[thread_index][indices[cell]] += \
+                            row_sums_pointer[indices[cell]] += \
                                 <unsigned> data[cell]
-                            thread_num_genes_per_cell[thread_index][
-                                indices[cell]] += 1
+                            num_genes_per_cell_pointer[indices[cell]] += 1
 
             # Populate the output arrays
             for cell in prange(num_cells, num_threads=num_threads):
@@ -375,10 +392,12 @@ def qc_metrics_csc(const unsigned_numeric[::1] data,
                 mt_sum = 0
                 num_genes = 0
                 for thread_index in range(num_threads):
-                    row_sum = row_sum + thread_row_sums[thread_index][cell]
-                    mt_sum = mt_sum + thread_mt_sums[thread_index][cell]
-                    num_genes = num_genes + \
-                        thread_num_genes_per_cell[thread_index][cell]
+                    row_sum = row_sum + \
+                        thread_row_sums[thread_index * num_cells + cell]
+                    mt_sum = mt_sum + \
+                        thread_mt_sums[thread_index * num_cells + cell]
+                    num_genes = num_genes + thread_num_genes_per_cell[
+                        thread_index * num_cells + cell]
                 num_counts[cell] = row_sum
                 num_genes_per_cell[cell] = num_genes
                 mito_fraction[cell] = <float> mt_sum / row_sum

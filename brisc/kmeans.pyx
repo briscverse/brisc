@@ -4,9 +4,8 @@ from cpython.exc cimport PyErr_CheckSignals
 from cython.parallel cimport parallel, prange, threadid
 from libc.float cimport FLT_MAX
 from libc.string cimport memcpy
-from libcpp.algorithm cimport fill
 from libcpp.vector cimport vector
-from .cyutils cimport min_heap_replace_top, min_heap_sort, \
+from .cyutils cimport fill, min_heap_replace_top, min_heap_sort, \
     partial_distances, randint, random_uniform, sgemm, srand
 from .numa cimport numa_vector, uninitialized_vector
 from .types cimport unsigned_
@@ -402,6 +401,7 @@ cdef inline void kmeans_barbar_init_parallel(
         const unsigned num_threads):
     cdef unsigned i, j, random_cell, thread_index, c0, c1, iteration, \
         num_newly_selected_cells, num_previously_selected_cells, \
+        num_thread_selected_cells, \
         selected_cell, chunk_index, start, chunk_num_cells, chunk_size_2, \
         num_selected_cells, end, cluster_index, \
         num_chunks = (num_cells + chunk_size - 1) / chunk_size
@@ -418,11 +418,13 @@ cdef inline void kmeans_barbar_init_parallel(
     cdef vector[unsigned] selected_cells, selected_cell_weights
     cdef uninitialized_vector[unsigned] centroid_indices_buffer
     cdef vector[uninitialized_vector[float]] thread_distances
-    cdef vector[vector[unsigned]] thread_selected_cells, \
-        thread_selected_cell_weights
+    cdef vector[uninitialized_vector[unsigned]] thread_selected_cells
+    cdef uninitialized_vector[unsigned] thread_num_selected_cells
+    cdef vector[uninitialized_vector[unsigned]] thread_selected_cell_weights
     cdef float[::1] X_norms, chunk_costs
     cdef unsigned[::1] best_selected_cells, centroid_indices
     cdef unsigned* cell_weights
+    cdef unsigned* selected_cells_pointer
     cdef float* distance_pointer
 
     # Reserve 25% more than the expected number to be safe
@@ -468,27 +470,39 @@ cdef inline void kmeans_barbar_init_parallel(
     # Set `min_distances` to zero for sampled cells to reflect that each
     # sampled cell's nearest centroid candidate is now itself.
     l_over_cost = l / cost
+    # Each thread selects at most all of its cells. Store the number each
+    # thread selected in `thread_num_selected_cells`.
+    # Allocate outside the parallel region, since allocating inside would make
+    # each thread acquire the GIL
     thread_selected_cells.resize(num_threads)
+    thread_num_selected_cells.resize(num_threads)
+    for thread_index in range(num_threads):
+        thread_selected_cells[thread_index].resize(
+            num_cells * (thread_index + 1) / num_threads -
+            num_cells * thread_index / num_threads)
     with nogil, parallel(num_threads=num_threads):
         thread_index = threadid()
         c0 = num_cells * thread_index / num_threads
         c1 = num_cells * (thread_index + 1) / num_threads
-        thread_selected_cells[thread_index].reserve(
-            <unsigned> min(<double> (c1 - c0),
-                           1.25 * <double> l / num_threads))
+        selected_cells_pointer = thread_selected_cells[thread_index].data()
+        num_thread_selected_cells = 0
         for i in range(c0, c1):
             if min_distances[i] > <float> 0:
                 state = srand(seed + i)
                 if l_over_cost * min_distances[i] >= random_uniform(&state):
-                    thread_selected_cells[thread_index].push_back(i)
+                    selected_cells_pointer[num_thread_selected_cells] = i
+                    num_thread_selected_cells = num_thread_selected_cells + 1
                     min_distances[i] = 0
+        thread_num_selected_cells[thread_index] = \
+            num_thread_selected_cells
 
     # Aggregate each thread's selected cells into a single vector
     for thread_index in range(num_threads):
         selected_cells.insert(
             selected_cells.end(),
             thread_selected_cells[thread_index].begin(),
-            thread_selected_cells[thread_index].end())
+            thread_selected_cells[thread_index].begin() +
+            thread_num_selected_cells[thread_index])
 
     # Keep track of how many cells were selected, newly selected on this past
     # iteration (for this first iteration, all cells except the first random
@@ -546,11 +560,17 @@ cdef inline void kmeans_barbar_init_parallel(
                 # ||X - C||² = ||X||² - 2 * X.dot(C.T) + ||C||²
                 # but add the ||X||² at the end since the minimum distance for
                 # a given cell doesn't depend on ||X||².
-                with parallel(num_threads=num_threads):
-                    thread_index = threadid()
+                # Allocate outside the parallel region, since allocating
+                # inside would make each thread acquire the GIL
+                # Clear first, so that growing a buffer doesn't copy its old
+                # contents.
+                for thread_index in range(num_threads):
+                    thread_distances[thread_index].clear()
                     thread_distances[thread_index].resize(
                         <unsigned long long> chunk_size *
                         num_newly_selected_cells)
+                with parallel(num_threads=num_threads):
+                    thread_index = threadid()
                     distance_pointer = thread_distances[thread_index].data()
                     for chunk_index in prange(num_chunks):
                         chunk_cost = 0
@@ -642,16 +662,22 @@ cdef inline void kmeans_barbar_init_parallel(
         l_over_cost = l / cost
         with nogil, parallel(num_threads=num_threads):
             thread_index = threadid()
-            thread_selected_cells[thread_index].clear()  # reset
             c0 = num_cells * thread_index / num_threads
             c1 = num_cells * (thread_index + 1) / num_threads
+            selected_cells_pointer = \
+                thread_selected_cells[thread_index].data()
+            num_thread_selected_cells = 0
             for i in range(c0, c1):
                 if min_distances[i] > <float> 0:
                     state = srand(seed + iteration * num_cells + i)
                     probability = random_uniform(&state)
                     if l_over_cost * min_distances[i] >= probability:
-                        thread_selected_cells[thread_index].push_back(i)
+                        selected_cells_pointer[num_thread_selected_cells] = i
+                        num_thread_selected_cells = \
+                            num_thread_selected_cells + 1
                         min_distances[i] = 0
+            thread_num_selected_cells[thread_index] = \
+                num_thread_selected_cells
 
         # Aggregate each thread's selected cells into a single vector. Update
         # the number of selected, previously selected and newly selected cells.
@@ -660,7 +686,8 @@ cdef inline void kmeans_barbar_init_parallel(
             selected_cells.insert(
                 selected_cells.end(),
                 thread_selected_cells[thread_index].begin(),
-                thread_selected_cells[thread_index].end())
+                thread_selected_cells[thread_index].begin() +
+                thread_num_selected_cells[thread_index])
         num_selected_cells = selected_cells.size()
         num_newly_selected_cells = \
             num_selected_cells - num_previously_selected_cells
@@ -688,21 +715,25 @@ cdef inline void kmeans_barbar_init_parallel(
         # the row sums for the last thread (`thread_index == num_threads - 1`)
         # directly into the final `selected_cell_weights` vector.
         thread_selected_cell_weights.resize(num_threads - 1)
+        # Allocate outside the parallel region, since allocating inside would
+        # make each thread acquire the GIL
+        selected_cell_weights.resize(num_selected_cells)
+        for thread_index in range(num_threads - 1):
+            thread_selected_cell_weights[thread_index].resize(
+                num_selected_cells)
         chunk_size_2 = (num_cells + num_threads - 1) / num_threads
         with parallel(num_threads=num_threads):
             thread_index = threadid()
             start = thread_index * chunk_size_2
             if thread_index == num_threads - 1:
                 end = num_cells
-                selected_cell_weights.resize(num_selected_cells)
                 for i in range(start, end):
                     best_selected_cell = best_selected_cells[i]
                     selected_cell_weights[best_selected_cell] += 1
             else:
-                thread_selected_cell_weights[thread_index].resize(
-                    num_selected_cells)
                 cell_weights = \
                     thread_selected_cell_weights[thread_index].data()
+                fill(cell_weights, cell_weights + num_selected_cells, 0)
                 end = min(start + chunk_size_2, num_cells)
                 for i in range(start, end):
                     best_selected_cell = best_selected_cells[i]
@@ -883,7 +914,7 @@ cdef inline unsigned relocate_empty_clusters_parallel(
         const float[:, ::1] centroids,
         float[:, ::1] centroids_new,
         unsigned[::1] num_cells_per_cluster,
-        const unsigned num_threads) noexcept nogil:
+        const unsigned num_threads) except * nogil:
     # Relocate centroids with no cells assigned to them
 
     cdef unsigned i, j, k, num_empty, new_cluster_label, old_cluster_label, \
@@ -969,7 +1000,7 @@ def kmeans(const float[:, ::1] X,
         min_distance, norm, total_min_distance, old_total_min_distance
     cdef uninitialized_vector[float] centroid_norms_buffer, distances_buffer
     cdef numa_vector[float] min_distances_buffer, chunk_centroids_new_buffer
-    cdef vector[vector[unsigned]] thread_num_cells_per_cluster
+    cdef vector[uninitialized_vector[unsigned]] thread_num_cells_per_cluster
     cdef vector[uninitialized_vector[float]] thread_distances
     cdef uninitialized_vector[unsigned] remap_buffer, compact_buffer
     cdef float[::1] centroid_norms, min_distances
@@ -1268,6 +1299,12 @@ def kmeans(const float[:, ::1] X,
             chunk_centroids_new_buffer.data()
         thread_num_cells_per_cluster.resize(num_threads)
         thread_distances.resize(num_threads)
+        # Allocate outside the parallel region, since allocating inside would
+        # make each thread acquire the GIL
+        for thread_index in range(num_threads):
+            thread_num_cells_per_cluster[thread_index].resize(num_clusters)
+            thread_distances[thread_index].resize(
+                chunk_size * cluster_tile_size)
 
         iteration = 0
         while True:
@@ -1283,18 +1320,9 @@ def kmeans(const float[:, ::1] X,
                 with parallel(num_threads=num_threads):
                     thread_index = threadid()
 
-                    # Allocate thread-local buffers to store temporary data for
-                    # each chunk
-                    if iteration == 0:
-                        thread_num_cells_per_cluster[thread_index].resize(
-                            num_clusters)
-                        thread_distances[thread_index].resize(
-                            chunk_size * cluster_tile_size)
-                    else:
-                        fill(
-                            thread_num_cells_per_cluster[thread_index].begin(),
-                            thread_num_cells_per_cluster[thread_index].end(),
-                            0)
+                    # Reset this thread's number of cells per cluster
+                    fill(thread_num_cells_per_cluster[thread_index].begin(),
+                         thread_num_cells_per_cluster[thread_index].end(), 0)
                     distance_pointer = thread_distances[thread_index].data()
                     num_cells_per_cluster_pointer = \
                         thread_num_cells_per_cluster[thread_index].data()
@@ -1370,7 +1398,8 @@ def kmeans(const float[:, ::1] X,
                     for thread_index in range(num_threads):
                         num_cells_per_cluster[i] += \
                             thread_num_cells_per_cluster[thread_index][i]
-                    centroids_new[i, :] = 0
+                    fill(&centroids_new[i, 0],
+                         &centroids_new[i, 0] + num_dimensions, 0)
                     for chunk_index in range(num_chunks):
                         for j in range(num_dimensions):
                             centroids_new[i, j] += \

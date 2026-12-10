@@ -14,8 +14,7 @@ coordinates. Deterministic: the only randomness is a fixed-seed jitter.
 import numpy as np
 cimport numpy as np
 from cpython.exc cimport PyErr_CheckSignals
-from libcpp.algorithm cimport lower_bound
-from libcpp.cmath cimport abs, sqrt
+from .cyutils cimport abs, lower_bound, sqrt
 
 cdef extern from "<utility>" namespace "std":
     void swap[T](T&, T&) noexcept nogil

@@ -1,6 +1,5 @@
 from cython.parallel cimport parallel, prange, threadid
 from libc.string cimport memcpy
-from libcpp.vector cimport vector
 from .cyutils cimport get_thread_offset
 from .numa cimport numa_vector, uninitialized_vector
 from .types cimport signed_integer, unsigned_long_long_, unsigned_numeric
@@ -380,7 +379,8 @@ def normalize_csc(const unsigned_numeric[::1] data,
         num_elements = data.shape[0], total_sum = 0
     cdef float normalization_factor, new_normalization_factor
     cdef numa_vector[unsigned long long] row_sums_buffer, new_row_sums
-    cdef vector[numa_vector[unsigned long long]] thread_row_sums
+    cdef numa_vector[unsigned long long] thread_row_sums
+    cdef unsigned long long* thread_row_sums_pointer
     cdef numa_vector[float] inverse_size_factors
     cdef unsigned long long[::1] row_sums
 
@@ -450,7 +450,10 @@ def normalize_csc(const unsigned_numeric[::1] data,
             # put the row sums for the last thread
             # (`thread_index == num_threads - 1`) directly into the final
             # `row_sums` vector.
-            thread_row_sums.resize(num_threads - 1)
+            # Allocate outside the parallel region, since allocating inside
+            # would make each thread acquire the GIL
+            thread_row_sums = numa_vector[unsigned_long_long_](num_threads)
+            thread_row_sums.resize((num_threads - 1) * num_cells)
             chunk_size = (num_elements + num_threads - 1) / num_threads
             with parallel(num_threads=num_threads):
                 thread_index = threadid()
@@ -460,14 +463,17 @@ def normalize_csc(const unsigned_numeric[::1] data,
                     for j in range(start, end):
                         row_sums[indices[j]] += <unsigned long long> data[j]
                 else:
-                    thread_row_sums[thread_index].resize(num_cells)
+                    thread_row_sums_pointer = thread_row_sums.data() + \
+                        thread_index * num_cells
                     end = min(start + chunk_size, num_elements)
                     for j in range(start, end):
-                        thread_row_sums[thread_index][indices[j]] += \
+                        thread_row_sums_pointer[indices[j]] += \
                             <unsigned long long> data[j]
             for thread_index in range(num_threads - 1):
+                thread_row_sums_pointer = thread_row_sums.data() + \
+                    thread_index * num_cells
                 for i in range(num_cells):
-                    row_sums[i] += thread_row_sums[thread_index][i]
+                    row_sums[i] += thread_row_sums_pointer[i]
             thread_row_sums.clear()
 
             # Step 1b: calculate the normalization factor for the size factor
@@ -505,7 +511,8 @@ def normalize_csc(const unsigned_numeric[::1] data,
                 # last.
                 new_row_sums = numa_vector[unsigned_long_long_](num_threads)
                 new_row_sums.resize(num_cells)
-                thread_row_sums.resize(num_threads - 1)
+                # Allocate outside the parallel region, as in step 1a
+                thread_row_sums.resize((num_threads - 1) * num_cells)
                 with parallel(num_threads=num_threads):
                     thread_index = threadid()
                     start = thread_index * chunk_size
@@ -515,14 +522,17 @@ def normalize_csc(const unsigned_numeric[::1] data,
                             new_row_sums[indices[j]] += \
                                 to_fixed_point(normalized_data[j])
                     else:
-                        thread_row_sums[thread_index].resize(num_cells)
+                        thread_row_sums_pointer = thread_row_sums.data() + \
+                            thread_index * num_cells
                         end = min(start + chunk_size, num_elements)
                         for j in range(start, end):
-                            thread_row_sums[thread_index][indices[j]] += \
+                            thread_row_sums_pointer[indices[j]] += \
                                 to_fixed_point(normalized_data[j])
                 for thread_index in range(num_threads - 1):
+                    thread_row_sums_pointer = thread_row_sums.data() + \
+                        thread_index * num_cells
                     for i in range(num_cells):
-                        new_row_sums[i] += thread_row_sums[thread_index][i]
+                        new_row_sums[i] += thread_row_sums_pointer[i]
                 thread_row_sums.clear()
                 new_normalization_factor = fixed_point_mean(
                     new_row_sums.data(), QC_column, num_cells, num_QCed_cells)

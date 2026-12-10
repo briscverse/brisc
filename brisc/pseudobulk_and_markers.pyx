@@ -2,7 +2,7 @@
 # pseudobulk-style approach)
 
 from cython.parallel cimport parallel, prange, threadid
-from .cyutils cimport get_thread_offset
+from .cyutils cimport fill, get_thread_offset
 from .numa cimport numa_vector
 from .types cimport signed_integer, unsigned_, unsigned_numeric
 
@@ -324,7 +324,7 @@ def groupby_getnnz_csr(const signed_integer[::1] indices,
         # For each group (cell type)...
         for group in range(num_groups):
             # Initialize all elements of the group to 0
-            nnz[group, :] = 0
+            fill(&nnz[group, 0], &nnz[group, 0] + nnz.shape[1], 0)
             # For each cell within this group...
             for cell in range(0 if group == 0 else group_ends[group - 1],
                               group_ends[group]):
@@ -341,7 +341,7 @@ def groupby_getnnz_csr(const signed_integer[::1] indices,
         # Enough groups to keep all threads busy: parallelize over groups
         for group in prange(num_groups, nogil=True, num_threads=num_threads,
                             schedule='static', chunksize=1):
-            nnz[group, :] = 0
+            fill(&nnz[group, 0], &nnz[group, 0] + nnz.shape[1], 0)
             for cell in range(0 if group == 0 else group_ends[group - 1],
                               group_ends[group]):
                 row = group_indices[cell]
@@ -410,7 +410,7 @@ def groupby_getnnz_csr_for_gene_subset(const signed_integer[::1] indices,
         # For each group (cell type)...
         for group in range(num_groups):
             # Initialize all elements of the group to 0
-            nnz[group, :] = 0
+            fill(&nnz[group, 0], &nnz[group, 0] + nnz.shape[1], 0)
             # For each cell within this group...
             for cell in range(0 if group == 0 else group_ends[group - 1],
                               group_ends[group]):
@@ -431,7 +431,7 @@ def groupby_getnnz_csr_for_gene_subset(const signed_integer[::1] indices,
         # Enough groups to keep all threads busy: parallelize over groups
         for group in prange(num_groups, nogil=True, num_threads=num_threads,
                             schedule='static', chunksize=1):
-            nnz[group, :] = 0
+            fill(&nnz[group, 0], &nnz[group, 0] + nnz.shape[1], 0)
             for cell in range(0 if group == 0 else group_ends[group - 1],
                               group_ends[group]):
                 row = group_indices[cell]
@@ -513,8 +513,8 @@ def groupby_getnnz_and_total_csr_for_gene_subset(
         # For each group (cell type)...
         for group in range(num_groups):
             # Initialize all elements of the group to 0
-            nnz[group, :] = 0
-            total[group, :] = 0
+            fill(&nnz[group, 0], &nnz[group, 0] + nnz.shape[1], 0)
+            fill(&total[group, 0], &total[group, 0] + total.shape[1], 0)
             # For each cell within this group...
             for cell in range(0 if group == 0 else group_ends[group - 1],
                               group_ends[group]):
@@ -538,8 +538,8 @@ def groupby_getnnz_and_total_csr_for_gene_subset(
         # Enough groups to keep all threads busy: parallelize over groups
         for group in prange(num_groups, nogil=True, num_threads=num_threads,
                             schedule='static', chunksize=1):
-            nnz[group, :] = 0
-            total[group, :] = 0
+            fill(&nnz[group, 0], &nnz[group, 0] + nnz.shape[1], 0)
+            fill(&total[group, 0], &total[group, 0] + total.shape[1], 0)
             for cell in range(0 if group == 0 else group_ends[group - 1],
                               group_ends[group]):
                 row = group_indices[cell]
@@ -621,7 +621,7 @@ def groupby_sum_csr(const unsigned_numeric[::1] data,
         # For each group (cell type-sample pair)...
         for group in range(num_groups):
             # Initialize all elements of the group to 0
-            result[group, :] = 0
+            fill(&result[group, 0], &result[group, 0] + result.shape[1], 0)
             # For each cell within this group...
             for cell in range(
                     0 if group == 0 else group_ends[group - 1],
@@ -641,7 +641,7 @@ def groupby_sum_csr(const unsigned_numeric[::1] data,
     else:
         for group in prange(num_groups, nogil=True, num_threads=num_threads,
                             schedule='static', chunksize=1):
-            result[group, :] = 0
+            fill(&result[group, 0], &result[group, 0] + result.shape[1], 0)
             for cell in range(
                     0 if group == 0 else group_ends[group - 1],
                     group_ends[group]):

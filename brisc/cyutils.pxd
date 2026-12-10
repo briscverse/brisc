@@ -1,26 +1,59 @@
 from libc.limits cimport UINT_MAX
 from libc.math cimport M_PI
-from libc.signal cimport SIGINT
-from libcpp.algorithm cimport lower_bound
-from libcpp.cmath cimport cos, log, sqrt
 from scipy.linalg.cython_blas cimport sgemm as sgemm_, sgemv as sgemv_
 from .types cimport signed_integer
 
 
-cdef extern from * nogil:
-    """
-    #if defined(_WIN32)
-        static inline int dummy_recv(int, void *, size_t, int) {
-            return -1;
-        }
-        #define CYTHON_RECV dummy_recv
-    #else
-        #include <sys/socket.h>
-        #define CYTHON_RECV recv
-    #endif
-    """
-    # Cython sees "recv", but writes "CYTHON_RECV" into the generated C++ file
-    int recv "CYTHON_RECV"(int sockfd, void *buf, size_t len, int flags)
+# Cython's `libcpp.cmath` and `libcpp.algorithm` declare every function
+# `except +`. Calling one inside a parallel region makes every thread acquire
+# the GIL at the start of the region, and also slows down the loop itself. None
+# of these functions actually throw, so we redeclare them `noexcept` here.
+
+cdef extern from "<cmath>" namespace "std" nogil:
+    int abs(int x) noexcept
+    long abs(long x) noexcept
+    long long abs(long long x) noexcept
+    float abs(float x) noexcept
+    double abs(double x) noexcept
+    float atan2(float y, float x) noexcept
+    double atan2(double y, double x) noexcept
+    float ceil(float x) noexcept
+    double ceil(double x) noexcept
+    float cos(float x) noexcept
+    double cos(double x) noexcept
+    float exp(float x) noexcept
+    double exp(double x) noexcept
+    float exp2(float x) noexcept
+    double exp2(double x) noexcept
+    float floor(float x) noexcept
+    double floor(double x) noexcept
+    float log(float x) noexcept
+    double log(double x) noexcept
+    float log10(float x) noexcept
+    double log10(double x) noexcept
+    float log1p(float x) noexcept
+    double log1p(double x) noexcept
+    float log2(float x) noexcept
+    double log2(double x) noexcept
+    float pow(float x, float y) noexcept
+    double pow(double x, double y) noexcept
+    float sin(float x) noexcept
+    double sin(double x) noexcept
+    float sqrt(float x) noexcept
+    double sqrt(double x) noexcept
+    float tanh(float x) noexcept
+    double tanh(double x) noexcept
+
+
+cdef extern from "<algorithm>" namespace "std" nogil:
+    void fill[Iter, T](Iter first, Iter last, const T& value) noexcept
+    Iter lower_bound[Iter, T](Iter first, Iter last, const T& value) noexcept
+    void nth_element[Iter](Iter first, Iter nth, Iter last) noexcept
+    void nth_element[Iter, Compare](Iter first, Iter nth, Iter last,
+                                    Compare comp) noexcept
+    void sort[Iter](Iter first, Iter last) noexcept
+    void sort[Iter, Compare](Iter first, Iter last, Compare comp) noexcept
+    Iter upper_bound[Iter, T](Iter first, Iter last, const T& value) noexcept
 
 
 cdef extern from * nogil:
@@ -43,13 +76,9 @@ cdef extern from * nogil:
     void PREFETCH(const void *addr)
 
 
-cdef inline bint check_sigint(const int read_fd, bint& interrupted) \
-        noexcept nogil:
-    cdef unsigned char signal_byte
-    while recv(read_fd, &signal_byte, 1, 0) > 0:
-        if signal_byte == SIGINT:
-            atomic_or(interrupted, True)
-    return interrupted
+cdef class SigintChecker:
+    cdef bint active
+    cdef bint interrupted(self) noexcept nogil
 
 
 cdef inline (unsigned, unsigned) get_thread_offset(

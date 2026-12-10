@@ -2,22 +2,20 @@
 
 from cpython.exc cimport PyErr_CheckSignals
 from cython.parallel cimport parallel, prange, threadid
-from libcpp.algorithm cimport fill
-from libcpp.cmath cimport abs, ceil, exp, log, pow, sqrt
 from libcpp.vector cimport vector
-from scipy.linalg.cython_blas cimport sgemm, sgemv
-from .cyutils cimport randint, srand
+from .cyutils cimport abs, ceil, exp, fill, log, pow, randint, sgemm, \
+    sgemv, sqrt, srand
 from .numa cimport numa_vector, uninitialized_vector
 from .types cimport unsigned_
 
 
 cdef inline void bin_count_nogil(const unsigned[::1] arr,
                                  unsigned[::1] counts,
-                                 unsigned num_threads) noexcept nogil:
+                                 unsigned num_threads) except * nogil:
     cdef unsigned long long start, end, i, num_bins, chunk_size, \
         num_elements = arr.shape[0]
     cdef unsigned thread_index
-    cdef vector[vector[unsigned]] thread_counts
+    cdef vector[uninitialized_vector[unsigned]] thread_counts
     cdef unsigned* counts_pointer
 
     num_threads = min(num_threads, num_elements)
@@ -32,6 +30,10 @@ cdef inline void bin_count_nogil(const unsigned[::1] arr,
         # array.
         thread_counts.resize(num_threads - 1)
         num_bins = counts.shape[0]
+        # Allocate outside the parallel region, since allocating inside would
+        # make each thread acquire the GIL
+        for thread_index in range(num_threads - 1):
+            thread_counts[thread_index].resize(num_bins)
         chunk_size = (num_elements + num_threads - 1) / num_threads
         with parallel(num_threads=num_threads):
             thread_index = threadid()
@@ -42,8 +44,8 @@ cdef inline void bin_count_nogil(const unsigned[::1] arr,
                 for i in range(start, end):
                     counts[arr[i]] += 1
             else:
-                thread_counts[thread_index].resize(num_bins)
                 counts_pointer = thread_counts[thread_index].data()
+                fill(counts_pointer, counts_pointer + num_bins, 0)
                 end = min(start + chunk_size, num_elements)
                 for i in range(start, end):
                     counts_pointer[arr[i]] += 1
@@ -99,10 +101,13 @@ def label_transfer(const unsigned[:, ::1] neighbors,
                 cell_types[i] = most_common_cell_type
                 confidences[i] = max_count * inv_num_neighbors
         else:
+            # Allocate outside the parallel region, since allocating inside
+            # would make each thread acquire the GIL
             thread_counts.resize(num_threads)
+            for thread_index in range(num_threads):
+                thread_counts[thread_index].resize(num_cell_types)
             with nogil, parallel(num_threads=num_threads):
                 thread_index = threadid()
-                thread_counts[thread_index].resize(num_cell_types)
                 for i in prange(num_cells):
                     fill(thread_counts[thread_index].data(),
                          thread_counts[thread_index].data() + num_cell_types,
@@ -164,10 +169,13 @@ def label_transfer(const unsigned[:, ::1] neighbors,
                 next_best_confidences[i] = \
                     second_max_count * inv_num_neighbors
         else:
+            # Allocate outside the parallel region, since allocating inside
+            # would make each thread acquire the GIL
             thread_counts.resize(num_threads)
+            for thread_index in range(num_threads):
+                thread_counts[thread_index].resize(num_cell_types)
             with nogil, parallel(num_threads=num_threads):
                 thread_index = threadid()
-                thread_counts[thread_index].resize(num_cell_types)
                 for i in prange(num_cells):
                     fill(thread_counts[thread_index].data(),
                          thread_counts[thread_index].data() + num_cell_types,
@@ -203,61 +211,6 @@ def label_transfer(const unsigned[:, ::1] neighbors,
                         second_most_common_cell_type
                     next_best_confidences[i] = \
                         second_max_count * inv_num_neighbors
-
-
-cdef inline void matrix_multiply(const float[:, ::1] A,
-                                 const float[:, ::1] B,
-                                 float[:, ::1] C,
-                                 const bint transpose_A,
-                                 const bint transpose_B,
-                                 const float alpha,
-                                 const float beta) noexcept nogil:
-    # A wrapper for `sgemm()` for the case when all matrices are C-major. Flip
-    # `A` <-> `B`, `shape[0]` <-> `shape[1]`, and both transpose flags, since
-    # BLAS expects Fortran-major. Note that `C`'s dimensions are not required
-    # to match `A` and `B`'s (and often don't); `C` is only used for its
-    # address.
-
-    cdef int m, n, k, lda, ldb
-    cdef char transA, transB
-    if transpose_B:
-        m = B.shape[0]
-        k = B.shape[1]
-        lda = k
-        transA = b'T'
-    else:
-        m = B.shape[1]
-        k = B.shape[0]
-        lda = m
-        transA = b'N'
-    if transpose_A:
-        n = A.shape[1]
-        ldb = n
-        transB = b'T'
-    else:
-        n = A.shape[0]
-        ldb = k
-        transB = b'N'
-    sgemm(&transA, &transB, &m, &n, &k, <float*> &alpha,
-          <float*> &B[0, 0], &lda, <float*> &A[0, 0], &ldb,
-          <float*> &beta, &C[0, 0], &m)
-
-
-cdef inline void matrix_vector_multiply(
-        const float[:, ::1] A,
-        const float[::1] X,
-        float[::1] Y,
-        const bint transpose,
-        const float alpha,
-        const float beta) noexcept nogil:
-    # A wrapper for `sgemv()` for the case when both matrices are C-major. Flip
-    # `shape[0]` <-> `shape[1]` and the transpose flag, since BLAS expects
-    # Fortran-major.
-
-    cdef int m = A.shape[1], n = A.shape[0], incx = 1, incy = 1
-    cdef char trans = b'N' if transpose else b'T'
-    sgemv(&trans, &m, &n, <float*> &alpha, <float*> &A[0,0], &m,
-          <float*> &X[0], &incx, <float*> &beta, &Y[0], &incy)
 
 
 cdef inline void normalize_rows_inplace_parallel(
@@ -552,10 +505,14 @@ def harmony(const float[:, ::1] PCs,
                         k = batch_order[start_row + i]
                         for j in range(num_PCs):
                             Z_chunk[thread_index, i, j] = Z[k, j]
-                    matrix_multiply(
-                        Z_chunk[thread_index, :end_row - start_row], Y,
-                        distances[thread_index], transpose_A=False,
-                        transpose_B=True, alpha=two_over_sigma, beta=0)
+                    # Compute `distances = 2 / sigma * Z_chunk @ Y.T`. BLAS
+                    # expects Fortran-major matrices, which are the transposes
+                    # of our C-major ones, so compute `C = A @ B` as
+                    # `C.T = B.T @ A.T` by passing `B` before `A`.
+                    sgemm(b'T', b'N', num_clusters, end_row - start_row,
+                          num_PCs, two_over_sigma, &Y[0, 0], num_PCs,
+                          &Z_chunk[thread_index, 0, 0], num_PCs, 0,
+                          &distances[thread_index, 0, 0], num_clusters)
                     if piece == slab_piece_offsets[slab] or \
                             piece_batches[piece - 1] != batch_label:
                         for j in range(num_clusters):
@@ -585,11 +542,10 @@ def harmony(const float[:, ::1] PCs,
                                 entropy_term = entropy_term + Rij * log(Rij)
                             distances[thread_index, i, j] = Rij
                     beta = piece > slab_piece_offsets[slab]
-                    matrix_multiply(
-                        distances[thread_index, :end_row - start_row],
-                        Z_chunk[thread_index, :end_row - start_row],
-                        Y_chunk[slab], transpose_A=True, transpose_B=False,
-                        alpha=1, beta=beta)
+                    sgemm(b'N', b'T', num_PCs, num_clusters,
+                          end_row - start_row, 1, &Z_chunk[thread_index, 0, 0],
+                          num_PCs, &distances[thread_index, 0, 0],
+                          num_clusters, beta, &Y_chunk[slab, 0, 0], num_PCs)
                 kmeans_errors[slab] = kmeans_error
                 entropy_terms[slab] = entropy_term
         num_Y_partials = num_slabs
@@ -630,9 +586,12 @@ def harmony(const float[:, ::1] PCs,
                 diversity[i, j] = O[i, j] * log(
                     (O[i, j] + E[i, j] + <float> 1) /
                     (E[i, j] + <float> 1))
-        matrix_vector_multiply(diversity, theta_batch,
-                               cluster_diversity_penalty,
-                               transpose=True, alpha=1, beta=0)
+        # Compute `cluster_diversity_penalty = diversity.T @ theta_batch`.
+        # BLAS expects Fortran-major matrices, so it sees `diversity` as its
+        # transpose.
+        sgemv(b'N', num_clusters, num_batches, 1, &diversity[0, 0],
+              num_clusters, &theta_batch[0], 1, 0,
+              &cluster_diversity_penalty[0], 1)
         for i in range(num_clusters):
             diversity_penalty += cluster_diversity_penalty[i]
         diversity_penalty *= sigma
@@ -747,11 +706,11 @@ def harmony(const float[:, ::1] PCs,
                                         theta_batch[i])
 
                             # Compute `distances = 2 / sigma * Z @ Y.T`
-                            matrix_multiply(
-                                Z_chunk[thread_index,
-                                       :chunk_end - chunk_start],
-                                Y, distances[thread_index], transpose_A=False,
-                                transpose_B=True, alpha=two_over_sigma, beta=0)
+                            sgemm(b'T', b'N', num_clusters,
+                                  chunk_end - chunk_start, num_PCs,
+                                  two_over_sigma, &Y[0, 0], num_PCs,
+                                  &Z_chunk[thread_index, 0, 0], num_PCs, 0,
+                                  &distances[thread_index, 0, 0], num_clusters)
 
                             # Update `R`, the fractional soft clustering
                             # assignment of each cell to each cluster, for the
@@ -812,13 +771,12 @@ def harmony(const float[:, ::1] PCs,
                                         block_start + chunk_start + i]
                                     for j in range(num_clusters):
                                         distances[thread_index, i, j] = R[k, j]
-                                matrix_multiply(
-                                    distances[thread_index,
-                                              :chunk_end - chunk_start],
-                                    Z_chunk[thread_index,
-                                            :chunk_end - chunk_start],
-                                    Y_chunk[slot], transpose_A=True,
-                                    transpose_B=False, alpha=1, beta=0)
+                                sgemm(b'N', b'T', num_PCs, num_clusters,
+                                      chunk_end - chunk_start, 1,
+                                      &Z_chunk[thread_index, 0, 0], num_PCs,
+                                      &distances[thread_index, 0, 0],
+                                      num_clusters, 0, &Y_chunk[slot, 0, 0],
+                                      num_PCs)
 
                     # Update `O` and `E` for this block. `E` changes by `Pr_b`
                     # times the change in `R`'s column sums, which we total in
@@ -857,9 +815,9 @@ def harmony(const float[:, ::1] PCs,
                             diversity[i, j] = O[i, j] * log(
                                 (O[i, j] + E[i, j] + <float> 1) /
                                 (E[i, j] + <float> 1))
-                    matrix_vector_multiply(diversity, theta_batch,
-                                           cluster_diversity_penalty,
-                                           transpose=True, alpha=1, beta=0)
+                    sgemv(b'N', num_clusters, num_batches, 1,
+                          &diversity[0, 0], num_clusters, &theta_batch[0], 1,
+                          0, &cluster_diversity_penalty[0], 1)
                     for i in range(num_clusters):
                         diversity_penalty += cluster_diversity_penalty[i]
                     diversity_penalty *= sigma
@@ -958,20 +916,19 @@ def harmony(const float[:, ::1] PCs,
                         beta = piece > slab_piece_offsets[slab] and \
                             piece_batches[piece - 1] == batch_label
                         if slab == 0:
-                            matrix_multiply(
-                                distances[thread_index, :end_row - start_row],
-                                Z_chunk[thread_index, :end_row - start_row],
-                                W[batch_label], transpose_A=True,
-                                transpose_B=False, alpha=1, beta=beta)
+                            sgemm(b'N', b'T', num_PCs, num_clusters,
+                                  end_row - start_row, 1,
+                                  &Z_chunk[thread_index, 0, 0], num_PCs,
+                                  &distances[thread_index, 0, 0], num_clusters,
+                                  beta, &W[batch_label, 0, 0], num_PCs)
                         else:
                             T_start = slab_starts[slab] + \
                                 batch_label * num_clusters
-                            matrix_multiply(
-                                distances[thread_index, :end_row - start_row],
-                                Z_chunk[thread_index, :end_row - start_row],
-                                Z[T_start:T_start + num_clusters],
-                                transpose_A=True, transpose_B=False, alpha=1,
-                                beta=beta)
+                            sgemm(b'N', b'T', num_PCs, num_clusters,
+                                  end_row - start_row, 1,
+                                  &Z_chunk[thread_index, 0, 0], num_PCs,
+                                  &distances[thread_index, 0, 0], num_clusters,
+                                  beta, &Z[T_start, 0], num_PCs)
 
             # Sum each batch's partial sums of `T` across slabs, skipping slabs
             # without any of the batch's cells
@@ -1033,11 +990,10 @@ def harmony(const float[:, ::1] PCs,
                                 Z_chunk[thread_index, i, j] = PCs[k, j]
                             for j in range(num_clusters):
                                 distances[thread_index, i, j] = R[k, j]
-                        matrix_multiply(
-                            distances[thread_index, :end_row - start_row],
-                            W[batch_label], Z_chunk[thread_index],
-                            transpose_A=False, transpose_B=False, alpha=-1,
-                            beta=1)
+                        sgemm(b'N', b'N', num_PCs, end_row - start_row,
+                              num_clusters, -1, &W[batch_label, 0, 0], num_PCs,
+                              &distances[thread_index, 0, 0], num_clusters, 1,
+                              &Z_chunk[thread_index, 0, 0], num_PCs)
                         if cold_start:
                             for i in range(end_row - start_row):
                                 norm = 0
@@ -1049,10 +1005,11 @@ def harmony(const float[:, ::1] PCs,
                                 for j in range(num_PCs):
                                     Z_chunk[thread_index, i, j] = \
                                         Z_chunk[thread_index, i, j] * norm
-                            matrix_multiply(
-                                Z_chunk[thread_index, :end_row - start_row],
-                                Y, distances[thread_index], transpose_A=False,
-                                transpose_B=True, alpha=two_over_sigma, beta=0)
+                            sgemm(b'T', b'N', num_clusters,
+                                  end_row - start_row, num_PCs, two_over_sigma,
+                                  &Y[0, 0], num_PCs,
+                                  &Z_chunk[thread_index, 0, 0], num_PCs, 0,
+                                  &distances[thread_index, 0, 0], num_clusters)
                             if piece == slab_piece_offsets[slab] or \
                                     piece_batches[piece - 1] != batch_label:
                                 for j in range(num_clusters):
@@ -1078,11 +1035,11 @@ def harmony(const float[:, ::1] PCs,
                                     O_slab[slab, batch_label, j] += Rij
                                     distances[thread_index, i, j] = Rij
                             beta = piece > slab_piece_offsets[slab]
-                            matrix_multiply(
-                                distances[thread_index, :end_row - start_row],
-                                Z_chunk[thread_index, :end_row - start_row],
-                                Y_chunk[slab], transpose_A=True,
-                                transpose_B=False, alpha=1, beta=beta)
+                            sgemm(b'N', b'T', num_PCs, num_clusters,
+                                  end_row - start_row, 1,
+                                  &Z_chunk[thread_index, 0, 0], num_PCs,
+                                  &distances[thread_index, 0, 0], num_clusters,
+                                  beta, &Y_chunk[slab, 0, 0], num_PCs)
                         for i in range(end_row - start_row):
                             k = batch_order[start_row + i]
                             for j in range(num_PCs):

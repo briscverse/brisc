@@ -295,11 +295,16 @@ cdef extern from * nogil:
     template<class T>
     using uninitialized_vector = std::vector<T, noinit_allocator<T>>;
 
-    // Skip zero-initialization, since `numa_allocate()` zeroes memory itself
+    // Skip zero-initialization, since `numa_allocate()` zeroes memory itself.
+    // Make `clear()` free the memory, so a later `resize()` gets freshly
+    // zeroed memory from `numa_allocate()` instead of reusing old elements.
     template<class T>
     struct numa_vector : std::vector<T, numa_noinit_allocator<T>> {
         explicit numa_vector(unsigned num_threads = 1)
             : numa_vector::vector(numa_noinit_allocator<T>(num_threads)) {}
+        void clear() noexcept {
+            typename numa_vector::vector(this->get_allocator()).swap(*this);
+        }
     };
     """
     cdef cppclass noinit_allocator[T]:
@@ -319,3 +324,4 @@ cdef extern from * nogil:
     cdef cppclass numa_vector[T](vector[T, numa_noinit_allocator[T]]):
         numa_vector() except +
         numa_vector(unsigned num_threads) except +
+        void clear() noexcept

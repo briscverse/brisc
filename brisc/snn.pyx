@@ -5,10 +5,9 @@ np.import_array()
 from cpython.exc cimport PyErr_CheckSignals
 from cython.parallel cimport parallel, prange, threadid
 from libc.string cimport memcpy
-from libcpp.algorithm cimport sort
 from libcpp.vector cimport vector
-from .cyutils cimport get_thread_offset
-from .numa cimport numa_vector
+from .cyutils cimport get_thread_offset, sort
+from .numa cimport numa_vector, uninitialized_vector
 
 
 def snn(const unsigned[:, ::1] neighbors,
@@ -21,11 +20,13 @@ def snn(const unsigned[:, ::1] neighbors,
     # github.com/libscran/scran_graph_cluster
 
     cdef bint has_QC_column = QCed_to_full_map.shape[0] != 0
-    cdef unsigned i, j, k, thread_index, num_unique_pruned_ks, \
-        num_shared, size, twice_num_neighbors_plus_one = \
+    cdef unsigned i, j, k, neighbor_index, thread_index, \
+        num_unique_pruned_ks, num_shared, num_neighbors = neighbors.shape[1], \
+        twice_num_neighbors_plus_one = \
         2 * (neighbors.shape[1] + 1)  # +1 for self-neighbors
     cdef unsigned long long num_reverse_neighbors, cumsum, count, start, end, \
-        l, num_cells = QCed_to_full_map.shape[0] if has_QC_column else \
+        l, size, max_size, max_reverse_neighbors = 0, \
+        num_cells = QCed_to_full_map.shape[0] if has_QC_column else \
             neighbors.shape[0], \
         reserve_size = (<unsigned long long> neighbors.shape[1] + 1) * \
             (neighbors.shape[1] + 1)
@@ -33,7 +34,8 @@ def snn(const unsigned[:, ::1] neighbors,
     cdef numa_vector[unsigned] reverse_indices_buffer
     cdef numa_vector[unsigned long long] reverse_indptr_buffer
     cdef vector[unsigned] shared_neighbors
-    cdef vector[vector[unsigned]] thread_shared_neighbors
+    cdef vector[uninitialized_vector[unsigned]] thread_shared_neighbors
+    cdef unsigned* shared_neighbors_pointer
     cdef np.ndarray[np.uint32_t, ndim=1] indices
     cdef np.ndarray[np.float32_t, ndim=1] data
     cdef unsigned[::1] reverse_indices, indices_view
@@ -51,7 +53,8 @@ def snn(const unsigned[:, ::1] neighbors,
     # `reverse_indptr` is used as a temporary workspace for counts.
     num_reverse_neighbors = 0
     for i in range(num_cells):
-        for j in neighbors[i]:
+        for neighbor_index in range(num_neighbors):
+            j = neighbors[i, neighbor_index]
             if j >= num_cells:
                 error_message = (
                     f'some nearest-neighbor indices in '
@@ -79,6 +82,7 @@ def snn(const unsigned[:, ::1] neighbors,
         count = reverse_indptr[i]
         reverse_indptr[i] = cumsum
         cumsum += count
+        max_reverse_neighbors = max(max_reverse_neighbors, count)
     reverse_indptr[num_cells] = num_reverse_neighbors
     # Second pass: populate `reverse_indices`. For each edge (i, j), place `i`
     # at the current position pointed to by `reverse_indptr[j]`, then increment
@@ -87,7 +91,8 @@ def snn(const unsigned[:, ::1] neighbors,
     reverse_indices = \
         <unsigned[:num_reverse_neighbors]> reverse_indices_buffer.data()
     for i in range(num_cells):
-        for j in neighbors[i]:
+        for neighbor_index in range(num_neighbors):
+            j = neighbors[i, neighbor_index]
             # Get the next available write position for cell j
             count = reverse_indptr[j]
             # Write cell i into that position
@@ -141,7 +146,8 @@ def snn(const unsigned[:, ::1] neighbors,
                     k = reverse_indices[l]
                     shared_neighbors.push_back(k)
 
-                for j in neighbors[i]:  # outer loop
+                for neighbor_index in range(num_neighbors):  # outer loop
+                    j = neighbors[i, neighbor_index]
                     # 2) Perform an extra iteration of the inner loop (below)
                     #    with `k = j`
                     shared_neighbors.push_back(j)
@@ -184,49 +190,59 @@ def snn(const unsigned[:, ::1] neighbors,
                 # clearing, to avoid allocating new memory for each cell.
                 shared_neighbors.clear()
         else:
-            # Same as the single-threaded version except that
-            # `shared_neighbors` is now `thread_shared_neighbors`
-
+            # Same as the single-threaded version except that each thread
+            # writes the candidates to its own fixed-size buffer in
+            # `thread_shared_neighbors` instead of appending to
+            # `shared_neighbors`.
+            #
+            # Each cell has at most `max_size` shared-neighbor candidates:
+            # its reverse neighbors, plus each of its `num_neighbors`
+            # neighbors and their reverse neighbors.
+            # Allocate outside the parallel region, since allocating inside
+            # would make each thread acquire the GIL
+            max_size = (<unsigned long long> num_neighbors + 1) * \
+                (max_reverse_neighbors + 1)
             thread_shared_neighbors.resize(num_threads)
+            for thread_index in range(num_threads):
+                thread_shared_neighbors[thread_index].resize(max_size)
             with nogil, parallel(num_threads=num_threads):
                 thread_index = threadid()
-                thread_shared_neighbors[thread_index].reserve(
-                    reserve_size)
+                shared_neighbors_pointer = \
+                    thread_shared_neighbors[thread_index].data()
                 for i in prange(num_cells):
+                    size = 0
                     start = reverse_indptr[i]
                     end = reverse_indptr[i + 1]
                     for l in range(start, end):
                         k = reverse_indices[l]
-                        thread_shared_neighbors[thread_index].push_back(k)
-                    for j in neighbors[i]:
-                        thread_shared_neighbors[thread_index].push_back(j)
+                        shared_neighbors_pointer[size] = k
+                        size = size + 1
+                    for neighbor_index in range(num_neighbors):
+                        j = neighbors[i, neighbor_index]
+                        shared_neighbors_pointer[size] = j
+                        size = size + 1
                         start = reverse_indptr[j]
                         end = reverse_indptr[j + 1]
                         for l in range(start, end):
                             k = reverse_indices[l]
                             if i == k:
                                 continue
-                            thread_shared_neighbors[
-                                thread_index].push_back(k)
-                    sort(thread_shared_neighbors[thread_index].begin(),
-                         thread_shared_neighbors[thread_index].end())
+                            shared_neighbors_pointer[size] = k
+                            size = size + 1
+                    sort(shared_neighbors_pointer,
+                         shared_neighbors_pointer + size)
                     num_unique_pruned_ks = 0
                     l = 0
-                    size = thread_shared_neighbors[thread_index].size()
                     while l < size:
-                        k = thread_shared_neighbors[thread_index][l]
+                        k = shared_neighbors_pointer[l]
                         num_shared = 1
                         l = l + 1
-                        while l < size and \
-                                thread_shared_neighbors[
-                                    thread_index][l] == k:
+                        while l < size and shared_neighbors_pointer[l] == k:
                             num_shared = num_shared + 1
                             l = l + 1
                         if num_shared >= min_shared_neighbors:
-                            num_unique_pruned_ks = \
-                                num_unique_pruned_ks + 1
+                            num_unique_pruned_ks = num_unique_pruned_ks + 1
                     indptr[i + 1] = num_unique_pruned_ks
-                    thread_shared_neighbors[thread_index].clear()
     else:
         # Same as the version without a QC column, but store in
         # `indptr[QCed_to_full_map[i] + 1]` instead of `indptr[i + 1]`.
@@ -242,7 +258,8 @@ def snn(const unsigned[:, ::1] neighbors,
                 for l in range(start, end):
                     k = reverse_indices[l]
                     shared_neighbors.push_back(k)
-                for j in neighbors[i]:
+                for neighbor_index in range(num_neighbors):
+                    j = neighbors[i, neighbor_index]
                     shared_neighbors.push_back(j)
                     start = reverse_indptr[j]
                     end = reverse_indptr[j + 1]
@@ -267,39 +284,50 @@ def snn(const unsigned[:, ::1] neighbors,
                 indptr[QCed_to_full_map[i] + 1] = num_unique_pruned_ks
                 shared_neighbors.clear()
         else:
+            # Each cell has at most `max_size` shared-neighbor candidates:
+            # its reverse neighbors, plus each of its `num_neighbors`
+            # neighbors and their reverse neighbors.
+            # Allocate outside the parallel region, since allocating inside
+            # would make each thread acquire the GIL
+            max_size = (<unsigned long long> num_neighbors + 1) * \
+                (max_reverse_neighbors + 1)
             thread_shared_neighbors.resize(num_threads)
+            for thread_index in range(num_threads):
+                thread_shared_neighbors[thread_index].resize(max_size)
             with nogil, parallel(num_threads=num_threads):
                 thread_index = threadid()
-                thread_shared_neighbors[thread_index].reserve(
-                    reserve_size)
+                shared_neighbors_pointer = \
+                    thread_shared_neighbors[thread_index].data()
                 for i in prange(num_cells):
+                    size = 0
                     start = reverse_indptr[i]
                     end = reverse_indptr[i + 1]
                     for l in range(start, end):
                         k = reverse_indices[l]
-                        thread_shared_neighbors[thread_index].push_back(k)
-                    for j in neighbors[i]:
-                        thread_shared_neighbors[thread_index].push_back(j)
+                        shared_neighbors_pointer[size] = k
+                        size = size + 1
+                    for neighbor_index in range(num_neighbors):
+                        j = neighbors[i, neighbor_index]
+                        shared_neighbors_pointer[size] = j
+                        size = size + 1
                         start = reverse_indptr[j]
                         end = reverse_indptr[j + 1]
                         for l in range(start, end):
                             k = reverse_indices[l]
                             if i == k:
                                 continue
-                            thread_shared_neighbors[
-                                thread_index].push_back(k)
-                    sort(thread_shared_neighbors[thread_index].begin(),
-                         thread_shared_neighbors[thread_index].end())
+                            shared_neighbors_pointer[size] = k
+                            size = size + 1
+                    sort(shared_neighbors_pointer,
+                         shared_neighbors_pointer + size)
                     num_unique_pruned_ks = 0
                     l = 0
-                    size = thread_shared_neighbors[thread_index].size()
                     while l < size:
-                        k = thread_shared_neighbors[thread_index][l]
+                        k = shared_neighbors_pointer[l]
                         num_shared = 1
                         l = l + 1
                         while l < size and \
-                                thread_shared_neighbors[
-                                    thread_index][l] == k:
+                                shared_neighbors_pointer[l] == k:
                             num_shared = num_shared + 1
                             l = l + 1
                         if num_shared >= min_shared_neighbors:
@@ -307,7 +335,6 @@ def snn(const unsigned[:, ::1] neighbors,
                                 num_unique_pruned_ks + 1
                     indptr[QCed_to_full_map[i] + 1] = \
                         num_unique_pruned_ks
-                    thread_shared_neighbors[thread_index].clear()
 
     PyErr_CheckSignals()
 
@@ -344,7 +371,8 @@ def snn(const unsigned[:, ::1] neighbors,
                 for l in range(start, end):
                     k = reverse_indices[l]
                     shared_neighbors.push_back(k)
-                for j in neighbors[i]:
+                for neighbor_index in range(num_neighbors):
+                    j = neighbors[i, neighbor_index]
                     shared_neighbors.push_back(j)
                     start = reverse_indptr[j]
                     end = reverse_indptr[j + 1]
@@ -384,34 +412,38 @@ def snn(const unsigned[:, ::1] neighbors,
         else:
             with nogil, parallel(num_threads=num_threads):
                 thread_index = threadid()
+                shared_neighbors_pointer = \
+                    thread_shared_neighbors[thread_index].data()
                 for i in prange(num_cells):
+                    size = 0
                     start = reverse_indptr[i]
                     end = reverse_indptr[i + 1]
                     for l in range(start, end):
                         k = reverse_indices[l]
-                        thread_shared_neighbors[thread_index].push_back(k)
-                    for j in neighbors[i]:
-                        thread_shared_neighbors[thread_index].push_back(j)
+                        shared_neighbors_pointer[size] = k
+                        size = size + 1
+                    for neighbor_index in range(num_neighbors):
+                        j = neighbors[i, neighbor_index]
+                        shared_neighbors_pointer[size] = j
+                        size = size + 1
                         start = reverse_indptr[j]
                         end = reverse_indptr[j + 1]
                         for l in range(start, end):
                             k = reverse_indices[l]
                             if i == k:
                                 continue
-                            thread_shared_neighbors[
-                                thread_index].push_back(k)
-                    sort(thread_shared_neighbors[thread_index].begin(),
-                         thread_shared_neighbors[thread_index].end())
+                            shared_neighbors_pointer[size] = k
+                            size = size + 1
+                    sort(shared_neighbors_pointer,
+                         shared_neighbors_pointer + size)
                     count = indptr[i]
                     l = 0
-                    size = thread_shared_neighbors[thread_index].size()
                     while l < size:
-                        k = thread_shared_neighbors[thread_index][l]
+                        k = shared_neighbors_pointer[l]
                         num_shared = 1
                         l = l + 1
                         while l < size and \
-                                thread_shared_neighbors[
-                                    thread_index][l] == k:
+                                shared_neighbors_pointer[l] == k:
                             num_shared = num_shared + 1
                             l = l + 1
                         if num_shared >= min_shared_neighbors:
@@ -419,7 +451,6 @@ def snn(const unsigned[:, ::1] neighbors,
                             data_view[count] = <float> num_shared / (
                                 twice_num_neighbors_plus_one - num_shared)
                             count = count + 1
-                    thread_shared_neighbors[thread_index].clear()
     else:
         if num_threads <= 1:
             for i in range(num_cells):
@@ -428,7 +459,8 @@ def snn(const unsigned[:, ::1] neighbors,
                 for l in range(start, end):
                     k = reverse_indices[l]
                     shared_neighbors.push_back(k)
-                for j in neighbors[i]:
+                for neighbor_index in range(num_neighbors):
+                    j = neighbors[i, neighbor_index]
                     shared_neighbors.push_back(j)
                     start = reverse_indptr[j]
                     end = reverse_indptr[j + 1]
@@ -457,34 +489,38 @@ def snn(const unsigned[:, ::1] neighbors,
         else:
             with nogil, parallel(num_threads=num_threads):
                 thread_index = threadid()
+                shared_neighbors_pointer = \
+                    thread_shared_neighbors[thread_index].data()
                 for i in prange(num_cells):
+                    size = 0
                     start = reverse_indptr[i]
                     end = reverse_indptr[i + 1]
                     for l in range(start, end):
                         k = reverse_indices[l]
-                        thread_shared_neighbors[thread_index].push_back(k)
-                    for j in neighbors[i]:
-                        thread_shared_neighbors[thread_index].push_back(j)
+                        shared_neighbors_pointer[size] = k
+                        size = size + 1
+                    for neighbor_index in range(num_neighbors):
+                        j = neighbors[i, neighbor_index]
+                        shared_neighbors_pointer[size] = j
+                        size = size + 1
                         start = reverse_indptr[j]
                         end = reverse_indptr[j + 1]
                         for l in range(start, end):
                             k = reverse_indices[l]
                             if i == k:
                                 continue
-                            thread_shared_neighbors[
-                                thread_index].push_back(k)
-                    sort(thread_shared_neighbors[thread_index].begin(),
-                         thread_shared_neighbors[thread_index].end())
+                            shared_neighbors_pointer[size] = k
+                            size = size + 1
+                    sort(shared_neighbors_pointer,
+                         shared_neighbors_pointer + size)
                     count = indptr[QCed_to_full_map[i]]
                     l = 0
-                    size = thread_shared_neighbors[thread_index].size()
                     while l < size:
-                        k = thread_shared_neighbors[thread_index][l]
+                        k = shared_neighbors_pointer[l]
                         num_shared = 1
                         l = l + 1
                         while l < size and \
-                                thread_shared_neighbors[
-                                    thread_index][l] == k:
+                                shared_neighbors_pointer[l] == k:
                             num_shared = num_shared + 1
                             l = l + 1
                         if num_shared >= min_shared_neighbors:
@@ -492,6 +528,5 @@ def snn(const unsigned[:, ::1] neighbors,
                             data_view[count] = <float> num_shared / (
                                 twice_num_neighbors_plus_one - num_shared)
                             count = count + 1
-                    thread_shared_neighbors[thread_index].clear()
 
     return indices, data

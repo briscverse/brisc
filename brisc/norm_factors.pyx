@@ -2,9 +2,8 @@
 # `calcNormFactors()`
 
 from cython.parallel cimport parallel, threadid
-from libcpp.algorithm cimport sort
-from libcpp.cmath cimport abs, exp, exp2, log, log2
 from libcpp.vector cimport vector
+from .cyutils cimport abs, exp, exp2, log, log2, sort
 from .numa cimport uninitialized_vector
 from .types cimport unsigned_numeric
 
@@ -84,9 +83,9 @@ def calc_norm_factors(const unsigned_numeric[:, ::1] X,
     cdef bint large_enough_logR
     cdef uninitialized_vector[float] inverse_relative_library_size_buffer, \
         log_normalized_X_ref_buffer
-    cdef vector[vector[float]] thread_logR, thread_absE, \
+    cdef vector[uninitialized_vector[float]] thread_logR, thread_absE, \
         thread_logR_rank, thread_absE_rank, thread_counts, thread_ref_counts
-    cdef vector[vector[unsigned]] thread_indices
+    cdef vector[uninitialized_vector[unsigned]] thread_indices
     cdef float[::1] inverse_relative_library_size, log_normalized_X_ref
 
     inverse_relative_library_size_buffer.resize(num_samples)
@@ -120,9 +119,9 @@ def calc_norm_factors(const unsigned_numeric[:, ::1] X,
     thread_counts.resize(num_threads)
     thread_ref_counts.resize(num_threads)
     thread_indices.resize(num_threads)
-
-    with nogil, parallel(num_threads=num_threads):
-        thread_index = threadid()
+    # Allocate outside the parallel region, since allocating inside would make
+    # each thread acquire the GIL
+    for thread_index in range(num_threads):
         thread_logR[thread_index].resize(num_genes)
         thread_absE[thread_index].resize(num_genes)
         thread_logR_rank[thread_index].resize(num_genes)
@@ -130,6 +129,9 @@ def calc_norm_factors(const unsigned_numeric[:, ::1] X,
         thread_counts[thread_index].resize(num_genes)
         thread_ref_counts[thread_index].resize(num_genes)
         thread_indices[thread_index].resize(num_genes)
+
+    with nogil, parallel(num_threads=num_threads):
+        thread_index = threadid()
 
         start_sample = (thread_index * num_samples) / num_threads
         end_sample = ((thread_index + 1) * num_samples) / num_threads \

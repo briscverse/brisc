@@ -4,10 +4,9 @@ from cpython.exc cimport PyErr_CheckSignals
 from cython.parallel cimport parallel, prange, threadid
 from libc.float cimport FLT_MAX
 from libc.string cimport memcpy
-from libcpp.cmath cimport pow, sqrt
 from libcpp.vector cimport vector
 from .cyutils cimport PREFETCH, atomic_or, max_heap_replace_top, \
-    max_heap_sort, randint, srand, update_cell_embedding_adam
+    max_heap_sort, pow, randint, sqrt, srand, update_cell_embedding_adam
 from .numa cimport numa_vector, uninitialized_vector
 from .types cimport unsigned_, unsigned_long_long_
 
@@ -92,10 +91,13 @@ cdef inline void get_neighbor_pairs(const float[:, ::1] X,
                 if total_distances[i] < <float> 3e-10:
                     total_distances[i] = <float> 3e-10
 
+            # Allocate outside the parallel region, since allocating inside
+            # would make each thread acquire the GIL
             thread_scaled_distances_i.resize(num_threads)
+            for thread_index in range(num_threads):
+                thread_scaled_distances_i[thread_index].resize(num_neighbors)
             with parallel(num_threads=num_threads):
                 thread_index = threadid()
-                thread_scaled_distances_i[thread_index].resize(num_neighbors)
                 for i in prange(num_cells):
                     for j in range(num_neighbors):
                         thread_scaled_distances_i[thread_index][j] = FLT_MAX
@@ -185,10 +187,13 @@ cdef inline void sample_mid_near_pairs(const float[:, ::1] X,
                         second_closest_cell = sampled_k
                 mid_near_pairs[i, j] = second_closest_cell
     else:
+        # Allocate outside the parallel region, since allocating inside would
+        # make each thread acquire the GIL
         thread_sampled.resize(num_threads)
+        for thread_index in range(num_threads):
+            thread_sampled[thread_index].resize(6)
         with nogil, parallel(num_threads=num_threads):
             thread_index = threadid()
-            thread_sampled[thread_index].resize(6)
             for i in prange(n):
                 state = srand(seed + i)
                 for j in range(num_mid_near_pairs):
@@ -348,7 +353,7 @@ cdef inline void reformat_for_parallel(
         const unsigned[:, ::1] pairs,
         unsigned[::1] pair_indices,
         unsigned long long[::1] pair_indptr,
-        const unsigned num_threads) noexcept nogil:
+        const unsigned num_threads) except * nogil:
     cdef unsigned i, j, k, t, r, own, num_pairs_per_cell = pairs.shape[1]
     cdef unsigned long long index, p, start, end, chunk_size, total, \
         num_cells = pairs.shape[0], stride = num_threads + 16

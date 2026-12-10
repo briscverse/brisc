@@ -6,12 +6,10 @@ from libc.float cimport FLT_MAX
 from libc.limits cimport UINT_MAX
 from libc.math cimport M_PI
 from libc.string cimport memcpy
-from libcpp.algorithm cimport sort
-from libcpp.cmath cimport atan2, cos, exp, log, log2, log10, pow, sin, sqrt, \
-    tanh
 from libcpp.vector cimport vector
-from .cyutils cimport PREFETCH, atomic_or, get_thread_offsets, rand, \
-    randint, random_uniform, srand, update_cell_embedding_adam
+from .cyutils cimport PREFETCH, atan2, atomic_or, cos, exp, fill, \
+    get_thread_offsets, log, log10, log2, pow, rand, randint, random_uniform, \
+    sin, sort, sqrt, srand, tanh, update_cell_embedding_adam
 from .numa cimport numa_vector, uninitialized_vector
 from .types cimport long_long_, unsigned_, unsigned_long_long_
 
@@ -371,7 +369,7 @@ cdef inline (float, float) umap_projection_range(
         const float[::1] positions,
         const float cos_angle,
         const float sin_angle,
-        const unsigned num_threads) noexcept nogil:
+        const unsigned num_threads) except * nogil:
     # Return the minimum and maximum over cells of the projection of their
     # positions onto the direction (`cos_angle`, `sin_angle`). `positions` is
     # flattened: cell `i`'s position is `positions[2 * i:2 * i + 2]`. Minima
@@ -410,7 +408,7 @@ cdef inline (float, float) umap_projection_range(
 cdef inline (float, float) umap_mean(const float[:, ::1] positions,
                                      const unsigned chunk_size,
                                      const unsigned num_threads) \
-        noexcept nogil:
+        except * nogil:
     # Return the mean of each column of the `num_rows` × 2 array `positions`
 
     cdef unsigned row, chunk, num_rows = positions.shape[0], \
@@ -870,7 +868,6 @@ cdef inline void umap_layout(float[::1] embedding,
     weight_prefix = <long long[:num_cells + 1]> weight_prefix_buffer.data()
     get_thread_offsets(weight_prefix, thread_offsets.data(), num_threads)
     weight_prefix_buffer.clear()
-    weight_prefix_buffer.shrink_to_fit()
     weight_scale = max_weight / <float> UINT_MAX
 
     # Allocate Adam's momentum and velocity
@@ -1383,9 +1380,11 @@ cdef void umap_init_level(const long long[::1] indptr,
         label, best_label, num_tallied, chunk, num_unlabeled, \
         previous_unlabeled, iteration, num_coarse_edges, thread_index, start, \
         end, num_hubs, num_ties, skip, num_visited, visited_index, \
-        visited_slot, min_visited, window, level_threads, lookup_table_size, \
-        num_chunks, num_nodes = anchor.shape[0], max_degree = 0
-    cdef long long edge, member, total, max_part_degree
+        visited_slot, min_visited, stack_size, window, level_threads, \
+        lookup_table_size, num_chunks, num_nodes = anchor.shape[0], \
+        max_degree = 0
+    cdef long long edge, member, total, max_part_degree, \
+        num_thread_coarse_edges
     cdef unsigned long long position, state, tie_rank, \
         level_seed = seed + (<unsigned long long> depth << 40)
     cdef bint found, use_share = depth > 1
@@ -1397,8 +1396,10 @@ cdef void umap_init_level(const long long[::1] indptr,
     cdef unsigned* lookup_table
     cdef unsigned* tally_keys
     cdef unsigned* tally_slots
+    cdef unsigned* stack
+    cdef unsigned* coarse_indices_pointer
+    cdef float* coarse_weights_pointer
     cdef float* tally_weights
-    cdef vector[vector[unsigned]] thread_stacks
     cdef uninitialized_vector[float] chunk_sums
     cdef uninitialized_vector[long long] thread_num_coarse_edges
     cdef uninitialized_vector[unsigned long long] histograms_buffer
@@ -1525,7 +1526,6 @@ cdef void umap_init_level(const long long[::1] indptr,
                     labels[node] = UINT_MAX
                     skip = skip - 1
         weighted_degrees_buffer.clear()
-        weighted_degrees_buffer.shrink_to_fit()
 
     # Propagate labels for up to 100 iterations. Each unlabeled node adopts the
     # label with the largest total edge weight among its neighbors (the last
@@ -1544,14 +1544,18 @@ cdef void umap_init_level(const long long[::1] indptr,
     thread_tally_weights.resize(level_threads)
     thread_tally_slots.resize(level_threads)
     thread_num_unlabeled.resize(level_threads * 16)
+    # Allocate outside the parallel region, since allocating inside would make
+    # each thread acquire the GIL
+    for thread_index in range(level_threads):
+        thread_lookup_tables[thread_index].resize(lookup_table_size)
+        thread_tally_keys[thread_index].resize(max_degree)
+        thread_tally_weights[thread_index].resize(max_degree)
+        thread_tally_slots[thread_index].resize(max_degree)
     with nogil:
         with parallel(num_threads=level_threads):
             thread_index = threadid()
-            thread_lookup_tables[thread_index].assign(lookup_table_size,
-                                                      UINT_MAX)
-            thread_tally_keys[thread_index].resize(max_degree)
-            thread_tally_weights[thread_index].resize(max_degree)
-            thread_tally_slots[thread_index].resize(max_degree)
+            lookup_table = thread_lookup_tables[thread_index].data()
+            fill(lookup_table, lookup_table + lookup_table_size, UINT_MAX)
         previous_unlabeled = num_nodes - num_parts
         for iteration in range(100):
             with parallel(num_threads=level_threads):
@@ -1616,30 +1620,35 @@ cdef void umap_init_level(const long long[::1] indptr,
         # `min_visited` (`srand(level_seed - 2 - min_visited)`) gives all nodes
         # in a small component the same fallback label instead of scattering
         # them. Reuse `thread_lookup_tables` and `thread_tally_slots` for each
-        # thread's visited table.
-        thread_stacks.resize(level_threads)
+        # thread's visited table, and `thread_tally_keys` for its stack: each
+        # visited node is pushed at most once, so the stack never holds more
+        # than 128 nodes.
+        for thread_index in range(level_threads):
+            thread_lookup_tables[thread_index].resize(256)
+            thread_tally_slots[thread_index].resize(128)
+            thread_tally_keys[thread_index].resize(128)
         with parallel(num_threads=level_threads):
             thread_index = threadid()
-            thread_lookup_tables[thread_index].assign(256, UINT_MAX)
-            thread_tally_slots[thread_index].resize(128)
             lookup_table = thread_lookup_tables[thread_index].data()
+            fill(lookup_table, lookup_table + 256, UINT_MAX)
             tally_slots = thread_tally_slots[thread_index].data()
+            stack = thread_tally_keys[thread_index].data()
             for node in range(thread_offsets[thread_index],
                               thread_offsets[thread_index + 1]):
                 new_labels[node] = labels[node]
                 if labels[node] != UINT_MAX:
                     continue
-                thread_stacks[thread_index].clear()
-                thread_stacks[thread_index].push_back(node)
+                stack[0] = node
+                stack_size = 1
                 visited_slot = (node * 2654435761u) & 255u
                 lookup_table[visited_slot] = node
                 tally_slots[0] = visited_slot
                 num_visited = 1
                 min_visited = node
                 found = False
-                while not found and thread_stacks[thread_index].size() > 0:
-                    other_node = thread_stacks[thread_index].back()
-                    thread_stacks[thread_index].pop_back()
+                while not found and stack_size > 0:
+                    stack_size = stack_size - 1
+                    other_node = stack[stack_size]
                     for edge in range(indptr[other_node],
                                       indptr[other_node + 1]):
                         neighbor = indices[edge]
@@ -1657,14 +1666,14 @@ cdef void umap_init_level(const long long[::1] indptr,
                                 tally_slots[num_visited] = visited_slot
                                 num_visited = num_visited + 1
                                 min_visited = min(min_visited, neighbor)
-                                thread_stacks[thread_index].push_back(neighbor)
+                                stack[stack_size] = neighbor
+                                stack_size = stack_size + 1
                 for visited_index in range(num_visited):
                     lookup_table[tally_slots[visited_index]] = UINT_MAX
                 if not found:
                     state = srand(level_seed - 2 - min_visited)
                     new_labels[node] = randint(num_parts, &state)
         labels, new_labels = new_labels, labels
-        thread_stacks.clear()
 
     # Group nodes by part (in ascending order of index within each part), and
     # cumsum each part's total degree, to balance work across threads
@@ -1690,8 +1699,10 @@ cdef void umap_init_level(const long long[::1] indptr,
     # the summed weights of the edges from its members to each other part, in
     # order of first appearance, and the part's total summed weight to other
     # parts (`out_weights`). Each thread sizes its tallies for the largest part
-    # in its range (some parts are much larger than the rest) and appends its
-    # parts' rows to its own buffers, which are concatenated below.
+    # in its range (some parts are much larger than the rest) and writes its
+    # parts' rows to its own buffers, which are concatenated below. A part has
+    # at most as many rows as its total degree, so size each thread's buffers
+    # for the total degree of its parts.
     summed_weights = <float[:indices.shape[0]]> summed_weights_buffer.data()
     thread_offsets.resize(level_threads + 1)
     get_thread_offsets(part_degrees, thread_offsets.data(), level_threads)
@@ -1699,30 +1710,48 @@ cdef void umap_init_level(const long long[::1] indptr,
     coarse_indptr.resize(num_parts + 1)
     out_weights = numa_vector[float](level_threads)
     out_weights.resize(num_parts)
+    with nogil, parallel(num_threads=level_threads):
+        thread_index = threadid()
+        max_part_degree = 0
+        for part in range(thread_offsets[thread_index],
+                          thread_offsets[thread_index + 1]):
+            max_part_degree = max(
+                max_part_degree,
+                part_degrees[part + 1] - part_degrees[part])
+        thread_max_degrees[thread_index * 16] = \
+            min(max_part_degree, <long long> num_parts)
+    # Allocate outside the parallel region, since allocating inside would make
+    # each thread acquire the GIL
     thread_coarse_indices.resize(level_threads)
     thread_coarse_weights.resize(level_threads)
+    thread_num_coarse_edges.resize(level_threads + 1)
+    for thread_index in range(level_threads):
+        max_part_degree = thread_max_degrees[thread_index * 16]
+        lookup_table_size = 16
+        while lookup_table_size < 2 * max_part_degree:
+            lookup_table_size *= 2
+        thread_lookup_tables[thread_index].resize(lookup_table_size)
+        thread_tally_keys[thread_index].resize(max_part_degree)
+        thread_tally_weights[thread_index].resize(max_part_degree)
+        thread_tally_slots[thread_index].resize(max_part_degree)
+        total = part_degrees[thread_offsets[thread_index + 1]] - \
+            part_degrees[thread_offsets[thread_index]]
+        thread_coarse_indices[thread_index].resize(total)
+        thread_coarse_weights[thread_index].resize(total)
     with nogil:
         with parallel(num_threads=level_threads):
             thread_index = threadid()
-            max_part_degree = 0
-            for part in range(thread_offsets[thread_index],
-                              thread_offsets[thread_index + 1]):
-                max_part_degree = max(
-                    max_part_degree,
-                    part_degrees[part + 1] - part_degrees[part])
-            max_part_degree = min(max_part_degree, <long long> num_parts)
-            lookup_table_size = 16
-            while lookup_table_size < 2 * max_part_degree:
-                lookup_table_size = lookup_table_size * 2
-            thread_lookup_tables[thread_index].assign(lookup_table_size,
-                                                      UINT_MAX)
-            thread_tally_keys[thread_index].resize(max_part_degree)
-            thread_tally_weights[thread_index].resize(max_part_degree)
-            thread_tally_slots[thread_index].resize(max_part_degree)
+            lookup_table_size = thread_lookup_tables[thread_index].size()
             lookup_table = thread_lookup_tables[thread_index].data()
+            fill(lookup_table, lookup_table + lookup_table_size, UINT_MAX)
             tally_keys = thread_tally_keys[thread_index].data()
             tally_weights = thread_tally_weights[thread_index].data()
             tally_slots = thread_tally_slots[thread_index].data()
+            coarse_indices_pointer = \
+                thread_coarse_indices[thread_index].data()
+            coarse_weights_pointer = \
+                thread_coarse_weights[thread_index].data()
+            num_thread_coarse_edges = 0
             for part in range(thread_offsets[thread_index],
                               thread_offsets[thread_index + 1]):
                 num_tallied = 0
@@ -1740,27 +1769,29 @@ cdef void umap_init_level(const long long[::1] indptr,
                                    num_tallied, other_part, weight)
                 for tally_index in range(num_tallied):
                     lookup_table[tally_slots[tally_index]] = UINT_MAX
-                    thread_coarse_indices[thread_index].push_back(
-                        tally_keys[tally_index])
-                    thread_coarse_weights[thread_index].push_back(
-                        tally_weights[tally_index])
+                    coarse_indices_pointer[num_thread_coarse_edges] = \
+                        tally_keys[tally_index]
+                    coarse_weights_pointer[num_thread_coarse_edges] = \
+                        tally_weights[tally_index]
+                    num_thread_coarse_edges = num_thread_coarse_edges + 1
                 coarse_indptr[part + 1] = num_tallied
                 out_weights[part] = total_weight
+            thread_num_coarse_edges[thread_index] = num_thread_coarse_edges
         thread_lookup_tables.clear()
         thread_tally_keys.clear()
         thread_tally_weights.clear()
         thread_tally_slots.clear()
         if free_summed_weights:
             summed_weights_buffer.clear()
-            summed_weights_buffer.shrink_to_fit()
 
         # Concatenate the threads' buffers into the coarse graph, cumsumming
         # its row lengths
-        thread_num_coarse_edges.resize(level_threads + 1)
         total = 0
         for thread_index in range(level_threads):
+            num_thread_coarse_edges = thread_num_coarse_edges[thread_index]
             thread_num_coarse_edges[thread_index] = total
-            total += thread_coarse_indices[thread_index].size()
+            total += num_thread_coarse_edges
+        thread_num_coarse_edges[level_threads] = total
         num_coarse_edges = max(1, <unsigned> total)
         coarse_indices = numa_vector[unsigned_](level_threads)
         coarse_indices.resize(num_coarse_edges)
@@ -1774,7 +1805,9 @@ cdef void umap_init_level(const long long[::1] indptr,
                               thread_offsets[thread_index + 1]):
                 total = total + coarse_indptr[part + 1]
                 coarse_indptr[part + 1] = total
-            for position in range(thread_coarse_indices[thread_index].size()):
+            for position in range(<unsigned long long> (
+                    thread_num_coarse_edges[thread_index + 1] -
+                    thread_num_coarse_edges[thread_index])):
                 edge = thread_num_coarse_edges[thread_index] + \
                     <long long> position
                 coarse_indices[edge] = \

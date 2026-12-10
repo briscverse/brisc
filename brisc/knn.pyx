@@ -4,9 +4,9 @@ from cpython.exc cimport PyErr_CheckSignals
 from cython.parallel cimport parallel, prange, threadid
 from libc.float cimport FLT_MAX
 from libc.string cimport memcpy
-from libcpp.algorithm cimport sort
 from libcpp.vector cimport vector
-from .cyutils cimport max_heap_replace_top, max_heap_sort, partial_distances
+from .cyutils cimport SigintChecker, max_heap_replace_top, max_heap_sort, \
+    partial_distances, sort
 from .numa cimport numa_vector, uninitialized_vector
 from .types cimport unsigned_
 
@@ -30,7 +30,7 @@ def knn_self(const float[:, ::1] X,
     # this avoids the need for an explicit inverted-file index.
 
     cdef unsigned long long num_X = X.shape[0], num_pairs, pair_index, \
-        next_pair_index
+        next_pair_index, num_tiles
     cdef unsigned i, j, k, cluster_tile_size, thread_index, chunk_index, \
         start, end, chunk_num_X, cluster_index, cluster_label, neighbor, \
         tile_start, current_tile_size, block_index, block_start, \
@@ -55,8 +55,10 @@ def knn_self(const float[:, ::1] X,
     cdef unsigned[:, ::1] nearest_clusters
     cdef vector[uninitialized_vector[float]] thread_distances, \
         thread_query_X
-    cdef vector[numa_vector[float]] thread_block_distances
+    cdef numa_vector[float] thread_block_distances
+    cdef float* block_distances_pointer
     cdef vector[uninitialized_vector[unsigned long long]] thread_pairs
+    cdef SigintChecker checker
     centroid_norms_buffer.resize(num_clusters)
     cluster_offsets_buffer.resize(num_clusters + 1)
     cdef float[::1] block_distances, centroid_norms = \
@@ -83,6 +85,7 @@ def knn_self(const float[:, ::1] X,
         cluster_tile_size = 1
     if cluster_tile_size > num_clusters:
         cluster_tile_size = num_clusters
+    num_tiles = (num_clusters + cluster_tile_size - 1) / cluster_tile_size
 
     # The neighbor-search phase processes queries in blocks of
     # `chunk_size_search`. Because `X` is sorted by k-means cluster, a block of
@@ -310,7 +313,7 @@ def knn_self(const float[:, ::1] X,
             if block_index % 128 == 127:
                 PyErr_CheckSignals()
     else:
-        with nogil:
+        with SigintChecker() as checker, nogil:
             # Calculate the squared L2 norm of each centroid, ||C||²
             for i in prange(num_clusters, num_threads=num_threads):
                 norm = centroids[i, 0] * centroids[i, 0]
@@ -322,11 +325,14 @@ def knn_self(const float[:, ::1] X,
             # in `X`, storing their indices in `nearest_clusters`. Use a
             # max-heap to keep track of the `num_clusters_searched` smallest
             # distances.
+            # Allocate outside the parallel region, since allocating inside
+            # would make each thread acquire the GIL
             thread_distances.resize(num_threads)
-            with parallel(num_threads=num_threads):
-                thread_index = threadid()
+            for thread_index in range(num_threads):
                 thread_distances[thread_index].resize(
                     chunk_size_kmeans * cluster_tile_size)
+            with parallel(num_threads=num_threads):
+                thread_index = threadid()
                 for chunk_index in prange(num_chunks):
                     start = chunk_index * chunk_size_kmeans
                     chunk_num_X = num_X - start \
@@ -375,6 +381,13 @@ def knn_self(const float[:, ::1] X,
                                         num_clusters_searched)
                                     worst_distance = \
                                         centroid_distances[start + i, 0]
+
+                        # Check for KeyboardInterrupts every 16 tiles,
+                        # counting tiles across chunks
+                        if (chunk_index * num_tiles +
+                                tile_start / cluster_tile_size) % 16 == 15 \
+                                and checker.interrupted():
+                            break
                         tile_start = tile_start + cluster_tile_size
 
                     # Sort the heap to get nearest clusters in ascending
@@ -385,24 +398,30 @@ def knn_self(const float[:, ::1] X,
                                       num_clusters_searched)
 
                     # Check for KeyboardInterrupts
-                    if chunk_index % 8 == 7:
-                        with gil:
-                            PyErr_CheckSignals()
+                    if checker.interrupted():
+                        break
 
+        with SigintChecker() as checker, nogil:
             # Process queries block by block, sharing cluster loads across the
             # block via a cluster-sorted pair list
+            # Allocate outside the parallel region, as above
             thread_pairs.resize(num_threads)
             thread_query_X.resize(num_threads)
-            thread_block_distances.resize(num_threads)
-            with parallel(num_threads=num_threads):
-                thread_index = threadid()
+            for thread_index in range(num_threads):
                 thread_pairs[thread_index].resize(
                     <unsigned long long> chunk_size_search *
                     num_clusters_searched)
                 thread_query_X[thread_index].resize(
                     <unsigned long long> chunk_size_search * num_dimensions)
-                thread_block_distances[thread_index].resize(
-                    <unsigned long long> chunk_size_search * max_cluster_size)
+            thread_block_distances = numa_vector[float](num_threads)
+            thread_block_distances.resize(
+                <unsigned long long> num_threads * chunk_size_search *
+                max_cluster_size)
+            with parallel(num_threads=num_threads):
+                thread_index = threadid()
+                block_distances_pointer = thread_block_distances.data() + \
+                    <unsigned long long> thread_index * chunk_size_search * \
+                    max_cluster_size
                 for block_index in prange(num_blocks):
                     block_start = block_index * chunk_size_search
                     num_cells_in_block = num_X - block_start \
@@ -467,7 +486,7 @@ def knn_self(const float[:, ::1] X,
                         partial_distances(
                             thread_query_X[thread_index].data(),
                             &X[cluster_start, 0], &cell_norms[cluster_start],
-                            thread_block_distances[thread_index].data(),
+                            block_distances_pointer,
                             num_queries_in_cluster, cluster_size, cluster_size,
                             num_dimensions)
 
@@ -479,8 +498,7 @@ def knn_self(const float[:, ::1] X,
                             query_sorted = block_start + query_index_in_block
                             query_norm = cell_norms[query_sorted]
                             worst_distance = distances[query_sorted, 0]
-                            row = \
-                                thread_block_distances[thread_index].data() + \
+                            row = block_distances_pointer + \
                                 <unsigned long long> query_in_cluster_index * \
                                 cluster_size
                             for block_offset in range(0, cluster_size, 64):
@@ -527,10 +545,9 @@ def knn_self(const float[:, ::1] X,
                             else:
                                 break
 
-                    # Check for KeyboardInterrupts
-                    if block_index % 128 == 127:
-                        with gil:
-                            PyErr_CheckSignals()
+                    # Check for KeyboardInterrupts every 8 blocks
+                    if block_index % 8 == 7 and checker.interrupted():
+                        break
 
 
 def knn_cross(const float[:, ::1] Y,
@@ -554,7 +571,7 @@ def knn_cross(const float[:, ::1] Y,
     # buffer that this function fills with ||Y||².
 
     cdef unsigned long long num_Y = Y.shape[0], num_X = X.shape[0], \
-        num_pairs, pair_index, next_pair_index
+        num_pairs, pair_index, next_pair_index, num_tiles
     cdef unsigned i, j, k, cluster_tile_size, thread_index, chunk_index, \
         start, end, chunk_num_Y, cluster_index, cluster_label, neighbor, \
         tile_start, current_tile_size, block_index, block_start, \
@@ -582,8 +599,10 @@ def knn_cross(const float[:, ::1] Y,
     cdef float[::1] query_norms
     cdef vector[uninitialized_vector[float]] thread_distances, \
         thread_query_Y
-    cdef vector[numa_vector[float]] thread_block_distances
+    cdef numa_vector[float] thread_block_distances
+    cdef float* block_distances_pointer
     cdef vector[uninitialized_vector[unsigned long long]] thread_pairs
+    cdef SigintChecker checker
     centroid_norms_buffer.resize(num_clusters)
     cluster_offsets_buffer.resize(num_clusters + 1)
     cdef float[::1] block_distances, centroid_norms = \
@@ -610,6 +629,7 @@ def knn_cross(const float[:, ::1] Y,
         cluster_tile_size = 1
     if cluster_tile_size > num_clusters:
         cluster_tile_size = num_clusters
+    num_tiles = (num_clusters + cluster_tile_size - 1) / cluster_tile_size
 
     # Force the parallel path for Mac for floating-point consistency between 1
     # and multiple threads
@@ -829,7 +849,7 @@ def knn_cross(const float[:, ::1] Y,
             if block_index % 128 == 127:
                 PyErr_CheckSignals()
     else:
-        with nogil:
+        with SigintChecker() as checker, nogil:
             # Calculate the squared L2 norm of each centroid, ||C||²
             for i in prange(num_clusters, num_threads=num_threads):
                 norm = centroids[i, 0] * centroids[i, 0]
@@ -848,11 +868,14 @@ def knn_cross(const float[:, ::1] Y,
             # in `Y`, storing their indices in `nearest_clusters`. Use a
             # max-heap to keep track of the `num_clusters_searched` smallest
             # distances.
+            # Allocate outside the parallel region, since allocating inside
+            # would make each thread acquire the GIL
             thread_distances.resize(num_threads)
-            with parallel(num_threads=num_threads):
-                thread_index = threadid()
+            for thread_index in range(num_threads):
                 thread_distances[thread_index].resize(
                     chunk_size_kmeans * cluster_tile_size)
+            with parallel(num_threads=num_threads):
+                thread_index = threadid()
                 for chunk_index in prange(num_chunks):
                     start = chunk_index * chunk_size_kmeans
                     chunk_num_Y = num_Y - start \
@@ -901,6 +924,13 @@ def knn_cross(const float[:, ::1] Y,
                                         num_clusters_searched)
                                     worst_distance = \
                                         centroid_distances[start + i, 0]
+
+                        # Check for KeyboardInterrupts every 16 tiles,
+                        # counting tiles across chunks
+                        if (chunk_index * num_tiles +
+                                tile_start / cluster_tile_size) % 16 == 15 \
+                                and checker.interrupted():
+                            break
                         tile_start = tile_start + cluster_tile_size
 
                     # Sort the heap to get nearest clusters in ascending order
@@ -911,24 +941,30 @@ def knn_cross(const float[:, ::1] Y,
                                       num_clusters_searched)
 
                     # Check for KeyboardInterrupts
-                    if chunk_index % 8 == 7:
-                        with gil:
-                            PyErr_CheckSignals()
+                    if checker.interrupted():
+                        break
 
+        with SigintChecker() as checker, nogil:
             # Process queries block by block, sharing cluster loads across the
             # block via a cluster-sorted pair list
+            # Allocate outside the parallel region, as above
             thread_pairs.resize(num_threads)
             thread_query_Y.resize(num_threads)
-            thread_block_distances.resize(num_threads)
-            with parallel(num_threads=num_threads):
-                thread_index = threadid()
+            for thread_index in range(num_threads):
                 thread_pairs[thread_index].resize(
                     <unsigned long long> chunk_size_search *
                     num_clusters_searched)
                 thread_query_Y[thread_index].resize(
                     <unsigned long long> chunk_size_search * num_dimensions)
-                thread_block_distances[thread_index].resize(
-                    <unsigned long long> chunk_size_search * max_cluster_size)
+            thread_block_distances = numa_vector[float](num_threads)
+            thread_block_distances.resize(
+                <unsigned long long> num_threads * chunk_size_search *
+                max_cluster_size)
+            with parallel(num_threads=num_threads):
+                thread_index = threadid()
+                block_distances_pointer = thread_block_distances.data() + \
+                    <unsigned long long> thread_index * chunk_size_search * \
+                    max_cluster_size
                 for block_index in prange(num_blocks):
                     block_start = block_index * chunk_size_search
                     num_cells_in_block = num_Y - block_start \
@@ -994,7 +1030,7 @@ def knn_cross(const float[:, ::1] Y,
                         partial_distances(
                             thread_query_Y[thread_index].data(),
                             &X[cluster_start, 0], &cell_norms[cluster_start],
-                            thread_block_distances[thread_index].data(),
+                            block_distances_pointer,
                             num_queries_in_cluster, cluster_size, cluster_size,
                             num_dimensions)
 
@@ -1006,8 +1042,7 @@ def knn_cross(const float[:, ::1] Y,
                             query_sorted = block_start + query_index_in_block
                             query_norm = query_norms[query_sorted]
                             worst_distance = distances[query_sorted, 0]
-                            row = \
-                                thread_block_distances[thread_index].data() + \
+                            row = block_distances_pointer + \
                                 <unsigned long long> query_in_cluster_index * \
                                 cluster_size
                             for block_offset in range(0, cluster_size, 64):
@@ -1052,7 +1087,6 @@ def knn_cross(const float[:, ::1] Y,
                             else:
                                 break
 
-                    # Check for KeyboardInterrupts
-                    if block_index % 128 == 127:
-                        with gil:
-                            PyErr_CheckSignals()
+                    # Check for KeyboardInterrupts every 8 blocks
+                    if block_index % 8 == 7 and checker.interrupted():
+                        break

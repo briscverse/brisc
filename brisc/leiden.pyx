@@ -1,12 +1,8 @@
 # Functionality for Leiden clustering
 
-import threading
 from cpython.exc cimport PyErr_CheckSignals
 from cython.parallel cimport prange
-from libcpp.algorithm cimport fill
-from signal import set_wakeup_fd
-from socket import socketpair
-from .cyutils cimport PREFETCH, atomic_or, check_sigint, randint, srand
+from .cyutils cimport PREFETCH, SigintChecker, atomic_or, fill, randint, srand
 from .numa cimport numa_vector
 from .types cimport signed_integer
 
@@ -905,8 +901,7 @@ cdef inline unsigned leiden_nogil(
         const long long seed,
         bint& too_large,
         bint& self_neighbors,
-        const int read_fd,
-        bint& interrupted) nogil:
+        SigintChecker checker) nogil:
 
     # This code almost exactly duplicates `leiden()`, but is designed to run
     # for each thread when clustering across multiple resolutions at once.
@@ -914,7 +909,7 @@ cdef inline unsigned leiden_nogil(
     # - being `nogil`
     # - using raw vectors instead of memoryviews over vectors for local
     #   variables (since pointing memoryviews to vectors requires the GIL)
-    # - using `recv()` instead of `PyErr_CheckSignals()` to perform
+    # - using `SigintChecker` instead of `PyErr_CheckSignals()` to perform
     #   KeyboardInterrupt checks, since the latter does not work inside prange
     # - not including `verbose` or print statements
     # - including the resolution in error messages
@@ -1165,10 +1160,8 @@ cdef inline unsigned leiden_nogil(
                             queue_tail += 1
 
             # Check for KeyboardInterrupts
-            if k % 131072 == 131071:
-                check_sigint(read_fd, interrupted)
-                if interrupted:
-                    return 0
+            if k % 131072 == 131071 and checker.interrupted():
+                return 0
 
         # If no nodes moved during this Leiden iteration's move phase, we have
         # globally converged
@@ -1367,10 +1360,8 @@ cdef inline unsigned leiden_nogil(
                             queue_tail += 1
 
             # Check for KeyboardInterrupts
-            if queue_head % 131072 == 131071:
-                check_sigint(read_fd, interrupted)
-                if interrupted:
-                    return 0
+            if queue_head % 131072 == 131071 and checker.interrupted():
+                return 0
 
         # 2) Refinement phase:
         #    Refine the communities found in the move phase by allowing them to
@@ -1522,10 +1513,8 @@ cdef inline unsigned leiden_nogil(
                 num_refined_communities += 1
 
             # Check for KeyboardInterrupts
-            if i % 131072 == 131071:
-                check_sigint(read_fd, interrupted)
-                if interrupted:
-                    return 0
+            if i % 131072 == 131071 and checker.interrupted():
+                return 0
 
         # If this is the first Leiden iteration, allocate
         # `community_node_indptr`. Zero it here so the relabeling pass below
@@ -1761,33 +1750,14 @@ def leiden_multiresolution(float[::1] data,
                            const long long seed,
                            const unsigned num_threads):
     cdef unsigned i, num_resolutions = resolutions.shape[0]
-    cdef bint too_large = False, self_neighbors = False, interrupted = False, \
-        main_thread = threading.current_thread() is threading.main_thread()
-    cdef int read_fd, old_fd
+    cdef bint too_large = False, self_neighbors = False
+    cdef SigintChecker checker
 
-    # Trick to get Ctrl + C to return inside `prange()`, since
-    # `PyErr_CheckSignals()` is a no-op when not on the main thread (and in
-    # many parallel runtimes, none of the worker threads are the main thread)
-    r, w = socketpair()
-    r.setblocking(False)
-    w.setblocking(False)
-    read_fd = r.fileno()
-    if main_thread:
-        old_fd = set_wakeup_fd(w.fileno())
-
-    try:
+    with SigintChecker() as checker:
         for i in prange(num_resolutions, nogil=True, num_threads=num_threads,
                         schedule='static', chunksize=1):
             num_final_communities[i] = leiden_nogil(
                 data, indices, indptr, neighbors, final_communities[i],
                 resolutions[i], min_cluster_size, seed,
-                too_large, self_neighbors, read_fd, interrupted)
-        if interrupted:
-            PyErr_CheckSignals()
-            raise KeyboardInterrupt
-    finally:
-        if main_thread:
-            set_wakeup_fd(old_fd)
-        r.close()
-        w.close()
+                too_large, self_neighbors, checker)
     return too_large, self_neighbors

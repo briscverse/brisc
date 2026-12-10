@@ -2,10 +2,8 @@
 
 from cython.parallel cimport parallel, prange, threadid
 from libc.float cimport FLT_MAX
-from libcpp.algorithm cimport nth_element, sort
-from libcpp.cmath cimport abs, exp, log, log1p, sqrt
-from .cyutils cimport get_thread_offset, max_heap_pop, max_heap_replace_top, \
-    rand, randint, srand
+from .cyutils cimport abs, exp, get_thread_offset, log, log1p, max_heap_pop, \
+    max_heap_replace_top, nth_element, rand, randint, sort, sqrt, srand
 from .types cimport signed_integer, signed_integer2, unsigned_numeric
 
 

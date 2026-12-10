@@ -2,12 +2,10 @@
 
 from cpython.exc cimport PyErr_CheckSignals
 from cython.parallel cimport parallel, prange, threadid
-from libcpp.algorithm cimport fill
-from libcpp.cmath cimport abs, sqrt
 from libcpp.vector cimport vector
 from scipy.linalg.cython_lapack cimport sgesdd
-from .cyutils cimport get_thread_offsets, norm, random_normal, sgemm, sgemv, \
-    srand
+from .cyutils cimport abs, fill, get_thread_offsets, norm, random_normal, \
+    sgemm, sgemv, sqrt, srand
 from .numa cimport numa_vector, uninitialized_vector
 from .types cimport signed_integer
 
