@@ -52,7 +52,7 @@ sc = SingleCell('data.h5ad')\
   .neighbors()\
   .shared_neighbors()\
   .cluster(resolution=[0.25, 0.5, 1, 1.5, 2])\
-  .localmap()
+  .umap()
 ```
 
 ### Label transfer
@@ -60,15 +60,14 @@ sc = SingleCell('data.h5ad')\
 ```python
 from brisc import SingleCell
 
-sc_ref = SingleCell('data_ref.h5ad').qc()
-sc_query = SingleCell('data_query.h5ad').qc()
-sc_ref, sc_query = sc_ref.hvg(sc_query)
-sc_ref = sc_ref.normalize()
-sc_query = sc_query.normalize()
-sc_ref, sc_query = sc_ref.pca(sc_query)
-sc_ref, sc_query = sc_ref.harmonize(sc_query)
-sc_query = sc_query.label_transfer_from(
-  sc_ref, 'cell_type')
+ref = SingleCell('data_ref.h5ad').qc()
+query = SingleCell('data_query.h5ad').qc()
+ref, query = ref.hvg(query)
+ref = ref.normalize()
+query = query.normalize()
+ref, query = ref.pca(query)
+ref, query = ref.harmonize(query)
+query = query.label_transfer_from(ref, 'cell_type')
 ```
 
 ### Pseudobulk differential expression

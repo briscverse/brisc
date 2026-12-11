@@ -3,10 +3,10 @@
 from cpython.exc cimport PyErr_CheckSignals
 from cython.parallel cimport parallel, prange, threadid
 from libcpp.vector cimport vector
-from .cyutils cimport abs, ceil, exp, fill, log, pow, randint, sgemm, \
-    sgemv, sqrt, srand
+from .cyutils cimport THREAD_STRIDE, abs, barrier, ceil, exp, fill, log, \
+    pow, randint, sgemm, sgemv, sqrt, srand
 from .numa cimport numa_vector, uninitialized_vector
-from .types cimport unsigned_
+from .types cimport unsigned_, unsigned_long_long_
 
 
 cdef inline void bin_count_nogil(const unsigned[::1] arr,
@@ -307,11 +307,13 @@ def harmony(const float[:, ::1] PCs,
     # sharing, since `chunk_size` is a multiple of 16 whenever there is more
     # than one chunk, so each thread's slice spans whole 64-byte cache lines.
 
-    cdef unsigned long long num_cells = Z.shape[0], state = srand(seed)
+    cdef unsigned long long num_cells = Z.shape[0], state = srand(seed), \
+        epoch, base_epoch = 0
     cdef unsigned i, j, k, thread_index, chunk_index, chunk_start, chunk_end, \
         iteration, clustering_iteration, block_index, block_start, block_end, \
         num_chunks_per_block, batch_label, start_row, end_row, slot, slab, \
-        piece, num_pieces, T_start, num_Y_partials, \
+        piece, num_pieces, T_start, num_Y_partials, first_item, last_item, \
+        num_barrier_rounds, \
         num_PCs = Z.shape[1], num_clusters = Y.shape[0], \
         num_chunks = (num_cells + chunk_size - 1) / chunk_size, \
         block_size = <unsigned> ceil(num_cells * block_proportion), \
@@ -342,6 +344,7 @@ def harmony(const float[:, ::1] PCs,
         kmeans_errors, entropy_terms
     cdef numa_vector[unsigned] cell_order_buffer, batch_order_buffer
     cdef numa_vector[float] R_buffer, O_slab_buffer, Y_chunk_buffer
+    cdef vector[unsigned_long_long_] barrier_flags
     N_b_buffer.resize(num_batches)
     cell_order_buffer.resize(num_cells)
     slab_starts_buffer.resize(num_slabs + 1)
@@ -381,6 +384,11 @@ def harmony(const float[:, ::1] PCs,
         <unsigned long long> max_chunks_per_block * num_batches * num_clusters)
     kmeans_errors.resize(num_block_chunks)
     entropy_terms.resize(num_block_chunks)
+    num_barrier_rounds = 0
+    while (1U << num_barrier_rounds) < num_threads_or_chunks:
+        num_barrier_rounds += 1
+    barrier_flags.assign(
+        num_barrier_rounds * num_threads_or_chunks * THREAD_STRIDE, 0)
     cdef unsigned[::1] \
         N_b = <unsigned[:num_batches]> N_b_buffer.data(), \
         cell_order = <unsigned[:num_cells]> cell_order_buffer.data(), \
@@ -622,51 +630,66 @@ def harmony(const float[:, ::1] PCs,
             # `early_stopping=True` and convergence is met
             for clustering_iteration in range(
                     1, max_clustering_iterations + 1):
-                # Compute `Y`, the normalized cluster centroids, by summing the
-                # partial sums of `R.T @ Z` from the last pass over the cells
-                for i in prange(num_clusters, num_threads=num_threads):
-                    norm = 0
-                    for j in range(num_PCs):
-                        total = 0
-                        for chunk_index in range(num_Y_partials):
-                            total = total + Y_chunk[chunk_index, i, j]
-                        Y[i, j] = total
-                        norm = norm + total * total
-                    norm = <float> 1 / sqrt(norm)
-                    for j in range(num_PCs):
-                        Y[i, j] *= norm
-
-                # Update `R`, `E`, and `O` by processing cells blockwise and
-                # then chunkwise within each block. Note that the full formula
-                # for `R` is: `((E + 1) / (O + E + 1)) ** theta *
-                #              exp(-2 / sigma * (1 - Z @ Y.T))`
-                # which we calculate as `ratio * exp(distances - max_distance)`
-                # where `ratio = ((E + 1) / (O + E + 1)) ** theta`,
-                # `distances = 2 / sigma * Z @ Y.T`, and `max_distance` is each
-                # cell's maximum over clusters (so the largest exponent is 0,
-                # avoiding both overflow and all-zero underflow even when
-                # `sigma` is small).
-                #
-                # If we are done clustering or `early_stopping=True`, also
-                # compute the first two components of the objective function,
-                # the k-means error and entropy term, for each chunk. Unless
-                # this is the last clustering iteration, also compute each
-                # chunk's partial sum of `R.T @ Z` for the next `Y`.
                 compute_objective = early_stopping or \
                     clustering_iteration == max_clustering_iterations
                 compute_Y = clustering_iteration < max_clustering_iterations
-                for block_index in range(num_blocks):
-                    block_start = block_index * block_size
-                    block_end = min(block_start + block_size, num_cells)
-                    num_chunks_per_block = \
-                        (block_end - block_start + chunk_size - 1) / chunk_size
-                    # The correct number of threads here is actually
-                    # `min(num_threads, num_chunks_per_block)`, but that would
-                    # spawn a different-sized threadpool from the rest of the
-                    # function
-                    with parallel(num_threads=num_threads_or_chunks):
-                        thread_index = threadid()
-                        for chunk_index in prange(num_chunks_per_block):
+                with parallel(num_threads=num_threads_or_chunks):
+                    thread_index = threadid()
+                    epoch = base_epoch
+
+                    # Compute `Y`, the normalized cluster centroids, by summing
+                    # the partial sums of `R.T @ Z` from the last pass over the
+                    # cells
+                    first_item = <unsigned long long> num_clusters * \
+                        thread_index / num_threads_or_chunks
+                    last_item = <unsigned long long> num_clusters * \
+                        (thread_index + 1) / num_threads_or_chunks
+                    for i in range(first_item, last_item):
+                        norm = 0
+                        for j in range(num_PCs):
+                            total = 0
+                            for chunk_index in range(num_Y_partials):
+                                total = total + Y_chunk[chunk_index, i, j]
+                            Y[i, j] = total
+                            norm = norm + total * total
+                        norm = <float> 1 / sqrt(norm)
+                        for j in range(num_PCs):
+                            Y[i, j] *= norm
+                    barrier(barrier_flags, num_threads_or_chunks,
+                            thread_index, epoch)
+
+                    # Update `R`, `E`, and `O` by processing cells blockwise
+                    # and then chunkwise within each block. Note that the full
+                    # formula for `R` is:
+                    #   `((E + 1) / (O + E + 1)) ** theta *
+                    #    exp(-2 / sigma * (1 - Z @ Y.T))`
+                    # which we calculate as
+                    # `ratio * exp(distances - max_distance)` where
+                    # `ratio = ((E + 1) / (O + E + 1)) ** theta`,
+                    # `distances = 2 / sigma * Z @ Y.T`, and `max_distance` is
+                    # each cell's maximum over clusters (so the largest
+                    # exponent is 0, avoiding both overflow and all-zero
+                    # underflow even when `sigma` is small).
+                    #
+                    # If we are done clustering or `early_stopping=True`, also
+                    # compute the first two components of the objective
+                    # function, the k-means error and entropy term, for each
+                    # chunk. Unless this is the last clustering iteration, also
+                    # compute each chunk's partial sum of `R.T @ Z` for the
+                    # next `Y`.
+                    for block_index in range(num_blocks):
+                        block_start = block_index * block_size
+                        block_end = min(block_start + block_size, num_cells)
+                        num_chunks_per_block = \
+                            (block_end - block_start + chunk_size - 1) / \
+                            chunk_size
+                        first_item = \
+                            <unsigned long long> num_chunks_per_block * \
+                            thread_index / num_threads_or_chunks
+                        last_item = \
+                            <unsigned long long> num_chunks_per_block * \
+                            (thread_index + 1) / num_threads_or_chunks
+                        for chunk_index in range(first_item, last_item):
                             chunk_start = chunk_index * chunk_size
                             chunk_end = min(chunk_start + chunk_size,
                                             block_end - block_start)
@@ -778,19 +801,31 @@ def harmony(const float[:, ::1] PCs,
                                       num_clusters, 0, &Y_chunk[slot, 0, 0],
                                       num_PCs)
 
-                    # Update `O` and `E` for this block. `E` changes by `Pr_b`
-                    # times the change in `R`'s column sums, which we total in
-                    # `R_sums[0]`.
-                    for j in range(num_clusters):
-                        for chunk_index in range(1, num_chunks_per_block):
-                            R_sums[0, j] += R_sums[chunk_index, j]
-                    for i in prange(num_batches,
-                                    num_threads=num_threads_or_chunks):
-                        for chunk_index in range(num_chunks_per_block):
+                        # Update `O` and `E` for this block. `E` changes by
+                        # `Pr_b` times the change in `R`'s column sums, which
+                        # we total in `R_sums[0]`.
+                        barrier(barrier_flags, num_threads_or_chunks,
+                                thread_index, epoch)
+                        if thread_index == 0:
+                            for chunk_index in range(1, num_chunks_per_block):
+                                for j in range(num_clusters):
+                                    R_sums[0, j] += R_sums[chunk_index, j]
+                        barrier(barrier_flags, num_threads_or_chunks,
+                                thread_index, epoch)
+                        first_item = <unsigned long long> num_batches * \
+                            thread_index / num_threads_or_chunks
+                        last_item = <unsigned long long> num_batches * \
+                            (thread_index + 1) / num_threads_or_chunks
+                        for i in range(first_item, last_item):
+                            for chunk_index in range(num_chunks_per_block):
+                                for j in range(num_clusters):
+                                    O[i, j] += delta_O[chunk_index, i, j]
                             for j in range(num_clusters):
-                                O[i, j] += delta_O[chunk_index, i, j]
-                        for j in range(num_clusters):
-                            E[i, j] += Pr_b[i] * R_sums[0, j]
+                                E[i, j] += Pr_b[i] * R_sums[0, j]
+                        if block_index + 1 < num_blocks:
+                            barrier(barrier_flags, num_threads_or_chunks,
+                                    thread_index, epoch)
+                base_epoch += 3 * num_blocks
                 if compute_Y:
                     num_Y_partials = num_block_chunks
 

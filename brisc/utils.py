@@ -69,10 +69,11 @@ def import_cython(imports: dict[str, Union[str, Sequence[str]]]) -> None:
 
 import_cython({'cyutils': (
     'bin_count', 'concatenate_dense', 'csr_hstack',
-    'get_count_at_least_threshold_csr', 'get_omp_thread_limit', 'getnnz_csr',
-    'getnnz_at_least_threshold_csr', 'greater_than_or_equal',
-    'NumaBuffer', 'parallel_subset_1d_cython', 'parallel_subset_2d_cython',
-    'weighted_bin_count_float', 'weighted_bin_count_uint')})
+    'get_count_at_least_threshold_csr', 'get_omp_dynamic',
+    'get_omp_thread_limit', 'getnnz_csr', 'getnnz_at_least_threshold_csr',
+    'greater_than_or_equal', 'NumaBuffer', 'parallel_subset_1d_cython',
+    'parallel_subset_2d_cython', 'weighted_bin_count_float',
+    'weighted_bin_count_uint')})
 
 
 def max_threads() -> int:
@@ -104,12 +105,12 @@ def process_num_threads(num_threads: int | np.integer | None,
         The validated number of threads.
     """
     if num_threads is None and default is not None:
-        return default
+        num_threads = default
     expected = 'a positive integer, -1, or None' \
         if (default is not None or allow_none) else 'a positive integer or -1'
     check_type(num_threads, 'num_threads', int, expected)
     if num_threads == -1:
-        return max_threads()
+        num_threads = max_threads()
     cpu_count = os.cpu_count() or 1
     omp_limit = get_omp_thread_limit()
     num_threads = int(num_threads)
@@ -128,6 +129,15 @@ def process_num_threads(num_threads: int | np.integer | None,
             f'{omp_limit:,} {plural("thread", omp_limit)} (e.g. via the '
             f'OMP_THREAD_LIMIT environment variable)')
         raise ValueError(error_message)
+    if num_threads > 1 and get_omp_dynamic():
+        error_message = (
+            'OpenMP dynamic thread adjustment is enabled (e.g. via the '
+            'OMP_DYNAMIC environment variable), which is not supported when '
+            'num_threads > 1 because it can silently give fewer threads than '
+            'requested and cause hangs or incorrect results; unset '
+            'OMP_DYNAMIC (or set OMP_DYNAMIC=false) before starting Python, '
+            'or pass num_threads=1')
+        raise RuntimeError(error_message)
     return num_threads
 
 

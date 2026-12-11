@@ -25,11 +25,11 @@ from .utils import array_equal, cast_to_Enum, check_bounds, check_dtype, \
     check_R_variable_name, check_seed, check_type, check_types, concatenate, \
     filter_columns, generate_palette, \
     get_count_at_least_threshold, getnnz, getnnz_at_least_threshold, \
-    ignore_sigint, import_cython, is_in, ix_symmetric, max_threads, \
-    numa_zeros, parallel_subset_1d, parallel_subset_2d, plural, \
-    process_num_threads, read_parallel_multiprocessing, sparse_equal, \
-    sparse_major_stack, sparse_minor_stack, to_tuple, to_tuple_checked, \
-    unsigned_view, INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
+    ignore_sigint, import_cython, is_in, ix_symmetric, numa_zeros, \
+    parallel_subset_1d, parallel_subset_2d, plural, process_num_threads, \
+    read_parallel_multiprocessing, sparse_equal, sparse_major_stack, \
+    sparse_minor_stack, to_tuple, to_tuple_checked, unsigned_view, \
+    INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
 from .validated_dict import Obsm, Obsp, Uns, Varm, Varp
 import_cython({
     'cyutils': ('cast', 'check_finite'),
@@ -44,7 +44,7 @@ import_cython({
             'gene_mean_and_variance_csr'),
     'kmeans': 'kmeans',
     'knn': ('knn_self', 'knn_cross'),
-    'leiden': ('leiden', 'leiden_multiresolution'),
+    'leiden': 'leiden',
     'loess': 'loess',
     'normalize': ('normalize_csc', 'normalize_csr'),
     'pca': 'irlba',
@@ -13463,10 +13463,10 @@ class SingleCell:
             QCed_to_full_map = np.array([], dtype=np.int64)
 
         # Compute the shared nearest neighbor graph
-        indptr = np.empty(num_cells + 1, dtype=np.int64)
-        indices, data = snn(
+        data, indices, indptr = snn(
             neighbors=neighbors, QCed_to_full_map=QCed_to_full_map,
-            indptr=indptr, min_shared_neighbors=min_shared_neighbors,
+            total_num_cells=num_cells,
+            min_shared_neighbors=min_shared_neighbors,
             neighbors_key=neighbors_key, num_threads=num_threads)
         snn_graph = csr_array((data, indices, indptr),
                               shape=(num_cells, num_cells))
@@ -13489,6 +13489,7 @@ class SingleCell:
                 neighbors_key: str = 'neighbors',
                 cluster_column: str | Iterable[str] = 'cluster',
                 seed: int | np.integer = 0,
+                match_parallel: bool = False,
                 overwrite: bool = False,
                 verbose: bool = False,
                 num_threads: int | np.integer | None = None) -> SingleCell:
@@ -13498,13 +13499,6 @@ class SingleCell:
         This function is intended to be run after `shared_neighbors()`; by
         default, it uses `obsm['shared_neighbors']` as the input to the
         clustering.
-
-        Our Leiden implementation is based on
-        [GVE-Leiden](https://arxiv.org/abs/2312.13936), a non-deterministic
-        parallel version of the Leiden algorithm. To ensure deterministic
-        output, our implementation is not parallelized. However, when multiple
-        resolutions are specified, clusterings for all resolutions run in
-        parallel by default.
 
         Like Seurat and Scanpy's Leiden clustering, our implementation
         optimizes the objective function corresponding to Reichardt and
@@ -13523,9 +13517,8 @@ class SingleCell:
                        to include all cells. Cells failing QC will be ignored
                        and have their cell-type labels set to `NaN`.
             resolution: the key parameter of Leiden clustering. Larger values
-                        result in more clusters. If multiple resolutions are
-                        specified, the clustering for each resolution is
-                        executed in parallel by default.
+                        result in more clusters. If a sequence of resolutions
+                        is specified, they will be run one after the other.
             min_cluster_size: the minimum cluster size. Cells in clusters of
                               size less than `min_cluster_size` will be merged
                               into the cluster of their nearest neighbor that
@@ -13546,31 +13539,31 @@ class SingleCell:
                            only used to merge disconnected clusters of size
                            less than `min_cluster_size`. Not used when
                            `min_cluster_size=1`.
-            cluster_column: the name of an integer column to be added to
-                            obs indicating the cell-type labels. If `N`
-                            resolutions are specified, `N` columns named
+            cluster_column: the name of an Enum column to be added to `obs`
+                            indicating the cell-type labels. If `N` resolutions
+                            are specified, `N` columns named
                             `f'{cluster_column}_0'` through
                             `f'{cluster_column}_{N - 1}'` will be added.
             seed: the random seed to use when clustering
+            match_parallel: if `False`, use a different Leiden clustering
+                            implementation that is about twice as fast as
+                            running the parallel version on one thread, at the
+                            cost of no longer producing the exact same
+                            clusters. If `True`, exactly match the clusters
+                            produced by the multithreaded version when
+                            `num_threads=1`. Must be `False` unless
+                            `num_threads=1`.
             overwrite: if `True`, overwrite `cluster_column` if already present
                        in `obs`, instead of raising an error
-            verbose: whether to print details of the Leiden clustering; must be
-                     `False` when running multithreaded
-            num_threads: the number of threads to use when clustering.
-                         Parallelization takes place across resolutions. Set
+            verbose: whether to print details of the Leiden clustering
+            num_threads: the number of threads to use when clustering. Set
                          `num_threads=-1` to use all available cores, as
                          determined by
                          [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count),
-                         or leave unset to use `self.num_threads` cores. In
-                         both cases, only as many cores will be used as the
-                         number of resolutions specified. Specifying
-                         `num_threads=-1` when only one resolution is specified
-                         will raise an error, as will specifying a positive
-                         value for `num_threads` that is greater than the
-                         number of resolutions specified. Does not affect the
-                         returned SingleCell dataset's `num_threads`; this will
-                         always be the same as the original dataset's
-                         `num_threads`.
+                         or leave unset to use `self.num_threads` cores. Does
+                         not affect the returned SingleCell dataset's
+                         `num_threads`; this will always be the same as the
+                         original dataset's `num_threads`.
 
         Returns:
             A new SingleCell dataset where `obs[cluster_column]` is an Enum
@@ -13617,7 +13610,6 @@ class SingleCell:
                     f'overwrite=True to overwrite.')
                 raise ValueError(error_message)
         else:
-            resolutions = np.array(resolutions, dtype=np.float32)
             for resolution in resolutions:
                 if not resolution > 0:
                     error_message = (
@@ -13704,35 +13696,21 @@ class SingleCell:
         # Check that `seed` is an integer
         check_seed(seed)
 
-        # Check that `num_threads` is a positive integer, -1 or `None`. If
-        # `None`, set to `min(self.num_threads, len(resolutions))`. If -1, set
-        # to `min(max_threads(), len(resolutions))`, but raise an error if the
-        # user only specified one resolution. If a positive integer, raise an
-        # error if the user specified more threads than resolutions.
-        if num_threads is None:
-            num_threads = min(self._num_threads, num_resolutions)
-        elif num_threads == -1:
-            if num_resolutions == 1:
-                error_message = (
-                    'only one resolution was specified, so num_threads must '
-                    'be 1 or None, not -1')
-                raise ValueError(error_message)
-            num_threads = min(max_threads(), num_resolutions)
-        else:
-            num_threads = process_num_threads(num_threads, allow_none=True)
-            if num_threads > num_resolutions:
-                error_message = (
-                    f'num_threads is {num_threads:,}, but cannot be greater '
-                    f'than the number of resolutions specified '
-                    f'({num_resolutions:,})')
-                raise ValueError(error_message)
+        # Check that `num_threads` is a positive integer, -1 or `None`; if
+        # `None`, set to `self.num_threads`, and if -1, set to `os.cpu_count()`
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
 
-        # Check that `verbose` is Boolean, and `False` when running
-        # multithreaded
-        check_type(verbose, 'verbose', bool, 'Boolean')
-        if verbose and num_threads > 1:
-            error_message = 'verbose must be False when running multithreaded'
+        # Check that `match_parallel` is Boolean, and `False` unless
+        # `num_threads=1`
+        check_type(match_parallel, 'match_parallel', bool, 'Boolean')
+        if match_parallel and num_threads != 1:
+            error_message = \
+                'match_parallel must be False unless num_threads is 1'
             raise ValueError(error_message)
+
+        # Check that `verbose` is Boolean
+        check_type(verbose, 'verbose', bool, 'Boolean')
 
         # Subset the nearest-neighbor indices and SNN graph to cells passing
         # QC, if `QC_column` is not `None`
@@ -13760,33 +13738,50 @@ class SingleCell:
                 data=snn_graph.data, indices=snn_graph.indices,
                 indptr=snn_graph.indptr, neighbors=neighbors,
                 final_communities=clusters, resolution=resolution,
-                min_cluster_size=min_cluster_size, seed=seed, verbose=verbose)
+                min_cluster_size=min_cluster_size, seed=seed, verbose=verbose,
+                match_parallel=match_parallel, num_threads=num_threads)
+        else:
+            clusters = np.empty((num_resolutions, num_cells), dtype=np.uint32)
+            num_final_communities = np.empty(num_resolutions, dtype=np.uint32)
+            for resolution_index, resolution in enumerate(resolutions):
+                if verbose:
+                    print(f'\nClustering at resolution = {resolution}:')
+                num_final_communities[resolution_index], too_large, \
+                    self_neighbors = leiden(
+                    data=snn_graph.data, indices=snn_graph.indices,
+                    indptr=snn_graph.indptr, neighbors=neighbors,
+                    final_communities=clusters[resolution_index],
+                    resolution=resolution, min_cluster_size=min_cluster_size,
+                    seed=seed, verbose=verbose, match_parallel=match_parallel,
+                    num_threads=num_threads)
+                if too_large or self_neighbors:
+                    break
 
-            # If any nearest-neighbor indices were out of bounds or equal to
-            # the cell's own index, raise an error
-            if too_large:
-                error_message = (
-                    f'some nearest-neighbor indices in '
-                    f'obsm[{neighbors_key!r}] are ≥ the total number of '
-                    f'cells, {neighbors.shape[0]:,}. This may happen if you '
-                    f'subset this SingleCell dataset between neighbors() and '
-                    f'cluster(); if so, make sure to run neighbors() after, '
-                    f'not before, subsetting.')
-                raise ValueError(error_message)
-            elif self_neighbors:
-                error_message = (
-                    f'some nearest-neighbor indices in '
-                    f'obsm[{neighbors_key!r}] indicate that a cell is its own '
-                    f'neighbor, i.e. obsm[{neighbors_key!r}][i, j] == i for '
-                    f'some i and j. This may happen if you created '
-                    f'obsm[{neighbors_key!r}] manually rather than following '
-                    f'the recommended approach of running neighbors().')
-                raise ValueError(error_message)
+        # If any nearest-neighbor indices were out of bounds or equal to
+        # the cell's own index, raise an error
+        if too_large:
+            error_message = (
+                f'some nearest-neighbor indices in obsm[{neighbors_key!r}] '
+                f'are ≥ the total number of cells, {neighbors.shape[0]:,}. '
+                f'This may happen if you subset this SingleCell dataset '
+                f'between neighbors() and cluster(); if so, make sure to run '
+                f'neighbors() after, not before, subsetting.')
+            raise ValueError(error_message)
+        elif self_neighbors:
+            error_message = (
+                f'some nearest-neighbor indices in obsm[{neighbors_key!r}] '
+                f'indicate that a cell is its own neighbor, i.e. '
+                f'obsm[{neighbors_key!r}][i, j] == i for some i and j. This '
+                f'may happen if you created obsm[{neighbors_key!r}] manually '
+                f'rather than following the recommended approach of running '
+                f'neighbors().')
+            raise ValueError(error_message)
 
-            cluster_enum = pl.Enum(map(str, range(num_final_communities)))
+        if num_resolutions == 1:
+            enum = pl.Enum(map(str, range(num_final_communities)))
             clusters = pl.Series(cluster_column, clusters)\
-                .cast(pl.Series(dtype=cluster_enum).to_physical().dtype)\
-                .cat.to(cluster_enum)
+                .cast(pl.Series(dtype=enum).to_physical().dtype)\
+                .cat.to(enum)
             if QC_column is not None:
                 # Back-project from QCed cells to all cells, filling with
                 # `null`
@@ -13794,52 +13789,6 @@ class SingleCell:
                     .then(clusters.gather(QC_column.cum_sum() - QC_column,
                                           null_on_oob=True))
         else:
-            clusters = np.empty((num_resolutions, num_cells), dtype=np.uint32)
-            num_final_communities = np.empty(num_resolutions, dtype=np.uint32)
-            if num_threads == 1:
-                for resolution_index, resolution in enumerate(resolutions):
-                    if verbose:
-                        print(f'\nresolution = {resolution}:')
-                    num_final_communities[resolution_index], too_large, \
-                        self_neighbors = leiden(
-                        data=snn_graph.data, indices=snn_graph.indices,
-                        indptr=snn_graph.indptr, neighbors=neighbors,
-                        final_communities=clusters[resolution_index],
-                        resolution=resolution,
-                        min_cluster_size=min_cluster_size, seed=seed,
-                        verbose=verbose)
-                    if too_large or self_neighbors:
-                        break
-            else:
-                too_large, self_neighbors = leiden_multiresolution(
-                    data=snn_graph.data, indices=snn_graph.indices,
-                    indptr=snn_graph.indptr, neighbors=neighbors,
-                    final_communities=clusters,
-                    num_final_communities=num_final_communities,
-                    resolutions=resolutions, min_cluster_size=min_cluster_size,
-                    seed=seed, num_threads=num_threads)
-
-            # If any nearest-neighbor indices were out of bounds or equal to
-            # the cell's own index, raise an error
-            if too_large:
-                error_message = (
-                    f'some nearest-neighbor indices in '
-                    f'obsm[{neighbors_key!r}] are ≥ the total number of '
-                    f'cells, {neighbors.shape[0]:,}. This may happen if you '
-                    f'subset this SingleCell dataset between neighbors() and '
-                    f'cluster(); if so, make sure to run neighbors() after, '
-                    f'not before, subsetting.')
-                raise ValueError(error_message)
-            elif self_neighbors:
-                error_message = (
-                    f'some nearest-neighbor indices in '
-                    f'obsm[{neighbors_key!r}] indicate that a cell is its own '
-                    f'neighbor, i.e. obsm[{neighbors_key!r}][i, j] == i for '
-                    f'some i and j. This may happen if you created '
-                    f'obsm[{neighbors_key!r}] manually rather than following '
-                    f'the recommended approach of running neighbors().')
-                raise ValueError(error_message)
-
             names = [f'{cluster_column}_{resolution_index}'
                      for resolution_index in range(num_resolutions)]
             enums = [pl.Enum(map(str, range(

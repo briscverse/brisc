@@ -2,6 +2,7 @@
 
 from cpython.exc cimport PyErr_CheckSignals
 from cython.parallel cimport parallel, prange, threadid
+from libc.stdint cimport INT32_MAX
 from libcpp.vector cimport vector
 from .cyutils cimport sort
 from .numa cimport numa_vector, uninitialized_vector
@@ -11,7 +12,7 @@ from brisc.utils import numa_zeros
 
 def snn(const unsigned[:, ::1] neighbors,
         const long long[::1] QCed_to_full_map,
-        long long[::1] indptr,
+        const long long total_num_cells,
         const unsigned min_shared_neighbors,
         str neighbors_key,
         unsigned num_threads):
@@ -29,13 +30,16 @@ def snn(const unsigned[:, ::1] neighbors,
             neighbors.shape[0], \
         reserve_size = (<unsigned long long> neighbors.shape[1] + 1) * \
             (neighbors.shape[1] + 1)
-    cdef long long nnz
+    cdef long long idx, nnz
     cdef numa_vector[unsigned] reverse_indices_buffer
     cdef numa_vector[unsigned long long] reverse_indptr_buffer
     cdef vector[unsigned] shared_neighbors
     cdef vector[uninitialized_vector[unsigned]] thread_shared_neighbors
     cdef unsigned* shared_neighbors_pointer
-    cdef unsigned[::1] reverse_indices, indices_view
+    cdef bint int32_indices
+    cdef unsigned[::1] reverse_indices
+    cdef int[::1] indices_int32, indptr_int32
+    cdef long long[::1] indices_int64, indptr_int64
     cdef unsigned long long[::1] reverse_indptr
     cdef float[::1] data_view
     cdef str error_message
@@ -120,9 +124,15 @@ def snn(const unsigned[:, ::1] neighbors,
     # a small vector, sort it, and count consecutive runs. The vector size per
     # cell is bounded by ~(num_neighbors + 1)^2.
 
-    # First pass: calculate each cell's number of shared nearest neighbors
-
+    # First pass: calculate each cell's number of shared nearest neighbors,
+    # and their total across cells (`nnz`). Store the per-cell counts in an
+    # int32 `indptr` (they always fit in int32); we'll take the cumsum later.
     num_threads = min(num_threads, num_cells)
+    indptr = numa_zeros(total_num_cells + 1, dtype=np.int32,
+                        num_threads=num_threads)
+    indptr_int32 = indptr
+    nnz = 0
+
     if not has_QC_column:
         if num_threads <= 1:
             shared_neighbors.reserve(reserve_size)
@@ -180,7 +190,8 @@ def snn(const unsigned[:, ::1] neighbors,
 
                 # Store the number of unique `k`s after pruning in
                 # `indptr` (we will take the cumsum later)
-                indptr[i + 1] = num_unique_pruned_ks
+                indptr_int32[i + 1] = num_unique_pruned_ks
+                nnz += num_unique_pruned_ks
 
                 # Clear the list of the unique `k`s, so it can be reused for
                 # the next cell. Crucially, do not deallocate its memory when
@@ -239,14 +250,12 @@ def snn(const unsigned[:, ::1] neighbors,
                             l = l + 1
                         if num_shared >= min_shared_neighbors:
                             num_unique_pruned_ks = num_unique_pruned_ks + 1
-                    indptr[i + 1] = num_unique_pruned_ks
+                    indptr_int32[i + 1] = num_unique_pruned_ks
+                    nnz += num_unique_pruned_ks
     else:
         # Same as the version without a QC column, but store in
-        # `indptr[QCed_to_full_map[i] + 1]` instead of `indptr[i + 1]`.
-        # Also, initialize `indptr` to 0 so that cells failing QC are not
-        # left uninitialized.
-
-        indptr[:] = 0
+        # `indptr_int32[QCed_to_full_map[i] + 1]` instead of
+        # `indptr_int32[i + 1]`. Cells failing QC remain 0 from `numa_zeros()`.
         if num_threads <= 1:
             shared_neighbors.reserve(reserve_size)
             for i in range(num_cells):
@@ -278,7 +287,8 @@ def snn(const unsigned[:, ::1] neighbors,
                         l += 1
                     if num_shared >= min_shared_neighbors:
                         num_unique_pruned_ks += 1
-                indptr[QCed_to_full_map[i] + 1] = num_unique_pruned_ks
+                indptr_int32[QCed_to_full_map[i] + 1] = num_unique_pruned_ks
+                nnz += num_unique_pruned_ks
                 shared_neighbors.clear()
         else:
             # Each cell has at most `max_size` shared-neighbor candidates:
@@ -330,24 +340,43 @@ def snn(const unsigned[:, ::1] neighbors,
                         if num_shared >= min_shared_neighbors:
                             num_unique_pruned_ks = \
                                 num_unique_pruned_ks + 1
-                    indptr[QCed_to_full_map[i] + 1] = \
+                    indptr_int32[QCed_to_full_map[i] + 1] = \
                         num_unique_pruned_ks
+                    nnz += num_unique_pruned_ks
 
     PyErr_CheckSignals()
 
-    # Cumsum the values in `indptr`; initialize the first element to 0
-    indptr[0] = 0
-    for i in range(2, indptr.shape[0]):
-        indptr[i] += indptr[i - 1]
+    # Cumsum `indptr`: in place if `nnz` fits in int32, otherwise in a new
+    # int64 `indptr`. Copy the counts into the int64 `indptr` in parallel
+    # before taking the cumsum, so each thread first touches its own chunk and
+    # its memory is spread across NUMA nodes.
+    int32_indices = nnz <= INT32_MAX
+    if int32_indices:
+        for idx in range(2, total_num_cells + 1):
+            indptr_int32[idx] += indptr_int32[idx - 1]
+    else:
+        indptr = numa_zeros(total_num_cells + 1, dtype=np.int64,
+                            num_threads=num_threads)
+        indptr_int64 = indptr
+        if num_threads <= 1:
+            for idx in range(total_num_cells + 1):
+                indptr_int64[idx] = indptr_int32[idx]
+        else:
+            for idx in prange(total_num_cells + 1, nogil=True,
+                              num_threads=num_threads):
+                indptr_int64[idx] = indptr_int32[idx]
+        for idx in range(2, total_num_cells + 1):
+            indptr_int64[idx] += indptr_int64[idx - 1]
 
-    # Allocate `indices` and `data`: their length is the sum of the numbers of
-    # unique `k`s across all cells. Access them via memoryviews with
-    # C-contiguity specified to force Cython to avoid generating slower code
-    # that accounts for stride (not sure if this is necessary).
-    nnz = indptr[indptr.shape[0] - 1]
-    indices = numa_zeros(nnz, dtype=np.uint32, num_threads=num_threads)
+    # Allocate `indices` and `data` so that their length is the sum of the
+    # numbers of unique `k`s across all cells
+    if int32_indices:
+        indices = numa_zeros(nnz, dtype=np.int32, num_threads=num_threads)
+        indices_int32 = indices
+    else:
+        indices = numa_zeros(nnz, dtype=np.int64, num_threads=num_threads)
+        indices_int64 = indices
     data = numa_zeros(nnz, dtype=np.float32, num_threads=num_threads)
-    indices_view = indices
     data_view = data
 
     # Second pass: populate the SNN graph. If `QC_column` was specified, map
@@ -385,7 +414,7 @@ def snn(const unsigned[:, ::1] neighbors,
                 # total number of unique cells in `i` and `k`'s neighbor lists
                 # (which is twice the number of total neighbors, minus the
                 # number of shared neighbors).
-                count = indptr[i]
+                count = indptr_int32[i] if int32_indices else indptr_int64[i]
                 l = 0
                 size = shared_neighbors.size()
                 while l < size:
@@ -396,7 +425,10 @@ def snn(const unsigned[:, ::1] neighbors,
                         num_shared += 1
                         l += 1
                     if num_shared >= min_shared_neighbors:
-                        indices_view[count] = k
+                        if int32_indices:
+                            indices_int32[count] = k
+                        else:
+                            indices_int64[count] = k
                         data_view[count] = <float> num_shared / (
                             twice_num_neighbors_plus_one - num_shared)
                         count += 1
@@ -431,7 +463,8 @@ def snn(const unsigned[:, ::1] neighbors,
                             size = size + 1
                     sort(shared_neighbors_pointer,
                          shared_neighbors_pointer + size)
-                    count = indptr[i]
+                    count = (indptr_int32[i] if int32_indices
+                             else indptr_int64[i])
                     l = 0
                     while l < size:
                         k = shared_neighbors_pointer[l]
@@ -442,7 +475,10 @@ def snn(const unsigned[:, ::1] neighbors,
                             num_shared = num_shared + 1
                             l = l + 1
                         if num_shared >= min_shared_neighbors:
-                            indices_view[count] = k
+                            if int32_indices:
+                                indices_int32[count] = k
+                            else:
+                                indices_int64[count] = k
                             data_view[count] = <float> num_shared / (
                                 twice_num_neighbors_plus_one - num_shared)
                             count = count + 1
@@ -465,7 +501,10 @@ def snn(const unsigned[:, ::1] neighbors,
                             continue
                         shared_neighbors.push_back(k)
                 sort(shared_neighbors.begin(), shared_neighbors.end())
-                count = indptr[QCed_to_full_map[i]]
+                if int32_indices:
+                    count = indptr_int32[QCed_to_full_map[i]]
+                else:
+                    count = indptr_int64[QCed_to_full_map[i]]
                 l = 0
                 size = shared_neighbors.size()
                 while l < size:
@@ -476,7 +515,10 @@ def snn(const unsigned[:, ::1] neighbors,
                         num_shared += 1
                         l += 1
                     if num_shared >= min_shared_neighbors:
-                        indices_view[count] = QCed_to_full_map[k]
+                        if int32_indices:
+                            indices_int32[count] = QCed_to_full_map[k]
+                        else:
+                            indices_int64[count] = QCed_to_full_map[k]
                         data_view[count] = <float> num_shared / (
                             twice_num_neighbors_plus_one - num_shared)
                         count += 1
@@ -508,7 +550,10 @@ def snn(const unsigned[:, ::1] neighbors,
                             size = size + 1
                     sort(shared_neighbors_pointer,
                          shared_neighbors_pointer + size)
-                    count = indptr[QCed_to_full_map[i]]
+                    if int32_indices:
+                        count = indptr_int32[QCed_to_full_map[i]]
+                    else:
+                        count = indptr_int64[QCed_to_full_map[i]]
                     l = 0
                     while l < size:
                         k = shared_neighbors_pointer[l]
@@ -519,9 +564,12 @@ def snn(const unsigned[:, ::1] neighbors,
                             num_shared = num_shared + 1
                             l = l + 1
                         if num_shared >= min_shared_neighbors:
-                            indices_view[count] = QCed_to_full_map[k]
+                            if int32_indices:
+                                indices_int32[count] = QCed_to_full_map[k]
+                            else:
+                                indices_int64[count] = QCed_to_full_map[k]
                             data_view[count] = <float> num_shared / (
                                 twice_num_neighbors_plus_one - num_shared)
                             count = count + 1
 
-    return indices, data
+    return data, indices, indptr

@@ -1,7 +1,8 @@
 from libc.limits cimport UINT_MAX
 from libc.math cimport M_PI
+from libcpp.vector cimport vector
 from scipy.linalg.cython_blas cimport sgemm as sgemm_, sgemv as sgemv_
-from .types cimport signed_integer
+from .types cimport signed_integer, unsigned_long_long_
 
 
 # Cython's `libcpp.cmath` and `libcpp.algorithm` declare every function
@@ -58,11 +59,22 @@ cdef extern from "<algorithm>" namespace "std" nogil:
 
 cdef extern from * nogil:
     """
+    #define atomic_add(x, y) _Pragma("omp atomic") x += y
     #define atomic_and(x, y) _Pragma("omp atomic") x &= y
     #define atomic_or(x, y) _Pragma("omp atomic") x |= y
+    #define atomic_read(v, x) _Pragma("omp atomic read") v = x
+    #define atomic_write(x, y) _Pragma("omp atomic write") x = y
+    #define atomic_subtract(v, x, y) _Pragma("omp atomic capture") v = x -= y
+    #define MEMORY_FENCE() _Pragma("omp flush")
     """
+    void atomic_add(unsigned &x, unsigned y)
+    void atomic_add(long long &x, long long y)
     void atomic_and(bint &x, bint y)
     void atomic_or(bint &x, bint y)
+    void atomic_read(unsigned long long &v, unsigned long long &x)
+    void atomic_write(unsigned long long &x, unsigned long long y)
+    void atomic_subtract(unsigned &v, unsigned &x, unsigned y)
+    void MEMORY_FENCE()
 
 
 cdef extern from * nogil:
@@ -76,9 +88,71 @@ cdef extern from * nogil:
     void PREFETCH(const void *addr)
 
 
+cdef extern from * nogil:
+    """
+    #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || \\
+        defined(_M_IX86)
+    #include <immintrin.h>
+    #define CPU_PAUSE() _mm_pause()
+    #elif defined(_MSC_VER) && defined(_M_ARM64)
+    #include <intrin.h>
+    #define CPU_PAUSE() __yield()
+    #elif defined(__aarch64__)
+    #define CPU_PAUSE() __asm__ __volatile__("yield")
+    #else
+    #define CPU_PAUSE()
+    #endif
+    """
+    # Hint to the CPU that we're in a spin-wait loop
+    void CPU_PAUSE()
+
+
+cdef extern from "<thread>" nogil:
+    void thread_yield "std::this_thread::yield" () noexcept
+
+
+# Per-thread state stored in a vector (e.g. per-thread lists and counters) is
+# spaced `THREAD_STRIDE` elements apart, so that different threads' state never
+# shares a cache line
+cdef enum:
+    THREAD_STRIDE = 8
+
+
 cdef class SigintChecker:
     cdef bint active
     cdef bint interrupted(self) noexcept nogil
+
+
+cdef inline void barrier(vector[unsigned_long_long_]& flags,
+                         const unsigned num_threads,
+                         const unsigned thread_index,
+                         unsigned long long& epoch) noexcept nogil:
+    # Wait until all `num_threads` threads have called `barrier()` as many
+    # times as this one; `epoch` counts each thread's calls. In round `r`, each
+    # thread sets its flag for the thread `2^r` after it and waits for its own
+    # flag to be set. Each flag has one writer and its own cache line, which
+    # makes this much faster than OpenMP's barrier with hundreds of threads.
+    cdef unsigned round_offset = 0, distance = 1, spins = 0
+    cdef unsigned long long flag = 0
+    epoch += 1
+    while distance < num_threads:
+        MEMORY_FENCE()
+        atomic_write(flags[(round_offset + (thread_index + distance) %
+                            num_threads) * THREAD_STRIDE], epoch)
+        # Spin, but yield occasionally in case there are more threads than
+        # cores
+        while True:
+            atomic_read(flag, flags[(round_offset + thread_index) *
+                                    THREAD_STRIDE])
+            if flag >= epoch:
+                break
+            CPU_PAUSE()
+            spins += 1
+            if spins % 1024 == 0:
+                thread_yield()
+        MEMORY_FENCE()
+        round_offset += num_threads
+        distance <<= 1
 
 
 cdef inline (unsigned, unsigned) get_thread_offset(

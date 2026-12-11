@@ -320,7 +320,7 @@ If you subset your data after computing neighbors (e.g. via {meth}`~brisc.Single
 
 ## Clustering
 
-{meth}`~brisc.SingleCell.cluster` runs Leiden clustering on the SNN graph. The `resolution` parameter controls granularity — higher values produce more clusters. You can pass multiple resolutions to evaluate them in parallel:
+{meth}`~brisc.SingleCell.cluster` runs Leiden clustering on the SNN graph. The `resolution` parameter controls granularity — higher values produce more clusters. You can pass multiple resolutions to evaluate them one after the other in a single call:
 
 ```python
 sc = sc.cluster(resolution=[0.25, 0.5, 1.0, 1.5, 2.0])

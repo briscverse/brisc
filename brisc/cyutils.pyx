@@ -18,14 +18,15 @@ from .types cimport bit_width, castable, count_type, floating, \
 
 
 cdef extern from "<omp.h>" nogil:
+    int omp_get_dynamic() noexcept
     int omp_get_thread_limit() noexcept
 
 
-cdef extern from "Python.h":
-    ctypedef void (*PyOS_sighandler_t)(int) noexcept nogil
-    PyOS_sighandler_t PyOS_getsig(int) nogil
-    PyOS_sighandler_t PyOS_setsig(int, PyOS_sighandler_t) nogil
-    unsigned long PyThread_get_thread_ident() nogil
+cdef extern from "Python.h" nogil:
+    ctypedef void (*PyOS_sighandler_t)(int) noexcept
+    PyOS_sighandler_t PyOS_getsig(int)
+    PyOS_sighandler_t PyOS_setsig(int, PyOS_sighandler_t)
+    unsigned long PyThread_get_thread_ident()
 
 
 # State for `SigintChecker`, shared by all instances
@@ -651,6 +652,10 @@ def get_count_at_least_threshold_csr(const unsigned_numeric[::1] data,
                                    <unsigned long long> indptr[i + 1]):
                         unsigned_count = unsigned_count + data[j]
                     output[i] = unsigned_count >= threshold
+
+
+def get_omp_dynamic():
+    return omp_get_dynamic()
 
 
 def get_omp_thread_limit():
