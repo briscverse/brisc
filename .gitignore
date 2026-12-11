@@ -19,3 +19,6 @@ brisc/_sve/
 # Miscellaneous
 *.txt
 !.git_archival.txt
+*.md
+!/README.md
+!/docs/**/*.md
