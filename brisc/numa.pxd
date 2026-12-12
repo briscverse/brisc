@@ -3,26 +3,28 @@ from libcpp.vector cimport vector
 
 # NUMA-aware allocation of zeroed memory, underlying `numa_zeros()` in
 # utils.py and `numa_vector` below. Large allocations get fresh pages from
-# `mmap()` on Linux, bypassing glibc's malloc arena so that NUMA first-touch
-# placement is guaranteed, with Transparent Huge Pages (THP) requested where
-# they won't cause NUMA skew. Smaller allocations, and all allocations on other
-# platforms, use `calloc()`. Either way, the memory is zero-initialized.
+# `mmap()` on Linux, bypassing glibc's malloc arena so that each thread gets
+# memory on its own NUMA node on first touch, with huge pages used where they
+# won't cause NUMA imbalance or OS defragmentation stalls. Smaller allocations,
+# and all allocations on other platforms, use `calloc()`. Either way, the
+# memory is zero-initialized.
 #
 # `num_threads` is the number of threads that will first touch the memory
 # (i.e. write to it before anything else does), each touching a contiguous
 # chunk. When it is 1, or there is only one NUMA node, the memory cannot be
-# split across NUMA nodes, so it always gets huge pages. Otherwise, we bind
-# the mapping to `MPOL_LOCAL` so Linux AutoNUMA won't scan or migrate pages
-# away from their first-touch nodes, and use huge pages only if each NUMA
-# node's share is at least 8 huge pages (16 MB on x86): below that, the huge
-# page straddling each boundary between NUMA nodes is a large fraction of a
-# node's share and is placed entirely on one node, risking NUMA skew.
+# split across NUMA nodes, so it is eligible for huge pages. Otherwise, we
+# bind the mapping to `MPOL_LOCAL` so Linux AutoNUMA won't migrate pages away
+# from their first-touch nodes, and use huge pages only if each NUMA node's
+# share is at least 8 huge pages (16 MB on x86): below that, the huge page
+# straddling each boundary between NUMA nodes is a large fraction of a node's
+# share and is placed entirely on one node, risking NUMA imbalance.
 #
 # System information is read once (per extension module, since each module
 # compiles its own copy of this code) on the first allocation.
 
 cdef extern from * nogil:
     """
+    #include <cstdint>
     #include <cstdio>
     #include <cstdlib>
     #include <cstring>
@@ -38,22 +40,25 @@ cdef extern from * nogil:
     // Allocations of at least this many bytes use `mmap()`
     constexpr size_t NUMA_MMAP_MIN_BYTES = 1ULL << 20;
 
-    // Linux `mbind()` policy for first-touch allocation without AutoNUMA
+    // Linux `mbind()` policy: place each page on the node that first writes it
     constexpr int NUMA_MPOL_LOCAL = 4;
 
-    // Memory first touched by multiple threads on a multi-NUMA-node system
-    // only gets huge pages if each NUMA node's share is at least this many
-    // huge pages
+    // Multi-threaded allocations split across NUMA nodes only use huge pages
+    // if each node's share is at least this many huge pages
     constexpr size_t NUMA_MIN_HUGE_PAGES_PER_NODE = 8;
 
     struct numa_system_info {
-        size_t huge_page_size = 2ULL << 20;  // fallback if sysfs is unreadable
-        bool advise_hugepage = false;
+        size_t huge_page_size = 2ULL << 20;  // fallback if unreadable
+        unsigned huge_page_order = 9;        // log2(huge page / normal page)
+        bool thp_always = false;             // OS uses huge pages by default
+        bool thp_madvise = false;            // OS uses huge pages on request
+        bool defrag_can_pause = false;       // huge-page fault can pause to defrag
         unsigned num_numa_nodes = 1;
+        uint64_t usable_node_mask = 1;       // bitmask of usable NUMA nodes (< 64)
     };
 
-    // Read a sysfs file (at most `size - 1` bytes) into `buffer`; return
-    // false if the file can't be read
+    // Read a small system file (at most `size - 1` bytes) into `buffer`;
+    // return false if it can't be read
     inline bool numa_read_file(const char* path, char* buffer, size_t size) {
         FILE* file = std::fopen(path, "r");
         if (!file) return false;
@@ -63,7 +68,7 @@ cdef extern from * nogil:
         return length > 0;
     }
 
-    // Call `f(i)` for each number in a sysfs list like "0-47,96-143"
+    // Call `f(i)` for each number in a range list like "0-47,96-143"
     template<class F>
     inline void numa_for_each_in_list(const char* list, F f) {
         char* end;
@@ -82,36 +87,57 @@ cdef extern from * nogil:
         char buffer[4096];
 
         // Huge page size: 2 MB on x86, but e.g. 512 MB on ARM with 64 KB
-        // base pages
+        // normal pages. Also record how many doublings of a normal page make
+        // one huge page (needed to read /proc/buddyinfo below).
         if (numa_read_file(
                 "/sys/kernel/mm/transparent_hugepage/hpage_pmd_size",
                 buffer, sizeof(buffer))) {
             unsigned long long size = std::strtoull(buffer, nullptr, 10);
             if (size > 0) info.huge_page_size = size;
         }
+        long base_page_size = sysconf(_SC_PAGESIZE);
+        if (base_page_size > 0) {
+            unsigned order = 0;
+            for (size_t s = static_cast<size_t>(base_page_size);
+                 s < info.huge_page_size; s <<= 1)
+                ++order;
+            info.huge_page_order = order;
+        }
 
-        // Request huge pages only when THP is in "madvise" mode (in "always"
-        // mode the kernel uses them anyway, and in "never" mode it never
-        // does), and only when the kernel won't compact memory synchronously
-        // to satisfy the request (~10x slowdowns on fragmented nodes). The
-        // selected option in each file is in brackets, e.g. "[madvise]".
-        info.advise_hugepage =
-            numa_read_file("/sys/kernel/mm/transparent_hugepage/enabled",
-                           buffer, sizeof(buffer)) &&
-            std::strstr(buffer, "[madvise]") &&
-            numa_read_file("/sys/kernel/mm/transparent_hugepage/defrag",
-                           buffer, sizeof(buffer)) &&
-            (std::strstr(buffer, "[defer]") || std::strstr(buffer, "[never]"));
+        // Read Linux's Transparent Huge Page (THP) settings. Each file lists
+        // options with the active one in brackets, e.g. "[madvise]":
+        // - `enabled`: "always" (OS uses huge pages automatically), "madvise"
+        //   (only when we opt in), or "never".
+        // - `defrag`: what happens when no free huge page is ready. Under
+        //   "defer" or "never", the OS immediately falls back to normal pages.
+        //   Under the other modes ("always", "madvise", "defer+madvise"), a
+        //   huge-page allocation can pause the thread to defragment RAM
+        //   (causing ~10x slowdowns on busy machines), so we check for free
+        //   huge pages first.
+        if (numa_read_file("/sys/kernel/mm/transparent_hugepage/enabled",
+                           buffer, sizeof(buffer))) {
+            info.thp_always = std::strstr(buffer, "[always]") != nullptr;
+            info.thp_madvise = std::strstr(buffer, "[madvise]") != nullptr;
+            if ((info.thp_always || info.thp_madvise) &&
+                numa_read_file("/sys/kernel/mm/transparent_hugepage/defrag",
+                               buffer, sizeof(buffer))) {
+                info.defrag_can_pause = info.thp_madvise
+                    ? !std::strstr(buffer, "[defer]") &&
+                      !std::strstr(buffer, "[never]")
+                    : std::strstr(buffer, "[always]") != nullptr;
+            }
+        }
 
         // Count the NUMA nodes containing at least one CPU this process may
         // run on, which excludes memory-only nodes (e.g. HBM or CXL memory)
         // and nodes outside the process's cpuset (e.g. under Slurm)
         cpu_set_t cpus;
         char cpu_list[4096];
+        unsigned num_nodes = 0;
+        uint64_t node_mask = 0;
         if (sched_getaffinity(0, sizeof(cpus), &cpus) == 0 &&
                 numa_read_file("/sys/devices/system/node/has_cpu", buffer,
                                sizeof(buffer))) {
-            unsigned num_nodes = 0;
             numa_for_each_in_list(buffer, [&](long node) {
                 char path[64];
                 std::snprintf(path, sizeof(path),
@@ -122,9 +148,16 @@ cdef extern from * nogil:
                     numa_for_each_in_list(cpu_list, [&](long cpu) {
                         usable |= cpu < CPU_SETSIZE && CPU_ISSET(cpu, &cpus);
                     });
-                num_nodes += usable;
+                if (usable) {
+                    if (node >= 0 && node < 64)
+                        node_mask |= 1ULL << node;
+                    num_nodes += 1;
+                }
             });
-            if (num_nodes > 0) info.num_numa_nodes = num_nodes;
+        }
+        if (num_nodes > 0) {
+            info.num_numa_nodes = num_nodes;
+            info.usable_node_mask = node_mask;
         }
         return info;
     }
@@ -132,6 +165,52 @@ cdef extern from * nogil:
     inline const numa_system_info& numa_get_system_info() {
         static const numa_system_info info = numa_read_system_info();
         return info;
+    }
+
+    // Check /proc/buddyinfo to see if every usable NUMA node already has at
+    // least 2x `needed_pages` ready-to-use huge pages in RAM (the 2x margin
+    // accounts for other threads or processes grabbing memory before we touch
+    // ours). Each line in /proc/buddyinfo lists counts of free contiguous
+    // blocks of 2^0, 2^1, 2^2, ... normal pages, so blocks at index
+    // `order >= huge_page_order` can satisfy huge-page allocations without
+    // pausing to defragment RAM. Returns false if /proc/buddyinfo can't be
+    // read.
+    inline bool numa_has_free_hugepages(const numa_system_info& info,
+                                        size_t needed_pages) {
+        if (info.usable_node_mask == 0) return false;
+        FILE* file = std::fopen("/proc/buddyinfo", "r");
+        if (!file) return false;
+
+        size_t free_pages[64] = {};
+        char line[512];
+        while (std::fgets(line, sizeof(line), file)) {
+            long node = -1;
+            int offset = 0;
+            if (std::sscanf(line, "Node %ld, zone %*s %n",
+                            &node, &offset) != 1 || offset <= 0 ||
+                    node < 0 || node >= 64 ||
+                    !(info.usable_node_mask & (1ULL << node)))
+                continue;
+
+            const char* p = line + offset;
+            char* end = nullptr;
+            for (unsigned order = 0; ; ++order) {
+                unsigned long long count = std::strtoull(p, &end, 10);
+                if (end == p) break;
+                if (order >= info.huge_page_order)
+                    free_pages[node] += static_cast<size_t>(count) <<
+                        (order - info.huge_page_order);
+                p = end;
+            }
+        }
+        std::fclose(file);
+
+        for (unsigned n = 0; n < 64; ++n) {
+            if ((info.usable_node_mask & (1ULL << n)) &&
+                    free_pages[n] / 2 < needed_pages)
+                return false;
+        }
+        return true;
     }
 
     // Round the length of large mappings up to a multiple of the huge page
@@ -161,16 +240,18 @@ cdef extern from * nogil:
                                nullptr, 0UL, 0U);
             #endif
             if (num_bytes >= info.huge_page_size) {
-                bool huge = info.num_numa_nodes == 1 || num_threads <= 1;
-                if (!huge) {
-                    unsigned num_nodes = num_threads < info.num_numa_nodes ?
-                        num_threads : info.num_numa_nodes;
-                    huge = num_bytes / num_nodes >=
-                        NUMA_MIN_HUGE_PAGES_PER_NODE * info.huge_page_size;
-                }
-                if (!huge)
+                unsigned active_nodes = num_threads < info.num_numa_nodes
+                    ? num_threads : info.num_numa_nodes;
+                if (active_nodes == 0) active_nodes = 1;
+                size_t pages_per_node =
+                    length / info.huge_page_size / active_nodes;
+                bool huge = active_nodes == 1 ||
+                    pages_per_node >= NUMA_MIN_HUGE_PAGES_PER_NODE;
+                if (huge && info.defrag_can_pause)
+                    huge = numa_has_free_hugepages(info, pages_per_node);
+                if (!huge && info.thp_always)
                     madvise(pointer, length, MADV_NOHUGEPAGE);
-                else if (info.advise_hugepage)
+                else if (huge && info.thp_madvise)
                     madvise(pointer, length, MADV_HUGEPAGE);
             }
             return pointer;
