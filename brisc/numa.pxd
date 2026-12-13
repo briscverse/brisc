@@ -2,7 +2,7 @@ from libcpp.vector cimport vector
 
 
 # NUMA-aware allocation of zeroed memory, underlying `numa_zeros()` in
-# utils.py and `numa_vector` below. Large allocations get fresh pages from
+# cyutils.pyx and `numa_vector` below. Large allocations get fresh pages from
 # `mmap()` on Linux, bypassing glibc's malloc arena so that each thread gets
 # memory on its own NUMA node on first touch, with huge pages used where they
 # won't cause NUMA imbalance or OS defragmentation stalls. Smaller allocations,
@@ -19,12 +19,15 @@ from libcpp.vector cimport vector
 # straddling each boundary between NUMA nodes is a large fraction of a node's
 # share and is placed entirely on one node, risking NUMA imbalance.
 #
+# If `socket >= 0`, the mapping is instead interleaved across the NUMA nodes of
+# that physical CPU socket (`MPOL_INTERLEAVE`), so read-only data can be
+# replicated once per socket regardless of which threads copy into it.
+#
 # System information is read once (per extension module, since each module
 # compiles its own copy of this code) on the first allocation.
 
 cdef extern from * nogil:
     """
-    #include <cstdint>
     #include <cstdio>
     #include <cstdlib>
     #include <cstring>
@@ -40,7 +43,9 @@ cdef extern from * nogil:
     // Allocations of at least this many bytes use `mmap()`
     constexpr size_t NUMA_MMAP_MIN_BYTES = 1ULL << 20;
 
-    // Linux `mbind()` policy: place each page on the node that first writes it
+    // Linux `mbind()` policies: interleave across a node mask, or place each
+    // page on the node that first writes it
+    constexpr int NUMA_MPOL_INTERLEAVE = 3;
     constexpr int NUMA_MPOL_LOCAL = 4;
 
     // Multi-threaded allocations split across NUMA nodes only use huge pages
@@ -48,13 +53,16 @@ cdef extern from * nogil:
     constexpr size_t NUMA_MIN_HUGE_PAGES_PER_NODE = 8;
 
     struct numa_system_info {
-        size_t huge_page_size = 2ULL << 20;  // fallback if unreadable
-        unsigned huge_page_order = 9;        // log2(huge page / normal page)
-        bool thp_always = false;             // OS uses huge pages by default
-        bool thp_madvise = false;            // OS uses huge pages on request
-        bool defrag_can_pause = false;       // huge-page fault can pause to defrag
+        size_t huge_page_size = 2ULL << 20;      // fallback if unreadable
+        unsigned huge_page_order = 9;            // log2(huge page / normal page)
+        bool thp_always = false;                 // OS uses huge pages by default
+        bool thp_madvise = false;                // OS uses huge pages on request
+        bool defrag_can_pause = false;           // huge-page fault can pause to defrag
         unsigned num_numa_nodes = 1;
-        uint64_t usable_node_mask = 1;       // bitmask of usable NUMA nodes (< 64)
+        unsigned long long usable_node_mask = 1; // bitmask of usable NUMA nodes (< 64)
+        unsigned num_sockets = 1;
+        unsigned char node_to_socket[64] = {};   // compact socket index per NUMA node
+        unsigned long long socket_node_masks[64] = {};  // NUMA nodes on each socket
     };
 
     // Read a small system file (at most `size - 1` bytes) into `buffer`;
@@ -128,29 +136,54 @@ cdef extern from * nogil:
             }
         }
 
-        // Count the NUMA nodes containing at least one CPU this process may
-        // run on, which excludes memory-only nodes (e.g. HBM or CXL memory)
-        // and nodes outside the process's cpuset (e.g. under Slurm)
+        // Count the NUMA nodes (and distinct physical CPU sockets) containing
+        // at least one CPU this process may run on, which excludes memory-only
+        // nodes (e.g. HBM or CXL memory) and nodes outside the process's
+        // cpuset (e.g. under Slurm)
         cpu_set_t cpus;
         char cpu_list[4096];
         unsigned num_nodes = 0;
-        uint64_t node_mask = 0;
+        unsigned long long node_mask = 0;
+        long socket_ids[64];
+        unsigned num_sockets = 0;
         if (sched_getaffinity(0, sizeof(cpus), &cpus) == 0 &&
                 numa_read_file("/sys/devices/system/node/has_cpu", buffer,
                                sizeof(buffer))) {
             numa_for_each_in_list(buffer, [&](long node) {
-                char path[64];
+                char path[96];
                 std::snprintf(path, sizeof(path),
                               "/sys/devices/system/node/node%ld/cpulist",
                               node);
-                bool usable = false;
+                long first_cpu = -1;
                 if (numa_read_file(path, cpu_list, sizeof(cpu_list)))
                     numa_for_each_in_list(cpu_list, [&](long cpu) {
-                        usable |= cpu < CPU_SETSIZE && CPU_ISSET(cpu, &cpus);
+                        if (cpu < CPU_SETSIZE && CPU_ISSET(cpu, &cpus) &&
+                                first_cpu < 0)
+                            first_cpu = cpu;
                     });
-                if (usable) {
-                    if (node >= 0 && node < 64)
+                if (first_cpu >= 0) {
+                    if (node >= 0 && node < 64) {
                         node_mask |= 1ULL << node;
+                        std::snprintf(
+                            path, sizeof(path),
+                            "/sys/devices/system/cpu/cpu%ld/topology/"
+                            "physical_package_id", first_cpu);
+                        char pkg_buf[32];
+                        long pkg = 0;
+                        if (numa_read_file(path, pkg_buf, sizeof(pkg_buf)))
+                            pkg = std::strtol(pkg_buf, nullptr, 10);
+                        unsigned socket = 0;
+                        while (socket < num_sockets &&
+                               socket_ids[socket] != pkg)
+                            ++socket;
+                        if (socket == num_sockets && num_sockets < 64)
+                            socket_ids[num_sockets++] = pkg;
+                        if (socket < 64) {
+                            info.node_to_socket[node] =
+                                static_cast<unsigned char>(socket);
+                            info.socket_node_masks[socket] |= 1ULL << node;
+                        }
+                    }
                     num_nodes += 1;
                 }
             });
@@ -159,6 +192,10 @@ cdef extern from * nogil:
             info.num_numa_nodes = num_nodes;
             info.usable_node_mask = node_mask;
         }
+        if (num_sockets > 0)
+            info.num_sockets = num_sockets;
+        else
+            info.socket_node_masks[0] = info.usable_node_mask;
         return info;
     }
 
@@ -226,7 +263,30 @@ cdef extern from * nogil:
     }
     #endif
 
-    inline void* numa_allocate(size_t num_bytes, unsigned num_threads) {
+    // Number of physical CPU sockets usable by this process (1 on single-
+    // socket machines and non-Linux platforms)
+    inline unsigned numa_num_sockets() noexcept {
+    #ifdef __linux__
+        return numa_get_system_info().num_sockets;
+    #else
+        return 1;
+    #endif
+    }
+
+    // Compact socket index (0 .. numa_num_sockets() - 1) of the calling thread
+    inline unsigned numa_current_socket() noexcept {
+    #if defined(__linux__) && defined(SYS_getcpu)
+        const numa_system_info& info = numa_get_system_info();
+        if (info.num_sockets <= 1) return 0;
+        unsigned cpu = 0, node = 0;
+        if (syscall(SYS_getcpu, &cpu, &node, nullptr) == 0 && node < 64)
+            return info.node_to_socket[node];
+    #endif
+        return 0;
+    }
+
+    inline void* numa_allocate(size_t num_bytes, unsigned num_threads,
+                               int socket = -1) {
     #ifdef __linux__
         if (num_bytes >= NUMA_MMAP_MIN_BYTES) {
             const numa_system_info& info = numa_get_system_info();
@@ -235,14 +295,24 @@ cdef extern from * nogil:
                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (pointer == MAP_FAILED) throw std::bad_alloc();
             #ifdef SYS_mbind
-            if (info.num_numa_nodes > 1 && num_threads > 1)
+            if (socket >= 0 &&
+                    static_cast<unsigned>(socket) < info.num_sockets &&
+                    info.socket_node_masks[socket] != 0) {
+                unsigned long mask = static_cast<unsigned long>(
+                    info.socket_node_masks[socket]);
+                (void) syscall(SYS_mbind, pointer, length,
+                               NUMA_MPOL_INTERLEAVE, &mask,
+                               sizeof(mask) * 8 + 1, 0U);
+            } else if (info.num_numa_nodes > 1 && num_threads > 1) {
                 (void) syscall(SYS_mbind, pointer, length, NUMA_MPOL_LOCAL,
                                nullptr, 0UL, 0U);
+            }
             #endif
             if (num_bytes >= info.huge_page_size) {
-                unsigned active_nodes = num_threads < info.num_numa_nodes
-                    ? num_threads : info.num_numa_nodes;
-                if (active_nodes == 0) active_nodes = 1;
+                unsigned active_nodes =
+                    (socket >= 0 || num_threads <= 1) ? 1u
+                    : (num_threads < info.num_numa_nodes
+                       ? num_threads : info.num_numa_nodes);
                 size_t pages_per_node =
                     length / info.huge_page_size / active_nodes;
                 bool huge = active_nodes == 1 ||
@@ -258,6 +328,7 @@ cdef extern from * nogil:
         }
     #endif
         (void) num_threads;
+        (void) socket;
         void* pointer = std::calloc(num_bytes > 0 ? num_bytes : 1, 1);
         if (!pointer) throw std::bad_alloc();
         return pointer;
@@ -274,6 +345,8 @@ cdef extern from * nogil:
         std::free(pointer);
     }
     """
+    unsigned numa_num_sockets() noexcept
+    unsigned numa_current_socket() noexcept
     void* numa_allocate(size_t num_bytes, unsigned num_threads) except +
     void numa_free(void* pointer, size_t num_bytes) noexcept
 
@@ -286,8 +359,8 @@ cdef extern from * nogil:
 # - `numa_vector`: gets its memory from `numa_allocate()`, so new elements are
 #   already zero. Use it for large arrays resized at most a few times. Its
 #   constructor takes the number of threads that will first touch its memory
-#   (default 1; see `numa_allocate()`), e.g.
-#   `buffer = numa_vector[float](num_threads)`.
+#   (default 1; see `numa_allocate()`) and an optional CPU socket index to bind
+#   the memory to, e.g. `buffer = numa_vector[float](num_threads)`.
 
 cdef extern from * nogil:
     """
@@ -335,23 +408,26 @@ cdef extern from * nogil:
         using value_type = T;
 
         // On assignment and swap, adopt the other vector's allocator (and
-        // thus its `num_threads`), so that e.g.
+        // thus its `num_threads` and `socket`), so that e.g.
         // `buffer = numa_vector[float](num_threads)` works
         using propagate_on_container_copy_assignment = std::true_type;
         using propagate_on_container_move_assignment = std::true_type;
         using propagate_on_container_swap = std::true_type;
 
         unsigned num_threads = 1;
+        int socket = -1;
 
         numa_allocator() noexcept = default;
-        explicit numa_allocator(unsigned num_threads) noexcept
-            : num_threads(num_threads) {}
+        explicit numa_allocator(unsigned num_threads,
+                                int socket = -1) noexcept
+            : num_threads(num_threads), socket(socket) {}
         template<class U>
         numa_allocator(const numa_allocator<U>& other) noexcept
-            : num_threads(other.num_threads) {}
+            : num_threads(other.num_threads), socket(other.socket) {}
 
         T* allocate(size_t n) {
-            return static_cast<T*>(numa_allocate(n * sizeof(T), num_threads));
+            return static_cast<T*>(
+                numa_allocate(n * sizeof(T), num_threads, socket));
         }
         void deallocate(T* p, size_t n) noexcept {
             numa_free(p, n * sizeof(T));
@@ -373,18 +449,57 @@ cdef extern from * nogil:
     template<class T>
     using numa_noinit_allocator = noinit_adaptor<numa_allocator<T>>;
 
+    // Leave new elements uninitialized, and expose `noexcept` allocation
+    // helpers so Cython can grow vectors inside `nogil` `parallel` blocks
+    // (where `except +` calls are disallowed)
     template<class T>
-    using uninitialized_vector = std::vector<T, noinit_allocator<T>>;
+    struct uninitialized_vector : std::vector<T, noinit_allocator<T>> {
+        using std::vector<T, noinit_allocator<T>>::vector;
+
+        bool try_reserve(size_t n) noexcept {
+            try {
+                this->reserve(n);
+                return true;
+            } catch (...) {
+                return false;
+            }
+        }
+        bool try_resize(size_t n) noexcept {
+            try {
+                this->resize(n);
+                return true;
+            } catch (...) {
+                return false;
+            }
+        }
+    };
 
     // Skip zero-initialization, since `numa_allocate()` zeroes memory itself.
     // Make `clear()` free the memory, so a later `resize()` gets freshly
     // zeroed memory from `numa_allocate()` instead of reusing old elements.
     template<class T>
     struct numa_vector : std::vector<T, numa_noinit_allocator<T>> {
-        explicit numa_vector(unsigned num_threads = 1)
-            : numa_vector::vector(numa_noinit_allocator<T>(num_threads)) {}
+        explicit numa_vector(unsigned num_threads = 1, int socket = -1)
+            : numa_vector::vector(
+                  numa_noinit_allocator<T>(num_threads, socket)) {}
         void clear() noexcept {
             typename numa_vector::vector(this->get_allocator()).swap(*this);
+        }
+        bool try_reserve(size_t n) noexcept {
+            try {
+                this->reserve(n);
+                return true;
+            } catch (...) {
+                return false;
+            }
+        }
+        bool try_resize(size_t n) noexcept {
+            try {
+                this->resize(n);
+                return true;
+            } catch (...) {
+                return false;
+            }
         }
     };
     """
@@ -401,8 +516,15 @@ cdef extern from * nogil:
         uninitialized_vector(uninitialized_vector&) except +
         uninitialized_vector(size_t) except +
         uninitialized_vector(size_t, T&) except +
+        void clear() noexcept
+        void shrink_to_fit() noexcept
+        bint try_reserve(size_t) noexcept
+        bint try_resize(size_t) noexcept
 
     cdef cppclass numa_vector[T](vector[T, numa_noinit_allocator[T]]):
         numa_vector() except +
         numa_vector(unsigned num_threads) except +
+        numa_vector(unsigned num_threads, int socket) except +
         void clear() noexcept
+        bint try_reserve(size_t) noexcept
+        bint try_resize(size_t) noexcept

@@ -25,14 +25,14 @@ from .utils import array_equal, cast_to_Enum, check_bounds, check_dtype, \
     check_R_variable_name, check_seed, check_type, check_types, concatenate, \
     filter_columns, generate_palette, \
     get_count_at_least_threshold, getnnz, getnnz_at_least_threshold, \
-    ignore_sigint, import_cython, is_in, ix_symmetric, numa_zeros, \
-    parallel_subset_1d, parallel_subset_2d, plural, process_num_threads, \
+    ignore_sigint, import_cython, is_in, ix_symmetric, parallel_subset_1d, \
+    parallel_subset_2d, plural, process_num_threads, \
     read_parallel_multiprocessing, sparse_equal, sparse_major_stack, \
     sparse_minor_stack, to_tuple, to_tuple_checked, unsigned_view, \
     INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
 from .validated_dict import Obsm, Obsp, Uns, Varm, Varp
 import_cython({
-    'cyutils': ('cast', 'check_finite'),
+    'cyutils': ('cast', 'check_finite', 'numa_zeros'),
     'doublets': ('call_doublets', 'compute_cxds', 'compute_obs', 'compute_S',
                  'get_hvgs', 'get_simulated_doublets_max_nnz',
                  'simulate_doublets'),
@@ -13412,7 +13412,7 @@ class SingleCell:
                 raise ValueError(error_message)
 
         # Get the nearest-neighbor indices, and check that they are a 2D uint32
-        # NumPy array
+        # NumPy array and that there are at most 254 neighbors
         check_type(neighbors_key, 'neighbors_key', str, 'a string')
         if neighbors_key not in self._obsm:
             error_message = \
@@ -13430,6 +13430,11 @@ class SingleCell:
                 f'obsm[{neighbors_key!r}] must have uint32 data type, but '
                 f'has data type {str(neighbors.dtype)!r}')
             raise TypeError(error_message)
+        if neighbors.shape[1] >= 255:
+            error_message = (
+                f'obsm[{neighbors_key!r}] has {neighbors.shape[1]:,} '
+                f'neighbors, but must have at most 254')
+            raise ValueError(error_message)
 
         # Check that `min_shared_neighbors` is less than the number of
         # neighbors

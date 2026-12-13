@@ -95,27 +95,6 @@ cdef class SigintChecker:
         return self.active and sigint_received
 
 
-cdef class NumaBuffer:
-    """
-    Zeroed memory from `numa_allocate()`, exposed via the buffer protocol so
-    `numa_zeros()` in utils.py can wrap it in a NumPy array without copying.
-    The memory is freed when the last array referencing it is deleted.
-    """
-    cdef void* pointer
-    cdef size_t num_bytes
-
-    def __cinit__(self, const size_t num_bytes, const unsigned num_threads):
-        self.pointer = numa_allocate(num_bytes, num_threads)
-        self.num_bytes = num_bytes
-
-    def __dealloc__(self):
-        if self.pointer != NULL:
-            numa_free(self.pointer, self.num_bytes)
-
-    def __getbuffer__(self, Py_buffer* buffer, int flags):
-        PyBuffer_FillInfo(buffer, self, self.pointer, self.num_bytes, 0, flags)
-
-
 def bin_count(const unsigned_integer[::1] arr,
               unsigned[::1] counts,
               unsigned num_threads):
@@ -720,6 +699,57 @@ def has_all_zero_columns(const unsigned_numeric[:, ::1] X):
         else:
             return True
     return False
+
+
+cdef class NumaBuffer:
+    """
+    Zeroed memory from `numa_allocate()`, exposed via the buffer protocol so
+    `numa_zeros()` in utils.py can wrap it in a NumPy array without copying.
+    The memory is freed when the last array referencing it is deleted.
+    """
+    cdef void* pointer
+    cdef size_t num_bytes
+
+    def __cinit__(self, const size_t num_bytes, const unsigned num_threads):
+        self.pointer = numa_allocate(num_bytes, num_threads)
+        self.num_bytes = num_bytes
+
+    def __dealloc__(self):
+        if self.pointer != NULL:
+            numa_free(self.pointer, self.num_bytes)
+
+    def __getbuffer__(self, Py_buffer* buffer, int flags):
+        PyBuffer_FillInfo(buffer, self, self.pointer, self.num_bytes, 0, flags)
+
+
+def numa_zeros(shape: int | np.integer | tuple[int | np.integer, ...],
+               dtype: np.typing.DTypeLike = np.float64,
+               *,
+               num_threads: int | np.integer) -> np.ndarray:
+    """
+    Drop-in replacement for `np.zeros()` that allocates memory in a NUMA-aware
+    way, via `numa_allocate()` in cyutils.pxd.
+
+    On Linux, arrays of at least 1 MB get fresh, unmapped virtual memory via
+    `mmap()`, bypassing glibc's malloc arena to guarantee NUMA first-touch
+    placement. They also get Transparent Huge Pages (THP), unless
+    `num_threads > 1`, there are multiple NUMA nodes, and each thread's chunk
+    is under 16 MB; see cyutils.pxd for the rationale. Smaller arrays, and all
+    arrays on other platforms, are allocated with `calloc()`.
+
+    Args:
+        shape: the desired shape of the resulting array
+        dtype: the desired data-type for the array
+        num_threads: the number of threads that will first touch (write to)
+                     the array, each touching a contiguous chunk
+
+    Returns:
+        A zero-initialized NumPy array with the desired shape and data type.
+    """
+    dtype = np.dtype(dtype)
+    num_bytes = int(np.prod(shape)) * dtype.itemsize
+    return np.ndarray(shape, dtype=dtype,
+                      buffer=NumaBuffer(num_bytes, num_threads))
 
 
 def parallel_subset_1d_cython(const bit_width[::1] input_arr,

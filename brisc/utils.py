@@ -71,7 +71,7 @@ import_cython({'cyutils': (
     'bin_count', 'concatenate_dense', 'csr_hstack',
     'get_count_at_least_threshold_csr', 'get_omp_dynamic',
     'get_omp_thread_limit', 'getnnz_csr', 'getnnz_at_least_threshold_csr',
-    'greater_than_or_equal', 'NumaBuffer', 'parallel_subset_1d_cython',
+    'greater_than_or_equal', 'numa_zeros', 'parallel_subset_1d_cython',
     'parallel_subset_2d_cython', 'weighted_bin_count_float',
     'weighted_bin_count_uint')})
 
@@ -1042,36 +1042,6 @@ def ix_symmetric(indexer: np.ndarray) -> \
     if indexer.dtype == bool:
         indexer = np.flatnonzero(indexer)
     return indexer[:, None], indexer[None]
-
-
-def numa_zeros(shape: int | np.integer | tuple[int | np.integer, ...],
-               dtype: np.typing.DTypeLike = np.float64,
-               *,
-               num_threads: int | np.integer) -> np.ndarray:
-    """
-    Drop-in replacement for `np.zeros()` that allocates memory in a NUMA-aware
-    way, via `numa_allocate()` in cyutils.pxd.
-
-    On Linux, arrays of at least 1 MB get fresh, unmapped virtual memory via
-    `mmap()`, bypassing glibc's malloc arena to guarantee NUMA first-touch
-    placement. They also get Transparent Huge Pages (THP), unless
-    `num_threads > 1`, there are multiple NUMA nodes, and each thread's chunk
-    is under 16 MB; see cyutils.pxd for the rationale. Smaller arrays, and all
-    arrays on other platforms, are allocated with `calloc()`.
-
-    Args:
-        shape: the desired shape of the resulting array
-        dtype: the desired data-type for the array
-        num_threads: the number of threads that will first touch (write to)
-                     the array, each touching a contiguous chunk
-
-    Returns:
-        A zero-initialized NumPy array with the desired shape and data type.
-    """
-    dtype = np.dtype(dtype)
-    num_bytes = int(np.prod(shape)) * dtype.itemsize
-    return np.ndarray(shape, dtype=dtype,
-                      buffer=NumaBuffer(num_bytes, num_threads))
 
 
 def parallel_subset_1d(array: np.ndarray[np.dtype[np.integer | np.floating]],
