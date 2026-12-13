@@ -136,29 +136,29 @@ if windows:
     # MSVC sets VSCMD_ARG_TGT_ARCH during cross-compilation (e.g. to `'arm64'`)
     win_target = os.environ.get('VSCMD_ARG_TGT_ARCH', machine).lower()
     if win_target in ['x86_64', 'amd64', 'x64']:  # 'x64' is for conda
-        variants = [('x86_64_v2', ''),
-                    ('x86_64_v3', '/arch:AVX2'),
-                    ('x86_64_v4', '/arch:AVX512')]
+        variants = [('x86_64_v2', ()),
+                    ('x86_64_v3', ('/arch:AVX2',)),
+                    ('x86_64_v4', ('/arch:AVX512', '/D__AVX512VNNI__'))]
     elif win_target == 'arm64':
-        variants = [('', '')]
+        variants = [('', ())]
     else:
         raise RuntimeError(f'unsupported architecture {win_target!r}')
 elif mac:
     # Once x86 Macs become obsolete, remove the if branch
     if os.environ.get('ARCHFLAGS', machine).endswith('x86_64'):
-        variants = [('x86_64_v2', '-march=x86-64-v2'),
-                    ('x86_64_v3', '-march=x86-64-v3'),
-                    ('x86_64_v4', '-march=x86-64-v4')]
+        variants = [('x86_64_v2', ('-march=x86-64-v2',)),
+                    ('x86_64_v3', ('-march=x86-64-v3',)),
+                    ('x86_64_v4', ('-march=x86-64-v4', '-mavx512vnni'))]
     else:
-        variants = [('', '')]
+        variants = [('', ())]
 elif linux:
     if machine in ['x86_64', 'amd64']:
-        variants = [('x86_64_v2', '-march=x86-64-v2'),
-                    ('x86_64_v3', '-march=x86-64-v3'),
-                    ('x86_64_v4', '-march=x86-64-v4')]
+        variants = [('x86_64_v2', ('-march=x86-64-v2',)),
+                    ('x86_64_v3', ('-march=x86-64-v3',)),
+                    ('x86_64_v4', ('-march=x86-64-v4', '-mavx512vnni'))]
     elif machine == 'aarch64':
-        variants = [('', '-march=armv8.2-a'),
-                    ('sve', '-march=armv8.2-a+sve')]
+        variants = [('', ('-march=armv8.2-a',)),
+                    ('sve', ('-march=armv8.2-a+sve+dotprod',))]
     else:
         raise RuntimeError(f'unsupported architecture {machine!r}')
 else:
@@ -180,7 +180,7 @@ if limited_api:
     define_macros.append(('Py_LIMITED_API', '0x030B0000'))
 
 try:
-    for variant_name, march in variants:
+    for variant_name, march_flags in variants:
         if windows:
             compiler_flags = [
                 '/O2', '/fp:fast', '/std:c++17', '/openmp:llvm',
@@ -249,8 +249,8 @@ try:
                 # C++ and optimizer warnings
                 '-Wsign-promo']
             linker_flags = ['-fopenmp', '-s']
-        if march:
-            compiler_flags.append(march)
+        if march_flags:
+            compiler_flags.extend(march_flags)
         if variant_name == variants[0][0]:
             # Put Cython's runtime support code into a single shared module
             extensions.append(Extension(

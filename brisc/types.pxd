@@ -64,9 +64,10 @@ ctypedef fused castable:
     double
 
 
-# Hack to allow Cython to parse `unsigned`, `long long` and
-# `unsigned long long` as template arguments inside an expression, e.g.
-# `numa_vector[unsigned_](...)`
+# Hack to allow Cython to parse `unsigned` and multi-word types as template
+# arguments inside expressions, e.g. `numa_vector[unsigned_](...)`
+ctypedef signed char signed_char_
+ctypedef unsigned char unsigned_char_
 ctypedef unsigned unsigned_
 ctypedef long long long_long_
 ctypedef unsigned long long unsigned_long_long_

@@ -50,11 +50,12 @@ def import_cython(imports: dict[str, Union[str, Sequence[str]]]) -> None:
     machine = platform.machine().lower()
     if machine in ('x86_64', 'amd64'):
         from numpy._core._multiarray_umath import __cpu_features__ as cpu
-        variant_name = 'x86_64_v4' if cpu.get('AVX512_SKX') else \
+        variant_name = 'x86_64_v4' \
+            if (cpu.get('AVX512_SKX') and cpu.get('AVX512VNNI')) else \
             'x86_64_v3' if cpu.get('AVX2') else 'x86_64_v2'
     elif machine == 'aarch64':
         from numpy._core._multiarray_umath import __cpu_features__ as cpu
-        if cpu.get('SVE'):
+        if cpu.get('SVE') and cpu.get('ASIMDDP'):
             variant_name = 'sve'
     caller_globals = sys._getframe(1).f_globals
     prefix = f'brisc.{variant_name}' if variant_name else 'brisc'

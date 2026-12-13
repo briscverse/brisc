@@ -43,7 +43,7 @@ import_cython({
     'hvg': ('clipped_sum_csc', 'clipped_sum_csr', 'gene_mean_and_variance_csc',
             'gene_mean_and_variance_csr'),
     'kmeans': 'kmeans',
-    'knn': ('knn_self', 'knn_cross'),
+    'knn': ('knn_self', 'knn_cross', 'sort_clusters', 'invert_permutation'),
     'leiden': 'leiden',
     'loess': 'loess',
     'normalize': ('normalize_csc', 'normalize_csr'),
@@ -12786,12 +12786,6 @@ class SingleCell:
                   num_kmeans_iterations: int | np.integer = 2,
                   kmeans_tolerance: int | np.integer | float |
                                     np.floating = 1e-2,
-                  kmeans_barbar: bool = False,
-                  num_init_iterations: int | np.integer = 5,
-                  oversampling_factor: int | np.integer | float |
-                                       np.floating = 1,
-                  chunk_size_kmeans: int | np.integer | None = None,
-                  chunk_size_search: int | np.integer | None = None,
                   seed: int | np.integer = 0,
                   overwrite: bool = False,
                   num_threads: int | np.integer | None = None) -> SingleCell:
@@ -12809,20 +12803,19 @@ class SingleCell:
 
         1) Perform k-means clustering to subdivide the dataset into
            `num_clusters` clusters. For large datasets, the number of clusters
-           is four times the square root of the number of cells, rounding up;
+           is two times the square root of the number of cells, rounding up;
            for small datasets, 1% of the number of cells.
         2) Find each cell's `num_clusters_searched` (default: 64) nearest
            cluster centroids (one of which is the cell's own cluster), then
            search these clusters exhaustively for nearest-neighbor candidates.
 
         The key optimization: instead of going one cell at a time and searching
-        its 64 nearest clusters, it group cells into batches of
-        `chunk_size_search` (default: 256), enumerates which clusters are one
-        of the 64 nearest to at least one cell in the batch, then runs the
-        searches across each of these clusters, one cluster at a time. Since
-        cells in a block will tend to share many of their nearest 64 clusters,
-        this amortizes the cost of streaming the cluster's cells from memory
-        across all the cells in the block that need them.
+        its 64 nearest clusters, it groups cells into batches, enumerates which
+        clusters are one of the 64 nearest to at least one cell in the batch,
+        then runs the searches across each of these clusters, one cluster at a
+        time. Since cells in a block will tend to share many of their nearest
+        64 clusters, this amortizes the cost of streaming the cluster's cells
+        from memory across all the cells in the block that need them.
 
         The key parameters that affect accuracy and runtime are `num_clusters`
         and `num_clusters_searched`. Runtime goes up about linearly with the
@@ -12854,20 +12847,15 @@ class SingleCell:
             num_clusters: the number of k-means clusters to use during the
                           nearest-neighbor search. Must be between 1 and the
                           number of cells. If `None`, will be set to
-                          `ceil(min(4 * sqrt(num_cells), num_cells / 100))`
-                          clusters, i.e. the minimum of four times the square
+                          `ceil(min(2 * sqrt(num_cells), num_cells / 100))`
+                          clusters, i.e. the minimum of two times the square
                           root of the number of cells and 1% of the number of
-                          cells, rounding up. The core of the heuristic,
-                          `4 * sqrt(num_cells)`, is the low end of the range
-                          [recommended](https://github.com/facebookresearch/faiss/wiki/Guidelines-to-choose-an-index)
-                          by faiss, 4 to 16 times the square root. However,
-                          faiss also recommends using between 39 and 256 data
-                          points per centroid when training the k-means
-                          clustering used in the k-nearest neighbors search. To
-                          avoid going below 39, we switch to using
-                          `num_cells / 100` centroids for small datasets (fewer
-                          than 160,000 cells), since 100 is the midpoint of 39
-                          and 256 in log space.
+                          cells, rounding up. Using `2 * sqrt(num_cells)`
+                          balances online k-means speed with batch-level
+                          cluster sharing during the search, while switching to
+                          `num_cells / 100` for small datasets (fewer than
+                          40,000 cells) keeps cluster sizes near 100 cells per
+                          centroid.
             num_clusters_searched: the number of a cell's nearest clusters to
                                    search. Must be between 1 and
                                    `num_clusters`. Defaults to 64, or
@@ -12889,48 +12877,6 @@ class SingleCell:
                               centroid) used to determine whether to stop
                               optimizing the k-means clustering before
                               `num_kmeans_iterations` iterations
-            kmeans_barbar: whether to use
-                           [k-means||](https://arxiv.org/abs/1203.6402)
-                           initialization (a parallel version of k-means++)
-                           to initialize the k-means clustering centroids,
-                           instead of random initialization. This is more
-                           accurate but takes considerably longer for large
-                           datasets and `num_clusters`.
-            num_init_iterations: the number of k-means|| iterations used to
-                                 initialize the k-means clustering that
-                                 constitutes the first step of the
-                                 nearest-neighbor search. k-means|| is a
-                                 parallel version of the widely used k-means++
-                                 initialization scheme for k-means clustering.
-                                 The default value of 5 is recommended by the
-                                 [k-means|| paper](https://arxiv.org/abs/1203.6402).
-                                 Only used when `kmeans_barbar=True`.
-            oversampling_factor: the number of candidate centroids selected, on
-                                 average, at each of the `num_init_iterations`
-                                 iterations of k-means||, as a multiple of
-                                 `num_clusters`. The default value of 1 is the
-                                 midpoint (in log space) of the values explored
-                                 by the
-                                 [k-means|| paper](https://arxiv.org/abs/1203.6402),
-                                 namely 0.1 to 10. The total number of candidate
-                                 centroids selected, on average, will be
-                                 `oversampling_factor * num_clusters + 1`, from
-                                 which the final `num_clusters` centroids will
-                                 then be selected via k-means++. Only used when
-                                 `kmeans_barbar=True`.
-            chunk_size_kmeans: the chunk size used for distance calculations
-                               during k-means clustering, and also during the
-                               per-query centroid ranking step of the
-                               nearest-neighbor search. Setting this to a power
-                               of 2 is recommended. Defaults to
-                               `min(4096, num_cells)`.
-            chunk_size_search: the chunk size used to group query cells
-                               together during the nearest-neighbor search.
-                               Overly small values will tend to increase
-                               runtime by reducing the reuse of information
-                               during the search, whereas overly large values
-                               will lead to excessive memory use. Defaults to
-                               `min(256, num_cells)`.
             seed: the random seed to use when finding nearest neighbors
             overwrite: if `True`, overwrite `neighbors_key` and/or
                        `distances_key` if already present in `obsm`, instead of
@@ -13033,34 +12979,6 @@ class SingleCell:
                    'a positive number')
         check_bounds(kmeans_tolerance, 'kmeans_tolerance', 0, left_open=True)
 
-        # Check that `kmeans_barbar` is Boolean
-        check_type(kmeans_barbar, 'kmeans_barbar', bool, 'Boolean')
-
-        # Check that `num_init_iterations` is a positive integer
-        check_type(num_init_iterations, 'num_init_iterations', int,
-                   'a positive integer')
-        check_bounds(num_init_iterations, 'num_init_iterations', 1)
-
-        # Check that `oversampling_factor` is a positive number
-        check_type(oversampling_factor, 'oversampling_factor', (int, float),
-                   'a positive number')
-        check_bounds(oversampling_factor, 'oversampling_factor', 0,
-                     left_open=True)
-
-        # If `kmeans_barbar=False`, check that `num_init_iterations` and
-        # `oversampling_factor` have their default values
-        if not kmeans_barbar:
-            if num_init_iterations != 5:
-                error_message = (
-                    'num_init_iterations can only be specified when '
-                    'kmeans_barbar=True')
-                raise ValueError(error_message)
-            if oversampling_factor != 1:
-                error_message = (
-                    'oversampling_factor can only be specified when '
-                    'kmeans_barbar=True')
-                raise ValueError(error_message)
-
         # Check that `seed` is an integer
         check_seed(seed)
 
@@ -13112,10 +13030,10 @@ class SingleCell:
             raise ValueError(error_message)
 
         # Check that `num_clusters` is between 1 and `num_cells`; if `None`,
-        # set to `ceil(min(4 * sqrt(num_cells), num_cells / 100))`
+        # set to `ceil(min(2 * sqrt(num_cells), num_cells / 100))`
         if num_clusters is None:
             num_clusters = \
-                int(np.ceil(min(4 * np.sqrt(num_cells), num_cells / 100)))
+                int(np.ceil(min(2 * np.sqrt(num_cells), num_cells / 100)))
             num_clusters = max(1, num_clusters)
         else:
             check_type(num_clusters, 'num_clusters', int, 'a positive integer')
@@ -13138,74 +13056,28 @@ class SingleCell:
                     f'must be ≥ 1 and ≤ num_clusters ({num_clusters:,})')
                 raise ValueError(error_message)
 
-        # Check that `chunk_size_kmeans` is between 1 and `num_cells`; if
-        # `None`, set to `min(4096, num_cells)`
-        if chunk_size_kmeans is None:
-            chunk_size_kmeans = min(4096, num_cells)
-        else:
-            check_type(chunk_size_kmeans, 'chunk_size_kmeans', int,
-                       'a positive integer')
-            if not 1 <= chunk_size_kmeans <= num_cells:
-                error_message = (
-                    f'chunk_size_kmeans is {chunk_size_kmeans:,}, but must '
-                    f'be ≥ 1 and ≤ the number of cells ({num_cells:,})')
-                raise ValueError(error_message)
-
-        # Check that `chunk_size_search` is between 1 and `num_cells`; if
-        # `None`, set to `min(256, num_cells)`
-        if chunk_size_search is None:
-            chunk_size_search = min(256, num_cells)
-        else:
-            check_type(chunk_size_search, 'chunk_size_search', int,
-                       'a positive integer')
-            if not 1 <= chunk_size_search <= num_cells:
-                error_message = (
-                    f'chunk_size_search is {chunk_size_search:,}, but must be '
-                    f'≥ 1 and ≤ the number of cells ({num_cells:,})')
-                raise ValueError(error_message)
-
-        # Run k-means clustering on `PCs`. Since `centroids` and
-        # `centroids_new` are swapped every iteration, `centroids_new` will
-        # contain the final centroids when doing an odd number of k-means
-        # iterations; if so, swap them at the end. `kmeans()` populates
-        # `cell_norms` (||X||²) for reuse during the nearest-neighbor search.
+        # Run k-means clustering on `PCs`, updating `centroids` in place.
         num_dimensions = PCs.shape[1]
         cluster_labels = numa_zeros(num_cells, dtype=np.uint32,
                                     num_threads=num_threads)
-        cell_norms = numa_zeros(num_cells, dtype=np.float32,
-                                num_threads=num_threads)
         centroids = np.empty((num_clusters, num_dimensions), dtype=np.float32)
-        centroids_new = np.empty((num_clusters, num_dimensions),
-                                 dtype=np.float32)
         num_cells_per_cluster = np.empty(num_clusters, dtype=np.uint32)
-        is_mac = sys.platform == 'darwin'
         with threadpool_limits(
                 1, user_api=None if num_threads == 1 else 'blas'):
-            iterations_until_convergence = kmeans(
+            kmeans(
                 X=PCs, cluster_labels=cluster_labels, centroids=centroids,
-                centroids_new=centroids_new,
                 num_cells_per_cluster=num_cells_per_cluster,
-                cell_norms=cell_norms,
-                kmeans_barbar=kmeans_barbar,
-                num_init_iterations=num_init_iterations,
                 num_kmeans_iterations=num_kmeans_iterations,
-                tolerance=kmeans_tolerance,
-                oversampling_factor=oversampling_factor, seed=seed,
-                chunk_size=chunk_size_kmeans, is_mac=is_mac,
+                tolerance=kmeans_tolerance, seed=seed,
                 num_threads=num_threads)
-        if iterations_until_convergence & 1:
-            centroids = centroids_new
-        del centroids_new
 
-        # Remove empty clusters resulting from the final E-step
-        non_empty = num_cells_per_cluster > 0
-        if not non_empty.all():
-            centroids = centroids[non_empty]
-            num_cells_per_cluster = num_cells_per_cluster[non_empty]
-            num_clusters = len(centroids)
-            remap = np.zeros(len(non_empty), dtype=np.uint32)
-            remap[non_empty] = np.arange(num_clusters, dtype=np.uint32)
-            cluster_labels = remap[cluster_labels]
+        # Remove empty clusters, order the remaining clusters along a 3D Morton
+        # (Z-order) curve on (PC1, PC2, PC3) for spatial cache/NUMA locality,
+        # and sort cells by cluster via a deterministic parallel counting sort.
+        sorted_order, centroids, num_cells_per_cluster = sort_clusters(
+            cluster_labels, centroids, num_cells_per_cluster, num_threads)
+        del cluster_labels
+        num_clusters = len(centroids)
 
         # Guarantee we search enough clusters to find at least
         # `num_neighbors + 1` candidates (to account for skipping the cell
@@ -13218,29 +13090,10 @@ class SingleCell:
         num_clusters_searched = min(
             max(num_clusters_searched, min_clusters_searched), num_clusters)
 
-        # As an optimization, renumber clusters so that cluster `N` tends to be
-        # near cluster `N + 1` in PC space, by sorting the centroids by PC1.
-        # This reduces cache misses during the nearest-neighbor search.
-        centroid_order = np.argsort(centroids[:, 0]).astype(np.uint32)
-        centroids = np.ascontiguousarray(centroids[centroid_order])
-        num_cells_per_cluster = num_cells_per_cluster[centroid_order]
-        inverse_centroid_order = np.empty_like(centroid_order)
-        inverse_centroid_order[centroid_order] = np.arange(len(centroid_order),
-                                                           dtype=np.uint32)
-        cluster_labels = inverse_centroid_order[cluster_labels]
-
-        # As an optimization, sort by cluster to reduce cache misses in the
-        # nearest-neighbor search. This also lets us skip building an explicit
-        # inverted file index during the nearest-neighbor search.
-        sorted_order = np.argsort(cluster_labels).astype(np.uint32)
-        del cluster_labels
         if num_threads == 1:
             PCs = PCs[sorted_order]
-            cell_norms = cell_norms[sorted_order]
         else:
             PCs = parallel_subset_2d(PCs, sorted_order, num_threads)
-            cell_norms = parallel_subset_1d(cell_norms, sorted_order,
-                                            num_threads)
 
         # Find the `num_neighbors` nearest neighbors of each cell, according to
         # `PCs`. Allocate the heap arrays NUMA-awarely.
@@ -13253,12 +13106,9 @@ class SingleCell:
             knn_self(X=PCs, sorted_order=sorted_order, centroids=centroids,
                      num_cells_per_cluster=num_cells_per_cluster,
                      neighbors=neighbors, distances=distances,
-                     cell_norms=cell_norms, num_neighbors=num_neighbors,
+                     num_neighbors=num_neighbors,
                      num_clusters_searched=num_clusters_searched,
-                     chunk_size_kmeans=chunk_size_kmeans,
-                     chunk_size_search=chunk_size_search, is_mac=is_mac,
                      num_threads=num_threads)
-        del cell_norms
 
         # Invert the argsort so that `neighbors` and `distances` are with
         # respect to the original dataset, rather than being sorted by cluster.
@@ -13272,9 +13122,7 @@ class SingleCell:
             unsorted_distances[sorted_order] = distances
             distances = unsorted_distances
         else:
-            inverse_order = np.empty_like(sorted_order)
-            inverse_order[sorted_order] = np.arange(len(sorted_order),
-                                                    dtype=sorted_order.dtype)
+            inverse_order = invert_permutation(sorted_order, num_threads)
             neighbors = parallel_subset_2d(neighbors, inverse_order,
                                            num_threads)
             distances = parallel_subset_2d(distances, inverse_order,
@@ -13828,11 +13676,6 @@ class SingleCell:
                   num_kmeans_iterations: int | np.integer = 25,
                   kmeans_tolerance: int | np.integer | float |
                                     np.floating = 1e-2,
-                  kmeans_barbar: bool = False,
-                  num_init_iterations: int | np.integer = 5,
-                  oversampling_factor: int | np.integer | float |
-                                       np.floating = 1,
-                  chunk_size_kmeans: int | np.integer | None = None,
                   max_clustering_iterations: int | np.integer = 4,
                   block_proportion: int | float | np.integer |
                                     np.floating = 0.05,
@@ -13858,9 +13701,7 @@ class SingleCell:
         Unlike Harmony2, our implementation parallelizes the clustering step
         within each block of cells, by dividing each block into chunks of
         `chunk_size_Harmony` cells that are updated in parallel. It also uses
-        random k-means initialization rather than k-means++ (initialization
-        with k-means||, a parallel version of k-means++, can be enabled with
-        `kmeans_barbar=True`).
+        random k-means initialization rather than k-means++.
 
         Args:
             others: the other SingleCell datasets to harmonize this one with.
@@ -13922,39 +13763,6 @@ class SingleCell:
                               centroid) used to determine whether to stop
                               optimizing the k-means clustering before
                               `num_kmeans_iterations` iterations
-            kmeans_barbar: whether to use
-                           [k-means||](https://arxiv.org/abs/1203.6402)
-                           initialization (a parallel version of k-means++)
-                           to initialize the k-means clustering centroids,
-                           instead of random initialization. This is more
-                           accurate but takes considerably longer for large
-                           datasets and `num_clusters`.
-            num_init_iterations: the number of k-means|| iterations used to
-                                 initialize the k-means clustering that
-                                 constitutes the first step of the
-                                 nearest-neighbor search. k-means|| is a
-                                 parallel version of the widely used k-means++
-                                 initialization scheme for k-means clustering.
-                                 The default value of 5 is recommended by the
-                                 [k-means|| paper](https://arxiv.org/abs/1203.6402).
-                                 Only used when `kmeans_barbar=True`.
-            oversampling_factor: the number of candidate centroids selected, on
-                                 average, at each of the `num_init_iterations`
-                                 iterations of k-means||, as a multiple of
-                                 `num_clusters`. The default value of 1 is the
-                                 midpoint (in log space) of the values explored
-                                 by the
-                                 [k-means|| paper](https://arxiv.org/abs/1203.6402),
-                                 namely 0.1 to 10. The total number of candidate
-                                 centroids selected, on average, will be
-                                 `oversampling_factor * num_clusters + 1`, from
-                                 which the final `num_clusters` centroids will
-                                 then be selected via k-means++. Only used when
-                                 `kmeans_barbar=True`.
-            chunk_size_kmeans: the chunk size to use for distance calculations
-                               in the initial k-means clustering. Setting this
-                               to a power of 2 is recommended. Defaults to
-                               `min(4096, total number of cells)`.
             max_clustering_iterations: the number of iterations to run the
                                        clustering step within each Harmony
                                        iteration for, or the maximum number of
@@ -14105,34 +13913,6 @@ class SingleCell:
                    'a positive number')
         check_bounds(kmeans_tolerance, 'kmeans_tolerance', 0, left_open=True)
 
-        # Check that `kmeans_barbar` is Boolean
-        check_type(kmeans_barbar, 'kmeans_barbar', bool, 'Boolean')
-
-        # Check that `num_init_iterations` is a positive integer
-        check_type(num_init_iterations, 'num_init_iterations', int,
-                   'a positive integer')
-        check_bounds(num_init_iterations, 'num_init_iterations', 1)
-
-        # Check that `oversampling_factor` is a positive number
-        check_type(oversampling_factor, 'oversampling_factor', (int, float),
-                   'a positive number')
-        check_bounds(oversampling_factor, 'oversampling_factor', 0,
-                     left_open=True)
-
-        # If `kmeans_barbar=False`, check that `num_init_iterations` and
-        # `oversampling_factor` have their default values
-        if not kmeans_barbar:
-            if num_init_iterations != 5:
-                error_message = (
-                    'num_init_iterations can only be specified when '
-                    'kmeans_barbar=True')
-                raise ValueError(error_message)
-            if oversampling_factor != 1:
-                error_message = (
-                    'oversampling_factor can only be specified when '
-                    'kmeans_barbar=True')
-                raise ValueError(error_message)
-
         # Check that `max_clustering_iterations` is a positive integer
         check_type(max_clustering_iterations, 'max_clustering_iterations', int,
                    'a positive integer')
@@ -14198,25 +13978,19 @@ class SingleCell:
         check_bounds(sigma, 'sigma', 0, left_open=True)
         sigma = float(sigma)
 
-        # If `chunk_size_kmeans` and/or `chunk_size_Harmony` are not `None`,
-        # check that they are positive integers. We will check their upper
-        # bounds and set their default values (if `None`) later, once we know
-        # the total number of cells across all datasets.
-        for chunk_size, chunk_size_name in \
-                (chunk_size_kmeans, 'chunk_size_kmeans'), \
-                        (chunk_size_Harmony, 'chunk_size_Harmony'):
-            if chunk_size is not None:
-                check_type(chunk_size, chunk_size_name, int,
-                           'a positive integer')
-                check_bounds(chunk_size, chunk_size_name, 1)
-
-        # If `chunk_size_Harmony` is not `None`, check that it is a multiple of
-        # 16
-        if chunk_size_Harmony is not None and chunk_size_Harmony % 16:
-            error_message = (
-                f'chunk_size_Harmony is {chunk_size_Harmony:,}, but must be '
-                f'a multiple of 16')
-            raise ValueError(error_message)
+        # If `chunk_size_Harmony` is not `None`, check that it is a positive
+        # integer multiple of 16. We will check its upper bound and set its
+        # default value (if `None`) later, once we know the total number of
+        # cells across all datasets.
+        if chunk_size_Harmony is not None:
+            check_type(chunk_size_Harmony, 'chunk_size_Harmony', int,
+                       'a positive integer')
+            check_bounds(chunk_size_Harmony, 'chunk_size_Harmony', 1)
+            if chunk_size_Harmony % 16:
+                error_message = (
+                    f'chunk_size_Harmony is {chunk_size_Harmony:,}, but must '
+                    f'be a multiple of 16')
+                raise ValueError(error_message)
 
         # Check that `seed` is an integer
         check_seed(seed)
@@ -14335,18 +14109,6 @@ class SingleCell:
                 f'total number of cells across all datasets ({num_cells:,})')
             raise ValueError(error_message)
 
-        # If `chunk_size_kmeans` is `None`, set it to `min(4096, num_cells)`.
-        # Otherwise, check that it is at most the total number of cells across
-        # all datasets.
-        if chunk_size_kmeans is None:
-            chunk_size_kmeans = min(4096, num_cells)
-        elif chunk_size_kmeans > num_cells:
-            error_message = (
-                f'chunk_size_kmeans is {chunk_size_kmeans:,}, but must be '
-                f'at most the total number of cells across all datasets '
-                f'({num_cells:,})')
-            raise ValueError(error_message)
-
         # If `chunk_size_Harmony` is `None`, set it to the larger of 256 and
         # `num_batches` (rounded up to a multiple of 16), but at most
         # `num_cells`. Harmony's per-chunk memory and work are proportional to
@@ -14364,37 +14126,24 @@ class SingleCell:
                 f'({num_cells:,})')
             raise ValueError(error_message)
 
-        # Get `Z`, the row-normalized PCs; allocate the temporary buffer
-        # `cluster_labels`, used in k-means
+        # Get `Z`, the row-normalized PCs
         Z = numa_zeros((num_cells, num_PCs), dtype=np.float32,
                        num_threads=num_threads)
-        cluster_labels = numa_zeros(num_cells, dtype=np.uint32,
-                                    num_threads=num_threads)
         is_mac = sys.platform == 'darwin'
         normalize_rows(arr=PCs, out=Z, num_threads=num_threads, is_mac=is_mac)
 
-        # Run k-means clustering on `Z`. Since `Y` and `Y_new` are swapped
-        # every iteration, `Y_new` will contain the final `Y` when doing an odd
-        # number of k-means iterations; if so, swap them at the end.
+        # Run k-means clustering on `Z`, updating `Y` in place and skipping
+        # the final E-step since Harmony only uses the centroids.
         Y = np.empty((num_clusters, num_PCs), dtype=np.float32)
-        Y_new = np.empty((num_clusters, num_PCs), dtype=np.float32)
         with threadpool_limits(
                 1, user_api=None if num_threads == 1 else 'blas'):
-            iterations_until_convergence = kmeans(
-                X=Z, cluster_labels=cluster_labels, centroids=Y,
-                centroids_new=Y_new,
-                num_cells_per_cluster=np.empty(num_clusters, dtype=np.uint32),
-                cell_norms=np.array([], dtype=np.float32),
-                kmeans_barbar=kmeans_barbar,
-                num_init_iterations=num_init_iterations,
+            kmeans(
+                X=Z, cluster_labels=np.array([], dtype=np.uint32),
+                centroids=Y,
+                num_cells_per_cluster=np.array([], dtype=np.uint32),
                 num_kmeans_iterations=num_kmeans_iterations,
-                tolerance=kmeans_tolerance,
-                oversampling_factor=oversampling_factor, seed=seed,
-                chunk_size=chunk_size_kmeans, is_mac=is_mac,
+                tolerance=kmeans_tolerance, seed=seed,
                 num_threads=num_threads)
-        if iterations_until_convergence & 1:
-            Y = Y_new
-        del Y_new, cluster_labels
         Y = Y[:num_clusters]
 
         # Run Harmony
@@ -14473,11 +14222,6 @@ class SingleCell:
             num_clusters_searched: int | np.integer | None = None,
             num_kmeans_iterations: int | np.integer = 2,
             kmeans_tolerance: int | np.integer | float | np.floating = 1e-2,
-            kmeans_barbar: bool = False,
-            num_init_iterations: int | np.integer = 5,
-            oversampling_factor: int | np.integer | float | np.floating = 1,
-            chunk_size_kmeans: int | np.integer | None = None,
-            chunk_size_search: int | np.integer | None = None,
             seed: int | np.integer = 0,
             overwrite: bool = False,
             num_threads: int | np.integer | None = None) -> SingleCell:
@@ -14574,21 +14318,15 @@ class SingleCell:
             num_clusters: the number of k-means clusters to use during the
                           nearest-neighbor search. Must be between 1 and the
                           number of cells in `other`. If `None`, will be set to
-                          `ceil(min(4 * sqrt(num_other), num_other / 100))`
-                          clusters, i.e. the minimum of four times the square
+                          `ceil(min(2 * sqrt(num_other), num_other / 100))`
+                          clusters, i.e. the minimum of two times the square
                           root of the number of cells in `other` and 1% of the
-                          number of cells in `other`, rounding up. The core of
-                          the heuristic, `4 * sqrt(num_other)`, is the low end
-                          of the range
-                          [recommended](https://github.com/facebookresearch/faiss/wiki/Guidelines-to-choose-an-index)
-                          by faiss, 4 to 16 times the square root. However,
-                          faiss also recommends using between 39 and 256 data
-                          points per centroid when training the k-means
-                          clustering used in the k-nearest neighbors search. To
-                          avoid going below 39, we switch to using
-                          `num_other / 100` centroids for small datasets (fewer
-                          than 160,000 cells), since 100 is the midpoint of 39
-                          and 256 in log space.
+                          number of cells in `other`, rounding up. Using
+                          `2 * sqrt(num_other)` balances online k-means speed
+                          with batch-level cluster sharing during the search,
+                          while switching to `num_other / 100` for small
+                          datasets (fewer than 40,000 cells) keeps cluster
+                          sizes near 100 cells per centroid.
             num_clusters_searched: the number of a cell's nearest clusters to
                                    search. Must be between 1 and
                                    `num_clusters`. Defaults to 64, or
@@ -14609,48 +14347,6 @@ class SingleCell:
                               centroid) used to determine whether to stop
                               optimizing the k-means clustering before
                               `num_kmeans_iterations` iterations
-            kmeans_barbar: whether to use
-                           [k-means||](https://arxiv.org/abs/1203.6402)
-                           initialization (a parallel version of k-means++)
-                           to initialize the k-means clustering centroids,
-                           instead of random initialization. This is more
-                           accurate but takes considerably longer for large
-                           datasets and `num_clusters`.
-            num_init_iterations: the number of k-means|| iterations used to
-                                 initialize the k-means clustering that
-                                 constitutes the first step of the
-                                 nearest-neighbor search. k-means|| is a
-                                 parallel version of the widely used k-means++
-                                 initialization scheme for k-means clustering.
-                                 The default value of 5 is recommended by the
-                                 [k-means|| paper](https://arxiv.org/abs/1203.6402).
-                                 Only used when `kmeans_barbar=True`.
-            oversampling_factor: the number of candidate centroids selected, on
-                                 average, at each of the `num_init_iterations`
-                                 iterations of k-means||, as a multiple of
-                                 `num_clusters`. The default value of 1 is the
-                                 midpoint (in log space) of the values explored
-                                 by the
-                                 [k-means|| paper](https://arxiv.org/abs/1203.6402),
-                                 namely 0.1 to 10. The total number of candidate
-                                 centroids selected, on average, will be
-                                 `oversampling_factor * num_clusters + 1`, from
-                                 which the final `num_clusters` centroids will
-                                 then be selected via k-means++. Only used when
-                                 `kmeans_barbar=True`.
-            chunk_size_kmeans: the chunk size used for distance calculations
-                               during k-means clustering, and also during the
-                               per-query centroid ranking step of the
-                               nearest-neighbor search. Setting this to a power
-                               of 2 is recommended. Defaults to
-                               `min(4096, number of cells in other)`.
-            chunk_size_search: the chunk size used to group query cells
-                               together during the nearest-neighbor search.
-                               Overly small values will tend to increase
-                               runtime by reducing the reuse of information
-                               during the search, whereas overly large values
-                               will lead to excessive memory use. Defaults to
-                               `min(256, number of cells in other)`.
             seed: the random seed to use when finding nearest neighbors
             overwrite: if `True`, overwrite `cell_type_column` and/or
                        `confidence_column` if already present in this dataset's
@@ -14848,34 +14544,6 @@ class SingleCell:
                    'a positive number')
         check_bounds(kmeans_tolerance, 'kmeans_tolerance', 0, left_open=True)
 
-        # Check that `kmeans_barbar` is Boolean
-        check_type(kmeans_barbar, 'kmeans_barbar', bool, 'Boolean')
-
-        # Check that `num_init_iterations` is a positive integer
-        check_type(num_init_iterations, 'num_init_iterations', int,
-                   'a positive integer')
-        check_bounds(num_init_iterations, 'num_init_iterations', 1)
-
-        # Check that `oversampling_factor` is a positive number
-        check_type(oversampling_factor, 'oversampling_factor', (int, float),
-                   'a positive number')
-        check_bounds(oversampling_factor, 'oversampling_factor', 0,
-                     left_open=True)
-
-        # If `kmeans_barbar=False`, check that `num_init_iterations` and
-        # `oversampling_factor` have their default values
-        if not kmeans_barbar:
-            if num_init_iterations != 5:
-                error_message = (
-                    'num_init_iterations can only be specified when '
-                    'kmeans_barbar=True')
-                raise ValueError(error_message)
-            if oversampling_factor != 1:
-                error_message = (
-                    'oversampling_factor can only be specified when '
-                    'kmeans_barbar=True')
-                raise ValueError(error_message)
-
         # Check that `seed` is an integer
         check_seed(seed)
 
@@ -14967,10 +14635,10 @@ class SingleCell:
             raise ValueError(error_message)
 
         # Check that `num_clusters` is between 1 and `num_other`; if `None`,
-        # set to `ceil(min(4 * sqrt(num_other), num_other / 100))`
+        # set to `ceil(min(2 * sqrt(num_other), num_other / 100))`
         if num_clusters is None:
             num_clusters = \
-                int(np.ceil(min(4 * np.sqrt(num_other), num_other / 100)))
+                int(np.ceil(min(2 * np.sqrt(num_other), num_other / 100)))
             num_clusters = max(1, num_clusters)
         else:
             check_type(num_clusters, 'num_clusters', int, 'a positive integer')
@@ -14993,33 +14661,6 @@ class SingleCell:
                     f'must be ≥ 1 and ≤ num_clusters ({num_clusters:,})')
                 raise ValueError(error_message)
 
-        # Check that `chunk_size_kmeans` is between 1 and `num_other`; if
-        # `None`, set to `min(4096, num_other)`
-        if chunk_size_kmeans is None:
-            chunk_size_kmeans = min(4096, num_other)
-        else:
-            check_type(chunk_size_kmeans, 'chunk_size_kmeans', int,
-                       'a positive integer')
-            if not 1 <= chunk_size_kmeans <= num_other:
-                error_message = (
-                    f'chunk_size_kmeans is {chunk_size_kmeans:,}, but must '
-                    f'be ≥ 1 and ≤ the number of cells in other '
-                    f'({num_other:,})')
-                raise ValueError(error_message)
-
-        # Check that `chunk_size_search` is between 1 and `num_other`; if
-        # `None`, set to `min(256, num_other)`
-        if chunk_size_search is None:
-            chunk_size_search = min(256, num_other)
-        else:
-            check_type(chunk_size_search, 'chunk_size_search', int,
-                       'a positive integer')
-            if not 1 <= chunk_size_search <= num_other:
-                error_message = (
-                    f'chunk_size_search is {chunk_size_search:,}, but must be '
-                    f'≥ 1 and ≤ the number of cells in other ({num_other:,})')
-                raise ValueError(error_message)
-
         # Recode cell types so the most common is 0, the next-most common 1,
         # etc. This has the effect of breaking ties by taking the most common
         # cell type: we pick the first element in case of ties.
@@ -15029,46 +14670,29 @@ class SingleCell:
                       dtype=pl.UInt32))\
             .to_numpy()
 
-        # Run k-means clustering on `other_Harmony_embeddings`. Since
-        # `centroids` and `centroids_new` are swapped every iteration,
-        # `centroids_new` will contain the final centroids when doing an odd
-        # number of k-means iterations; if so, swap them at the end.
+        # Run k-means clustering on `other_Harmony_embeddings`, updating
+        # `centroids` in place.
         cluster_labels = numa_zeros(num_other, dtype=np.uint32,
                                     num_threads=num_threads)
-        cell_norms = numa_zeros(num_other, dtype=np.float32,
-                                num_threads=num_threads)
         centroids = np.empty((num_clusters, num_dimensions), dtype=np.float32)
-        centroids_new = np.empty((num_clusters, num_dimensions),
-                                 dtype=np.float32)
         num_cells_per_cluster = np.empty(num_clusters, dtype=np.uint32)
-        is_mac = sys.platform == 'darwin'
         with threadpool_limits(
                 1, user_api=None if num_threads == 1 else 'blas'):
-            iterations_until_convergence = kmeans(
+            kmeans(
                 X=other_Harmony_embeddings, cluster_labels=cluster_labels,
-                centroids=centroids, centroids_new=centroids_new,
+                centroids=centroids,
                 num_cells_per_cluster=num_cells_per_cluster,
-                cell_norms=cell_norms,
-                kmeans_barbar=kmeans_barbar,
-                num_init_iterations=num_init_iterations,
                 num_kmeans_iterations=num_kmeans_iterations,
-                tolerance=kmeans_tolerance,
-                oversampling_factor=oversampling_factor, seed=seed,
-                chunk_size=chunk_size_kmeans, is_mac=is_mac,
+                tolerance=kmeans_tolerance, seed=seed,
                 num_threads=num_threads)
-        if iterations_until_convergence & 1:
-            centroids = centroids_new
-        del centroids_new
 
-        # Remove empty clusters resulting from the final E-step
-        non_empty = num_cells_per_cluster > 0
-        if not non_empty.all():
-            centroids = centroids[non_empty]
-            num_cells_per_cluster = num_cells_per_cluster[non_empty]
-            num_clusters = len(centroids)
-            remap = np.zeros(len(non_empty), dtype=np.uint32)
-            remap[non_empty] = np.arange(num_clusters, dtype=np.uint32)
-            cluster_labels = remap[cluster_labels]
+        # Remove empty clusters, order the remaining clusters along a 3D Morton
+        # (Z-order) curve for spatial cache/NUMA locality, and sort cells by
+        # cluster via a deterministic parallel counting sort.
+        sorted_order, centroids, num_cells_per_cluster = sort_clusters(
+            cluster_labels, centroids, num_cells_per_cluster, num_threads)
+        del cluster_labels
+        num_clusters = len(centroids)
 
         # Guarantee we search enough clusters to find at least `num_neighbors`
         # candidates, even in the worst-case scenario where the nearest
@@ -15080,36 +14704,14 @@ class SingleCell:
         num_clusters_searched = min(
             max(num_clusters_searched, min_clusters_searched), num_clusters)
 
-        # As an optimization, renumber clusters so that cluster `N` tends to be
-        # near cluster `N + 1` in PC space, by sorting the centroids by PC1.
-        # This reduces cache misses during the nearest-neighbor search.
-        centroid_order = np.argsort(centroids[:, 0]).astype(np.uint32)
-        centroids = np.ascontiguousarray(centroids[centroid_order])
-        num_cells_per_cluster = num_cells_per_cluster[centroid_order]
-        inverse_centroid_order = np.empty_like(centroid_order)
-        inverse_centroid_order[centroid_order] = np.arange(len(centroid_order),
-                                                           dtype=np.uint32)
-        cluster_labels = inverse_centroid_order[cluster_labels]
-
-        # As an optimization, sort by cluster to reduce cache misses in the
-        # nearest-neighbor search. This also lets us skip building an explicit
-        # inverted file index during the nearest-neighbor search. Unlike in
-        # `neighbors()`, there is no need to pass `sorted_order` to the
-        # k-nearest neighbors function or to create the reverse mapping, since
-        # `self` is not being sorted, only `other`.
-        sorted_order = np.argsort(cluster_labels).astype(np.uint32)
-        del cluster_labels
         if num_threads == 1:
             other_Harmony_embeddings = other_Harmony_embeddings[sorted_order]
             original_cell_type_column = original_cell_type_column[sorted_order]
-            cell_norms = cell_norms[sorted_order]
         else:
             other_Harmony_embeddings = parallel_subset_2d(
                 other_Harmony_embeddings, sorted_order, num_threads)
             original_cell_type_column = parallel_subset_1d(
                 original_cell_type_column, sorted_order, num_threads)
-            cell_norms = parallel_subset_1d(cell_norms, sorted_order,
-                                            num_threads)
 
         # Find the `num_neighbors` nearest neighbors in `other` of each cell in
         # `self`, according to `self_Harmony_embeddings` and
@@ -15123,11 +14725,9 @@ class SingleCell:
             knn_cross(Y=self_Harmony_embeddings, X=other_Harmony_embeddings,
                       centroids=centroids,
                       num_cells_per_cluster=num_cells_per_cluster,
-                      cell_norms=cell_norms, neighbors=neighbors,
-                      distances=distances, num_neighbors=num_neighbors,
+                      neighbors=neighbors, distances=distances,
+                      num_neighbors=num_neighbors,
                       num_clusters_searched=num_clusters_searched,
-                      chunk_size_kmeans=chunk_size_kmeans,
-                      chunk_size_search=chunk_size_search, is_mac=is_mac,
                       num_threads=num_threads)
 
         # Get the (two) most common cell type(s) for each cell in `self` among
