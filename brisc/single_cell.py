@@ -13673,7 +13673,7 @@ class SingleCell:
                   Harmony_key: str = 'harmony',
                   num_clusters: int | np.integer | None = None,
                   max_iterations: int | np.integer = 10,
-                  num_kmeans_iterations: int | np.integer = 25,
+                  num_kmeans_iterations: int | np.integer = 10,
                   kmeans_tolerance: int | np.integer | float |
                                     np.floating = 1e-2,
                   max_clustering_iterations: int | np.integer = 4,
@@ -13687,7 +13687,6 @@ class SingleCell:
                   tau: int | float | np.integer | np.floating = 0,
                   alpha: float | np.floating = 0.2,
                   sigma: int | float | np.integer | np.floating = 0.1,
-                  chunk_size_Harmony: int | np.integer | None = None,
                   seed: int | np.integer = 0,
                   overwrite: bool = False,
                   verbose: bool = False,
@@ -13699,9 +13698,8 @@ class SingleCell:
         [Harmony2](https://github.com/immunogenomics/harmony).
 
         Unlike Harmony2, our implementation parallelizes the clustering step
-        within each block of cells, by dividing each block into chunks of
-        `chunk_size_Harmony` cells that are updated in parallel. It also uses
-        random k-means initialization rather than k-means++.
+        within each block of cells, and uses random k-means initialization
+        rather than k-means++.
 
         Args:
             others: the other SingleCell datasets to harmonize this one with.
@@ -13756,8 +13754,8 @@ class SingleCell:
                                    initialize the cluster centroids, stopping
                                    early if a relative convergence of
                                    `kmeans_tolerance` is reached. Defaults to
-                                   25, whereas Harmony2 always runs 10
-                                   iterations without early stopping.
+                                   10, like Harmony2 (though Harmony2 does not
+                                   use early stopping).
             kmeans_tolerance: the relative change in inertia (the sum of
                               squared distances from each cell to its assigned
                               centroid) used to determine whether to stop
@@ -13802,13 +13800,6 @@ class SingleCell:
                    result in more aggressive correction.
             sigma: the weight of the entropy term in the Harmony objective
                    function; must be positive
-            chunk_size_Harmony: the chunk size to use for Harmony. Must be a
-                                multiple of 16. Defaults to the larger of 256
-                                and the number of batches (rounded up to a
-                                multiple of 16), but at most the total number
-                                of cells. Harmony's memory usage and work per
-                                chunk grow with the number of batches, so
-                                chunks should have at least that many cells.
             seed: the random seed to use for the initial k-means clustering
             overwrite: if `True`, overwrite `Harmony_key` if already present in
                        obsm, instead of raising an error
@@ -13978,20 +13969,6 @@ class SingleCell:
         check_bounds(sigma, 'sigma', 0, left_open=True)
         sigma = float(sigma)
 
-        # If `chunk_size_Harmony` is not `None`, check that it is a positive
-        # integer multiple of 16. We will check its upper bound and set its
-        # default value (if `None`) later, once we know the total number of
-        # cells across all datasets.
-        if chunk_size_Harmony is not None:
-            check_type(chunk_size_Harmony, 'chunk_size_Harmony', int,
-                       'a positive integer')
-            check_bounds(chunk_size_Harmony, 'chunk_size_Harmony', 1)
-            if chunk_size_Harmony % 16:
-                error_message = (
-                    f'chunk_size_Harmony is {chunk_size_Harmony:,}, but must '
-                    f'be a multiple of 16')
-                raise ValueError(error_message)
-
         # Check that `seed` is an integer
         check_seed(seed)
 
@@ -14109,23 +14086,6 @@ class SingleCell:
                 f'total number of cells across all datasets ({num_cells:,})')
             raise ValueError(error_message)
 
-        # If `chunk_size_Harmony` is `None`, set it to the larger of 256 and
-        # `num_batches` (rounded up to a multiple of 16), but at most
-        # `num_cells`. Harmony's per-chunk memory and work are proportional to
-        # `num_batches * num_clusters`, so chunks of at least `num_batches`
-        # cells keep them below the memory and work of computing `R` itself.
-        # Otherwise, check that it is at most the total number of cells across
-        # all datasets.
-        if chunk_size_Harmony is None:
-            chunk_size_Harmony = min(max(256, (num_batches + 15) // 16 * 16),
-                                     num_cells)
-        elif chunk_size_Harmony > num_cells:
-            error_message = (
-                f'chunk_size_Harmony is {chunk_size_Harmony:,}, but must be '
-                f'at most the total number of cells across all datasets '
-                f'({num_cells:,})')
-            raise ValueError(error_message)
-
         # Get `Z`, the row-normalized PCs
         Z = numa_zeros((num_cells, num_PCs), dtype=np.float32,
                        num_threads=num_threads)
@@ -14138,13 +14098,11 @@ class SingleCell:
         with threadpool_limits(
                 1, user_api=None if num_threads == 1 else 'blas'):
             kmeans(
-                X=Z, cluster_labels=np.array([], dtype=np.uint32),
-                centroids=Y,
-                num_cells_per_cluster=np.array([], dtype=np.uint32),
+                X=Z, cluster_labels=None, centroids=Y,
+                num_cells_per_cluster=None,
                 num_kmeans_iterations=num_kmeans_iterations,
                 tolerance=kmeans_tolerance, seed=seed,
                 num_threads=num_threads)
-        Y = Y[:num_clusters]
 
         # Run Harmony
         num_threads = min(num_threads, num_cells)
@@ -14156,8 +14114,7 @@ class SingleCell:
                     block_proportion=block_proportion, tolerance=tolerance,
                     early_stopping=early_stopping,
                     clustering_tolerance=clustering_tolerance, theta=theta,
-                    tau=tau, alpha=alpha, sigma=sigma,
-                    chunk_size=chunk_size_Harmony, seed=seed,
+                    tau=tau, alpha=alpha, sigma=sigma, seed=seed,
                     verbose=verbose, num_threads=num_threads)
 
         del batch_labels, PCs, Y
@@ -14457,17 +14414,20 @@ class SingleCell:
                         f'of obs; did you already run label_transfer_from()? '
                         f'Set overwrite=True to overwrite.')
                     raise ValueError(error_message)
-            for column, column_name in (
-                    (next_best_cell_type_column, 'next_best_cell_type_column'),
-                    (next_best_confidence_column,
-                     'next_best_confidence_column')):
-                if column in self._obs:
-                    error_message = (
-                        f'{column_name} {column!r} is already a column '
-                        f'of obs; did you already run label_transfer_from()? '
-                        f'Set overwrite=True to overwrite, or next_best=False '
-                        f'to not compute {column_name}.')
-                    raise ValueError(error_message)
+            if next_best:
+                for column, column_name in (
+                        (next_best_cell_type_column,
+                         'next_best_cell_type_column'),
+                        (next_best_confidence_column,
+                         'next_best_confidence_column')):
+                    if column in self._obs:
+                        error_message = (
+                            f'{column_name} {column!r} is already a column '
+                            f'of obs; did you already run '
+                            f'label_transfer_from()? Set overwrite=True to '
+                            f'overwrite, or next_best=False to not compute '
+                            f'{column_name}.')
+                        raise ValueError(error_message)
 
         # Get `QC_column` from `self` and `other_QC_column` from `other`
         if QC_column is not None:
@@ -14712,6 +14672,7 @@ class SingleCell:
                 other_Harmony_embeddings, sorted_order, num_threads)
             original_cell_type_column = parallel_subset_1d(
                 original_cell_type_column, sorted_order, num_threads)
+        del sorted_order
 
         # Find the `num_neighbors` nearest neighbors in `other` of each cell in
         # `self`, according to `self_Harmony_embeddings` and
@@ -14729,6 +14690,8 @@ class SingleCell:
                       num_neighbors=num_neighbors,
                       num_clusters_searched=num_clusters_searched,
                       num_threads=num_threads)
+        del distances, other_Harmony_embeddings, centroids, \
+            num_cells_per_cluster
 
         # Get the (two) most common cell type(s) for each cell in `self` among
         # its `num_neighbors` nearest neighbors in `other`. Pick the first
@@ -14740,14 +14703,14 @@ class SingleCell:
                                 num_threads=num_threads)
         confidences = numa_zeros(num_self, dtype=np.float32,
                                  num_threads=num_threads)
-        if not next_best:
-            next_best_cell_types = np.array([], dtype=np.uint32)
-            next_best_confidences = np.array([], dtype=np.float32)
-        else:
+        if next_best:
             next_best_cell_types = numa_zeros(num_self, dtype=np.uint32,
                                               num_threads=num_threads)
             next_best_confidences = numa_zeros(num_self, dtype=np.float32,
                                                num_threads=num_threads)
+        else:
+            next_best_cell_types = None
+            next_best_confidences = None
         label_transfer(neighbors=neighbors,
                        original_cell_type_column=original_cell_type_column,
                        num_cell_types=len(most_common_cell_types),
@@ -14759,20 +14722,14 @@ class SingleCell:
         # Map the cell-type codes back to their labels by gathering from
         # `most_common_cell_types`, preserving the original dtype and category
         # order. Also convert cell-type confidences to Series.
-        cell_types = most_common_cell_types\
-            .gather(cell_types)\
-            .rename(cell_type_column)
-        confidences = pl.Series(confidence_column, confidences)
+        columns = [
+            most_common_cell_types.gather(cell_types).rename(cell_type_column),
+            pl.Series(confidence_column, confidences)]
         if next_best:
-            next_best_cell_types = most_common_cell_types\
-                .gather(next_best_cell_types)\
-                .rename(next_best_cell_type_column)
-            next_best_confidences = \
-                pl.Series(next_best_confidence_column, next_best_confidences)
-            columns = cell_types, confidences, next_best_cell_types, \
-                next_best_confidences
-        else:
-            columns = cell_types, confidences
+            columns += [
+                most_common_cell_types.gather(next_best_cell_types).rename(
+                    next_best_cell_type_column),
+                pl.Series(next_best_confidence_column, next_best_confidences)]
 
         # Add the cell-type labels and confidences to `self.obs`. If
         # `QC_column` was specified, back-project from QCed cells to all cells,

@@ -36,6 +36,8 @@ cdef extern from "<cmath>" namespace "std" nogil:
     double log1p(double x) noexcept
     float log2(float x) noexcept
     double log2(double x) noexcept
+    float nearbyint(float x) noexcept
+    double nearbyint(double x) noexcept
     float pow(float x, float y) noexcept
     double pow(double x, double y) noexcept
     float sin(float x) noexcept

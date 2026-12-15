@@ -3,6 +3,7 @@
 from cpython.exc cimport PyErr_CheckSignals
 from cython.parallel cimport parallel, prange, threadid
 from libc.float cimport FLT_MAX
+from libc.string cimport memset
 from libcpp.vector cimport vector
 from .cyutils cimport min_heap_replace_top, min_heap_sort, \
     partial_distances, randint, srand
@@ -196,9 +197,13 @@ def kmeans(const float[:, ::1] X,
         padded_dimensions = num_quads * 4
     cdef unsigned num_centroid_panels = (num_clusters + 15) >> 4
     cdef unsigned cluster_tile_size = 1, iteration, num_empty, block_index, \
-        i, j, d, cluster, start, end, index, cell
-    cdef bint need_final_e = cluster_labels.shape[0] != 0, \
-        need_norms = num_kmeans_iterations > 2, any_empty
+        i, j, d, cluster, start, end, index, cell, attempt, \
+        num_m_step_blocks = 384
+    cdef bint need_final_e = cluster_labels is not None, \
+        need_norms = num_kmeans_iterations > 2, any_empty, \
+        use_block_m_step = \
+            <unsigned long long> num_clusters * num_dimensions <= 16384 and \
+            num_cells >= 4096
     cdef bint use_8bit = \
         has_int8_simd() and num_dimensions >= 16 and num_clusters >= 16
     cdef float squared_norm, inv_count
@@ -209,16 +214,19 @@ def kmeans(const float[:, ::1] X,
     cdef numa_vector[unsigned_] internal_labels_buffer, sorted_cells_buffer
     cdef numa_vector[signed_char_] quantized_X_buffer
     cdef numa_vector[int] query_sums_buffer
-    cdef uninitialized_vector[unsigned_] internal_counts_buffer, offsets_buffer
+    cdef uninitialized_vector[unsigned_] internal_counts_buffer, \
+        offsets_buffer, block_counts_buffer
     cdef uninitialized_vector[double] block_norm_sums_buffer
     cdef uninitialized_vector[float] centroid_norms_fp32_buffer, \
-        centroid_scales_buffer, centroid_norms_buffer
+        centroid_scales_buffer, centroid_norms_buffer, block_centroids_buffer
     cdef uninitialized_vector[unsigned_char_] centroid_panels_buffer
     cdef unsigned long long[::1] bitset
     cdef float[::1] min_distances, query_scales, centroid_norms_fp32, \
         centroid_scales, centroid_norms
+    cdef float[:, :, ::1] block_centroids
     cdef double[::1] block_norm_sums
     cdef unsigned[::1] offsets, sorted_cells
+    cdef unsigned[:, ::1] block_counts
     cdef signed char[:, ::1] quantized_X
     cdef int[::1] query_sums
     cdef unsigned char[::1] centroid_panels
@@ -247,23 +255,35 @@ def kmeans(const float[:, ::1] X,
     min_distances = <float[:num_cells]> min_distances_buffer.data()
 
     # Bind internal buffers for any omitted outputs; callers that only need
-    # the final centroids (such as `harmonize()`) pass empty `cluster_labels`
-    # and `num_cells_per_cluster` arrays to skip the final E-step.
+    # the final centroids (such as `harmonize()`) pass `None` for
+    # `cluster_labels` and `num_cells_per_cluster` to skip the final E-step.
     if not need_final_e:
         internal_labels_buffer = numa_vector[unsigned_](num_threads)
         internal_labels_buffer.resize(num_cells)
         cluster_labels = <unsigned[:num_cells]> internal_labels_buffer.data()
 
-    if num_cells_per_cluster.shape[0] == 0:
+    if num_cells_per_cluster is None:
         internal_counts_buffer.resize(num_clusters)
         num_cells_per_cluster = \
             <unsigned[:num_clusters]> internal_counts_buffer.data()
 
-    offsets_buffer.resize(num_clusters + 1)
-    offsets = <unsigned[:num_clusters + 1]> offsets_buffer.data()
-    sorted_cells_buffer = numa_vector[unsigned_](num_threads)
-    sorted_cells_buffer.resize(num_cells)
-    sorted_cells = <unsigned[:num_cells]> sorted_cells_buffer.data()
+    if use_block_m_step:
+        block_centroids_buffer.resize(
+            <unsigned long long> num_m_step_blocks * num_clusters *
+            num_dimensions)
+        block_centroids = \
+            <float[:num_m_step_blocks, :num_clusters, :num_dimensions]> \
+            block_centroids_buffer.data()
+        block_counts_buffer.resize(
+            <unsigned long long> num_m_step_blocks * num_clusters)
+        block_counts = <unsigned[:num_m_step_blocks, :num_clusters]> \
+            block_counts_buffer.data()
+    if need_final_e or not use_block_m_step:
+        offsets_buffer.resize(num_clusters + 1)
+        offsets = <unsigned[:num_clusters + 1]> offsets_buffer.data()
+        sorted_cells_buffer = numa_vector[unsigned_](num_threads)
+        sorted_cells_buffer.resize(num_cells)
+        sorted_cells = <unsigned[:num_cells]> sorted_cells_buffer.data()
 
     if need_norms:
         block_norm_sums_buffer.resize(num_blocks)
@@ -356,41 +376,112 @@ def kmeans(const float[:, ::1] X,
                             min_distances, fp32_chunk_size, cluster_tile_size,
                             num_threads)
 
-            # Deterministic parallel counting-sort M-step: updates `centroids`
-            # in place using exact FP32 summation in ascending cell-index order
-            # (eliminating the per-chunk and `centroids_new` buffers).
-            counting_sort_labels(cluster_labels, num_cells_per_cluster,
-                                 offsets, sorted_cells, True, num_threads)
-
-            any_empty = False
-            for i in range(num_clusters):
-                if num_cells_per_cluster[i] == 0:
-                    any_empty = True
-                    break
-
-            if any_empty:
-                num_empty = relocate_empty_clusters(
-                    X, cluster_labels, centroids, num_cells_per_cluster)
+            if use_block_m_step:
+                # For small K (e.g. Harmony's K <= 100), accumulate per-block
+                # sums in a fixed number of contiguous cell blocks so `X` is
+                # read sequentially and NUMA-locally across all threads, then
+                # reduce in ascending block order for bit-exact determinism.
+                for attempt in range(2):
+                    for block_index in prange(num_m_step_blocks,
+                                              num_threads=num_threads):
+                        block_start = <unsigned long long> block_index * \
+                            num_cells / num_m_step_blocks
+                        block_end = <unsigned long long> (block_index + 1) * \
+                            num_cells / num_m_step_blocks
+                        memset(&block_counts[block_index, 0], 0,
+                               num_clusters * sizeof(unsigned))
+                        memset(&block_centroids[block_index, 0, 0], 0,
+                               <unsigned long long> num_clusters *
+                               num_dimensions * sizeof(float))
+                        for cell_index in range(block_start, block_end):
+                            cluster = cluster_labels[cell_index]
+                            block_counts[block_index, cluster] += 1
+                            for d in range(num_dimensions):
+                                block_centroids[block_index, cluster, d] = \
+                                    block_centroids[block_index, cluster, d] \
+                                    + X[cell_index, d]
+                    any_empty = False
+                    for cluster in range(num_clusters):
+                        num_cells_per_cluster[cluster] = 0
+                        for block_index in range(num_m_step_blocks):
+                            num_cells_per_cluster[cluster] += \
+                                block_counts[block_index, cluster]
+                        if num_cells_per_cluster[cluster] == 0:
+                            any_empty = True
+                    if not any_empty or attempt == 1:
+                        break
+                    num_empty = relocate_empty_clusters(
+                        X, cluster_labels, centroids, num_cells_per_cluster)
+                    if num_empty:
+                        break
                 if not num_empty:
-                    counting_sort_labels(
-                        cluster_labels, num_cells_per_cluster, offsets,
-                        sorted_cells, True, num_threads)
-
-            if not num_empty:
-                for cluster in prange(num_clusters, num_threads=num_threads):
-                    start = offsets[cluster]
-                    end = offsets[cluster + 1]
-                    for d in range(num_dimensions):
-                        centroids[cluster, d] = <float> 0
-                    for index in range(start, end):
-                        cell = sorted_cells[index]
+                    for cluster in prange(num_clusters,
+                                          num_threads=num_threads):
+                        for d in range(num_dimensions):
+                            centroids[cluster, d] = 0
+                        for block_index in range(num_m_step_blocks):
+                            if block_counts[block_index, cluster]:
+                                for d in range(num_dimensions):
+                                    centroids[cluster, d] = \
+                                        centroids[cluster, d] + \
+                                        block_centroids[
+                                            block_index, cluster, d]
+                        inv_count = <float> 1 / num_cells_per_cluster[cluster]
                         for d in range(num_dimensions):
                             centroids[cluster, d] = \
-                                centroids[cluster, d] + X[cell, d]
-                    inv_count = <float> 1 / (end - start)
-                    for d in range(num_dimensions):
-                        centroids[cluster, d] = \
-                            centroids[cluster, d] * inv_count
+                                centroids[cluster, d] * inv_count
+            else:
+                # Deterministic parallel counting-sort M-step: updates
+                # `centroids` in place using exact FP32 summation in ascending
+                # cell-index order (eliminating the per-chunk and
+                # `centroids_new` buffers).
+                counting_sort_labels(cluster_labels, num_cells_per_cluster,
+                                     offsets, sorted_cells, True, num_threads)
+
+                any_empty = False
+                for i in range(num_clusters):
+                    if num_cells_per_cluster[i] == 0:
+                        any_empty = True
+                        break
+
+                if any_empty:
+                    num_empty = relocate_empty_clusters(
+                        X, cluster_labels, centroids, num_cells_per_cluster)
+                    if not num_empty:
+                        counting_sort_labels(
+                            cluster_labels, num_cells_per_cluster, offsets,
+                            sorted_cells, True, num_threads)
+
+                if not num_empty:
+                    for cluster in prange(num_clusters,
+                                          num_threads=num_threads):
+                        start = offsets[cluster]
+                        end = offsets[cluster + 1]
+                        for d in range(num_dimensions):
+                            centroids[cluster, d] = 0
+                        for index in range(start, end):
+                            cell = sorted_cells[index]
+                            for d in range(num_dimensions):
+                                centroids[cluster, d] = \
+                                    centroids[cluster, d] + X[cell, d]
+                        inv_count = <float> 1 / (end - start)
+                        for d in range(num_dimensions):
+                            centroids[cluster, d] = \
+                                centroids[cluster, d] * inv_count
+
+            if not num_empty and need_norms and \
+                    iteration + 1 < num_kmeans_iterations:
+                for block_index in prange(num_blocks, num_threads=num_threads):
+                    block_start = <unsigned long long> block_index * block_size
+                    block_end = min(block_start + block_size, num_cells)
+                    block_sum = 0
+                    for cell_index in range(block_start, block_end):
+                        block_sum = block_sum + \
+                            <double> min_distances[cell_index]
+                    block_norm_sums[block_index] = block_sum
+                total_min_distance = sum_of_squared_norms
+                for block_index in range(num_blocks):
+                    total_min_distance += block_norm_sums[block_index]
 
         if num_empty:
             error_message = (
@@ -406,9 +497,6 @@ def kmeans(const float[:, ::1] X,
             break
 
         if need_norms:
-            total_min_distance = sum_of_squared_norms
-            for cell_index in range(num_cells):
-                total_min_distance += <double> min_distances[cell_index]
             if iteration > 1 and \
                     old_total_min_distance - total_min_distance < \
                     <double> tolerance * old_total_min_distance:
