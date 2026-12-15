@@ -15,8 +15,9 @@ from .de import DE, _check_cell_types_for_save
 from .threadpoolctl import threadpool_limits
 from .type_aliases import Indexer, Scalar, SingleCellColumn, PseudobulkColumn
 from .utils import array_equal, bonferroni, cast_to_Enum, check_bounds, \
-    check_dtype, check_seed, check_type, check_types, concatenate, fdr, \
-    import_cython, is_in, max_threads, plural, process_num_threads, to_tuple, \
+    check_dtype, check_seed, check_type, check_types, check_unique_names, \
+    concatenate, fdr, import_cython, is_in, max_threads, parallel_copy, \
+    parallel_subset_2d, plural, process_num_threads, to_tuple, \
     to_tuple_checked, unsigned_view, FLOAT_DTYPES, INTEGER_DTYPES, \
     NUMERIC_DTYPES, X_DTYPES
 from .validated_dict import Obs, Var, X_
@@ -790,15 +791,24 @@ class Pseudobulk:
                 raise ValueError(error_message)
             dtype = subitem.dtype
             if dtype in (pl.String, pl.Enum, pl.Categorical):
+                first_column = df.columns[0]
                 names_dtype = df[:, 0].dtype
                 original_subitem = subitem
                 if dtype != names_dtype:
                     subitem = subitem.cast(names_dtype, strict=False)
+                right = df.select(
+                    pl.col(first_column),
+                    _Pseudobulk_index=pl.int_range(pl.len(), dtype=pl.UInt32))
+                # Polars builds its left-join hash table on the right table,
+                # which is slow when `df` is much larger than `subitem`;
+                # prefiltering `right` with `is_in()` shrinks it first
+                if len(df) >= 4_000 and len(subitem) < len(df) // 4:
+                    right = right.filter(
+                        pl.col(first_column).is_in(subitem.implode()))
                 indices = subitem\
-                    .to_frame(df.columns[0])\
-                    .join(df.with_columns(_Pseudobulk_index=pl.int_range(
-                              pl.len(), dtype=pl.UInt32)),
-                          on=df.columns[0], how='left', maintain_order='left')\
+                    .to_frame(first_column)\
+                    .join(right, on=first_column, how='left',
+                          maintain_order='left')\
                     ['_Pseudobulk_index']
                 if indices.null_count():
                     error_message = \
@@ -929,8 +939,26 @@ class Pseudobulk:
                 rows = rows.to_numpy()
             else:
                 obs[cell_type] = self._obs[cell_type][rows]
+                if not isinstance(rows, slice):
+                    rows = np.asarray(rows)
+            rows_is_slice = isinstance(rows, slice)
+            if not rows_is_slice:
+                if rows.dtype == bool:
+                    rows = np.flatnonzero(rows).astype(np.uint32)
+                elif rows.dtype.kind == 'i' and len(rows) > 0 and \
+                        rows.min() < 0:
+                    rows = np.where(
+                        rows < 0, rows + len(self._obs[cell_type]),
+                        rows).astype(np.uint32)
+            cell_type_X = self._X[cell_type]
             if len(item) == 2:
-                X[cell_type] = self._X[cell_type][rows]
+                X[cell_type] = cell_type_X[rows] if rows_is_slice else \
+                    parallel_subset_2d(
+                        cell_type_X, rows,
+                        process_num_threads(
+                            self._num_threads,
+                            num_bytes=len(rows) * cell_type_X.shape[1] *
+                            cell_type_X.itemsize))
                 var[cell_type] = self._var[cell_type]
             else:
                 columns = self._getitem_process(item, 2, self._var[cell_type])
@@ -941,10 +969,29 @@ class Pseudobulk:
                     columns = columns.to_numpy()
                 else:
                     var[cell_type] = self._var[cell_type][columns]
-                X[cell_type] = self._X[cell_type][rows, columns] \
-                    if isinstance(rows, slice) or \
-                       isinstance(columns, slice) else \
-                    self._X[cell_type][np.ix_(rows, columns)]
+                    if not isinstance(columns, slice):
+                        columns = np.asarray(columns)
+                cols_is_slice = isinstance(columns, slice)
+                if not cols_is_slice:
+                    if columns.dtype == bool:
+                        columns = np.flatnonzero(columns).astype(np.uint32)
+                    elif columns.dtype.kind == 'i' and len(columns) > 0 and \
+                            columns.min() < 0:
+                        columns = np.where(
+                            columns < 0, columns + len(self._var[cell_type]),
+                            columns).astype(np.uint32)
+                if (not rows_is_slice or rows == slice(None)) and \
+                        (not cols_is_slice or columns == slice(None)) and \
+                        not (rows_is_slice and cols_is_slice):
+                    num_bytes = len(obs[cell_type]) * len(var[cell_type]) * \
+                        cell_type_X.itemsize
+                    X[cell_type] = parallel_subset_2d(
+                        cell_type_X, None if rows_is_slice else rows,
+                        process_num_threads(
+                            self._num_threads, num_bytes=num_bytes),
+                        col_indices=None if cols_is_slice else columns)
+                else:
+                    X[cell_type] = cell_type_X[rows, columns]
         return Pseudobulk(X=X, obs=obs, var=var, num_threads=self._num_threads)
 
     def sample(self, cell_type: str, sample: str, /) -> np.ndarray:
@@ -1091,7 +1138,10 @@ class Pseudobulk:
             self._var[cell_type].write_parquet(
                 os.path.join(directory, f'{cell_type}.var.parquet'))
 
-    def copy(self, *, deep: bool = False) -> Pseudobulk:
+    def copy(self,
+             *,
+             deep: bool = False,
+             num_threads: int | np.integer | None = None) -> Pseudobulk:
         """
         Make a copy of this Pseudobulk dataset.
 
@@ -1104,15 +1154,35 @@ class Pseudobulk:
                   copy of the data, rather than the same data. When
                   `deep=False`, any modifications to the underlying count
                   matrix will modify both the original and the copy.
+            num_threads: the number of threads to use when making a deep copy
+                         of `X`. Set `num_threads=-1` to use all available
+                         cores, as determined by
+                         [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
+                         By default (`num_threads=None`), use
+                         `self.num_threads` cores. Does not affect the copied
+                         Pseudobulk dataset's `num_threads`; this will always
+                         be the same as the original dataset's `num_threads`.
+                         Can only be specified when `deep=True`.
 
         Returns:
             A copy of the Pseudobulk dataset.
         """
         check_type(deep, 'deep', bool, 'Boolean')
-        return Pseudobulk(X={cell_type: cell_type_X.copy()
-                             for cell_type, cell_type_X in self._X.items()}
-                            if deep else self._X,
-                          obs=self._obs, var=self._var,
+        if deep:
+            num_threads = process_num_threads(
+                num_threads, default=self._num_threads)
+            X = {cell_type: parallel_copy(
+                     cell_type_X,
+                     process_num_threads(
+                         num_threads, num_bytes=cell_type_X.nbytes))
+                 for cell_type, cell_type_X in self._X.items()}
+        else:
+            if num_threads is not None:
+                error_message = \
+                    'num_threads can only be specified when deep=True'
+                raise ValueError(error_message)
+            X = self._X
+        return Pseudobulk(X=X, obs=self._obs, var=self._var,
                           num_threads=self._num_threads)
 
     def to_df(self,
@@ -1283,7 +1353,8 @@ class Pseudobulk:
                    *more_datasets: Pseudobulk,
                    dataset_column: str | None = None,
                    dataset_labels: Iterable[str] | None = None,
-                   flexible: bool = False) -> Pseudobulk:
+                   flexible: bool = False,
+                   num_threads: int | np.integer | None = None) -> Pseudobulk:
         """
         Concatenate one or more other Pseudobulk datasets with this one,
         sample-wise. All datasets must have the same cell types, and all
@@ -1325,6 +1396,15 @@ class Pseudobulk:
             flexible: whether to subset to genes and columns of `obs` and `var`
                       common to all datasets before concatenating, rather than
                       raising an error on any mismatches
+            num_threads: the number of threads to use when concatenating. Set
+                         `num_threads=-1` to use all available cores, as
+                         determined by
+                         [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
+                         By default (`num_threads=None`), use
+                         `self.num_threads` cores. Does not affect the
+                         concatenated Pseudobulk dataset's `num_threads`; this
+                         will always be the same as the first dataset's
+                         `num_threads`.
 
         Returns:
             The concatenated Pseudobulk dataset.
@@ -1337,6 +1417,8 @@ class Pseudobulk:
             raise ValueError(error_message)
         check_types(datasets[1:], 'datasets', Pseudobulk,
                     'Pseudobulk datasets')
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
         if dataset_column is not None:
             check_type(dataset_column, 'dataset_column', str, 'a string')
             if any(dataset_column in obs for dataset in datasets
@@ -1430,13 +1512,13 @@ class Pseudobulk:
                         f'no genes are shared across all Pseudobulk datasets '
                         f'for cell type {cell_type!r}')
                     raise ValueError(error_message)
-                cell_type_X = []
+                gene_indices_list = []
                 cell_type_var = []
                 for dataset in datasets:
                     if len(genes_in_common) == len(dataset._var[cell_type]) \
                             and dataset._var[cell_type][:, 0].equals(
                                 genes_in_common):
-                        cell_type_X.append(dataset._X[cell_type])
+                        gene_indices_list.append(None)
                         cell_type_var.append(dataset._var[cell_type])
                     else:
                         gene_indices = genes_in_common\
@@ -1446,8 +1528,7 @@ class Pseudobulk:
                                   on=var_names_name, how='left',
                                   maintain_order='left')\
                             ['_Pseudobulk_index']
-                        cell_type_X.append(
-                            dataset._X[cell_type][:, gene_indices.to_numpy()])
+                        gene_indices_list.append(gene_indices.to_numpy())
                         cell_type_var.append(
                             dataset._var[cell_type][gene_indices])
 
@@ -1521,7 +1602,7 @@ class Pseudobulk:
                             f'columns in obs for cell type {cell_type!r}, '
                             f'with the same data types, unless flexible=True')
                         raise ValueError(error_message)
-                cell_type_X = [dataset._X[cell_type] for dataset in datasets]
+                gene_indices_list = None
                 cell_type_obs = [dataset._obs[cell_type]
                                  for dataset in datasets]
 
@@ -1535,14 +1616,18 @@ class Pseudobulk:
 
             # Concatenate
             obs[cell_type] = pl.concat(cell_type_obs)
-            num_unique = obs[cell_type][:, 0].n_unique()
-            if num_unique < len(obs[cell_type]):
-                error_message = (
-                    f'obs_names contains {len(obs[cell_type]) - num_unique:,} '
-                    f'duplicates after concatenation for cell type '
-                    f'{cell_type!r}')
-                raise ValueError(error_message)
-            X[cell_type] = np.vstack(cell_type_X)
+            check_unique_names(
+                obs[cell_type][:, 0], 'obs_names', num_threads,
+                suffix=f' for cell type {cell_type!r}')
+            arrays = [dataset._X[cell_type] for dataset in datasets]
+            output_dtype = np.result_type(*(array.dtype for array in arrays))
+            cell_type_threads = process_num_threads(
+                num_threads,
+                num_bytes=len(obs[cell_type]) * len(cell_type_var) *
+                output_dtype.itemsize)
+            X[cell_type] = concatenate(
+                arrays, num_threads=cell_type_threads,
+                output_dtype=output_dtype, col_indices=gene_indices_list)
             var[cell_type] = cell_type_var
         return Pseudobulk(X=X, obs=obs, var=var, num_threads=self._num_threads)
 
@@ -1552,7 +1637,8 @@ class Pseudobulk:
                    *more_datasets: Pseudobulk,
                    dataset_column: str | None = None,
                    dataset_labels: Iterable[str] | None = None,
-                   flexible: bool = False) -> Pseudobulk:
+                   flexible: bool = False,
+                   num_threads: int | np.integer | None = None) -> Pseudobulk:
         """
         Concatenate one or more other Pseudobulk datasets with this one,
         gene-wise. This is much less common than the sample-wise concatenation
@@ -1595,6 +1681,15 @@ class Pseudobulk:
             flexible: whether to subset to samples and columns of `obs` and
                       `var` common to all datasets before concatenating, rather
                       than raising an error on any mismatches
+            num_threads: the number of threads to use when concatenating. Set
+                         `num_threads=-1` to use all available cores, as
+                         determined by
+                         [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
+                         By default (`num_threads=None`), use
+                         `self.num_threads` cores. Does not affect the
+                         concatenated Pseudobulk dataset's `num_threads`; this
+                         will always be the same as the first dataset's
+                         `num_threads`.
 
         Returns:
             The concatenated Pseudobulk dataset.
@@ -1607,6 +1702,8 @@ class Pseudobulk:
             raise ValueError(error_message)
         check_types(datasets[1:], 'datasets', Pseudobulk,
                     'Pseudobulk datasets')
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
         if dataset_column is not None:
             check_type(dataset_column, 'dataset_column', str, 'a string')
             if any(dataset_column in var for dataset in datasets
@@ -1700,13 +1797,13 @@ class Pseudobulk:
                         f'no samples are shared across all Pseudobulk '
                         f'datasets for cell type {cell_type!r}')
                     raise ValueError(error_message)
-                cell_type_X = []
+                sample_indices_list = []
                 cell_type_obs = []
                 for dataset in datasets:
                     if len(samples_in_common) == len(dataset._obs[cell_type]) \
                         and dataset._obs[cell_type][:, 0].equals(
                             samples_in_common):
-                        cell_type_X.append(dataset._X[cell_type])
+                        sample_indices_list.append(None)
                         cell_type_obs.append(dataset._obs[cell_type])
                     else:
                         sample_indices = samples_in_common\
@@ -1716,8 +1813,7 @@ class Pseudobulk:
                                   on=obs_names_name, how='left',
                                   maintain_order='left')\
                             ['_Pseudobulk_index']
-                        cell_type_X.append(
-                            dataset._X[cell_type][sample_indices.to_numpy()])
+                        sample_indices_list.append(sample_indices.to_numpy())
                         cell_type_obs.append(
                             dataset._obs[cell_type][sample_indices])
 
@@ -1791,7 +1887,7 @@ class Pseudobulk:
                             f'columns in var for cell type {cell_type!r}, '
                             f'with the same data types, unless flexible=True')
                         raise ValueError(error_message)
-                cell_type_X = [dataset._X[cell_type] for dataset in datasets]
+                sample_indices_list = None
                 cell_type_var = [dataset._var[cell_type]
                                  for dataset in datasets]
 
@@ -1805,14 +1901,19 @@ class Pseudobulk:
 
             # Concatenate
             var[cell_type] = pl.concat(cell_type_var)
-            num_unique = var[cell_type][:, 0].n_unique()
-            if num_unique < len(var[cell_type]):
-                error_message = (
-                    f'var_names contains {len(var[cell_type]) - num_unique:,} '
-                    f'duplicates after concatenation for cell type '
-                    f'{cell_type!r}')
-                raise ValueError(error_message)
-            X[cell_type] = np.hstack(cell_type_X)
+            check_unique_names(
+                var[cell_type][:, 0], 'var_names', num_threads,
+                suffix=f' for cell type {cell_type!r}')
+            arrays = [dataset._X[cell_type] for dataset in datasets]
+            output_dtype = np.result_type(*(array.dtype for array in arrays))
+            cell_type_threads = process_num_threads(
+                num_threads,
+                num_bytes=len(cell_type_obs) * len(var[cell_type]) *
+                output_dtype.itemsize)
+            X[cell_type] = concatenate(
+                arrays, num_threads=cell_type_threads,
+                output_dtype=output_dtype, axis=1,
+                row_indices=sample_indices_list)
             obs[cell_type] = cell_type_obs
         return Pseudobulk(X=X, obs=obs, var=var, num_threads=self._num_threads)
 
@@ -2136,6 +2237,7 @@ class Pseudobulk:
                                 list[bool] | np.ndarray[np.dtype[np.bool_]],
                    cell_types: str | Iterable[str] | None = None,
                    excluded_cell_types: str | Iterable[str] | None = None,
+                   num_threads: int | np.integer | None = None,
                    **constraints: Any) -> Pseudobulk:
         """
         Equivalent to
@@ -2152,6 +2254,14 @@ class Pseudobulk:
             excluded_cell_types: one or more cell types to exclude from the
                                  operation; mutually exclusive with
                                  `cell_types`
+            num_threads: the number of threads to use when subsetting `X`. Set
+                         `num_threads=-1` to use all available cores, as
+                         determined by
+                         [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
+                         By default (`num_threads=None`), use
+                         `self.num_threads` cores. Does not affect the filtered
+                         Pseudobulk dataset's `num_threads`; this will always
+                         be the same as the original dataset's `num_threads`.
             **constraints: column filters: `name=value` filters to samples
                            where the column named `name` has the value `value`
 
@@ -2161,6 +2271,8 @@ class Pseudobulk:
         """
         cell_types = \
             set(self._process_cell_types(cell_types, excluded_cell_types))
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
         X = {}
         obs = {}
         for cell_type in self._obs:
@@ -2169,8 +2281,14 @@ class Pseudobulk:
                     .with_columns(_Pseudobulk_index=pl.int_range(
                         pl.len(), dtype=pl.UInt32))\
                     .filter(*predicates, **constraints)
-                X[cell_type] = self._X[cell_type][
-                    obs[cell_type]['_Pseudobulk_index'].to_numpy()]
+                cell_type_X = self._X[cell_type]
+                indices = obs[cell_type]['_Pseudobulk_index'].to_numpy()
+                X[cell_type] = parallel_subset_2d(
+                    cell_type_X, indices,
+                    process_num_threads(
+                        num_threads,
+                        num_bytes=len(indices) * cell_type_X.shape[1] *
+                        cell_type_X.itemsize))
                 obs[cell_type] = obs[cell_type].drop('_Pseudobulk_index')
             else:
                 X[cell_type] = self._X[cell_type]
@@ -2184,6 +2302,7 @@ class Pseudobulk:
                                 list[bool] | np.ndarray[np.dtype[np.bool_]],
                    cell_types: str | Iterable[str] | None = None,
                    excluded_cell_types: str | Iterable[str] | None = None,
+                   num_threads: int | np.integer | None = None,
                    **constraints: Any) -> Pseudobulk:
         """
         Equivalent to
@@ -2200,6 +2319,14 @@ class Pseudobulk:
             excluded_cell_types: one or more cell types to exclude from the
                                  operation; mutually exclusive with
                                  `cell_types`
+            num_threads: the number of threads to use when subsetting `X`. Set
+                         `num_threads=-1` to use all available cores, as
+                         determined by
+                         [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
+                         By default (`num_threads=None`), use
+                         `self.num_threads` cores. Does not affect the filtered
+                         Pseudobulk dataset's `num_threads`; this will always
+                         be the same as the original dataset's `num_threads`.
             **constraints: column filters: `name=value` filters to genes
                            where the column named `name` has the value `value`
 
@@ -2209,6 +2336,8 @@ class Pseudobulk:
         """
         cell_types = \
             set(self._process_cell_types(cell_types, excluded_cell_types))
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
         X = {}
         var = {}
         for cell_type in self._var:
@@ -2217,8 +2346,15 @@ class Pseudobulk:
                     .with_columns(_Pseudobulk_index=pl.int_range(
                         pl.len(), dtype=pl.UInt32))\
                     .filter(*predicates, **constraints)
-                X[cell_type] = self._X[cell_type][
-                    :, var[cell_type]['_Pseudobulk_index'].to_numpy()]
+                cell_type_X = self._X[cell_type]
+                indices = var[cell_type]['_Pseudobulk_index'].to_numpy()
+                X[cell_type] = parallel_subset_2d(
+                    cell_type_X, None,
+                    process_num_threads(
+                        num_threads,
+                        num_bytes=cell_type_X.shape[0] * len(indices) *
+                        cell_type_X.itemsize),
+                    col_indices=indices)
                 var[cell_type] = var[cell_type].drop('_Pseudobulk_index')
             else:
                 X[cell_type] = self._X[cell_type]
@@ -2695,10 +2831,17 @@ class Pseudobulk:
         """
         cell_types = \
             set(self._process_cell_types(cell_types, excluded_cell_types))
-        return Pseudobulk(X={cell_type: X.astype(dtype)
-                                        if cell_type in cell_types else X
-                             for cell_type, X in self._X.items()},
-                          obs=self._obs, var=self._var,
+        output_dtype = np.dtype(dtype)
+        X_cast = {
+            cell_type: parallel_copy(
+                cell_type_X,
+                process_num_threads(
+                    self._num_threads,
+                    num_bytes=cell_type_X.size * output_dtype.itemsize),
+                output_dtype)
+            if cell_type in cell_types else cell_type_X
+            for cell_type, cell_type_X in self._X.items()}
+        return Pseudobulk(X=X_cast, obs=self._obs, var=self._var,
                           num_threads=self._num_threads)
 
     def cast_obs(self,
@@ -3139,7 +3282,9 @@ class Pseudobulk:
                                  dict[str, PseudobulkColumn | None] = None,
                       subsample_column: str | None = None,
                       seed: int | np.integer = 0,
-                      overwrite: bool = False) -> Pseudobulk:
+                      overwrite: bool = False,
+                      num_threads: int | np.integer | None = None) -> \
+            Pseudobulk:
         """
         Subsample a specific number or fraction of samples.
 
@@ -3176,6 +3321,16 @@ class Pseudobulk:
             overwrite: if `True`, overwrite `subsample_column` if already
                        present in `obs`, instead of raising an error. Must be
                        `False` when `subsample_column` is `None`.
+            num_threads: the number of threads to use when subsetting `X` to
+                         the sampled samples. Set `num_threads=-1` to use all
+                         available cores, as determined by
+                         [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
+                         By default (`num_threads=None`), use
+                         `self.num_threads` cores. Does not affect the
+                         subsampled Pseudobulk dataset's `num_threads`; this
+                         will always be the same as the original dataset's
+                         `num_threads`. Can only be specified when
+                         `subsample_column` is `None`.
 
         Returns:
             A new Pseudobulk dataset subset to the subsampled cells, or if
@@ -3186,6 +3341,11 @@ class Pseudobulk:
             set(self._process_cell_types(cell_types, excluded_cell_types))
         check_type(overwrite, 'overwrite', bool, 'Boolean')
         if subsample_column is not None:
+            if num_threads is not None:
+                error_message = (
+                    'num_threads can only be specified when subsample_column '
+                    'is None')
+                raise ValueError(error_message)
             check_type(subsample_column, 'subsample_column', str, 'a string')
             if not overwrite:
                 for cell_type in cell_types:
@@ -3292,6 +3452,8 @@ class Pseudobulk:
         obs = {}
         rng = np.random.default_rng(seed)
         if subsample_column is None:
+            num_threads = process_num_threads(
+                num_threads, default=self._num_threads)
             X = {}
             for cell_type, cell_type_obs in self._obs.items():
                 if cell_type in cell_types:
@@ -3301,8 +3463,14 @@ class Pseudobulk:
                                 pl.len(), dtype=pl.UInt32),
                             _Pseudobulk_rand=rng.random(len(cell_type_obs)))\
                         .filter(expressions[cell_type])
-                    X[cell_type] = self._X[cell_type][
-                        cell_type_obs['_Pseudobulk_index'].to_numpy()]
+                    cell_type_X = self._X[cell_type]
+                    indices = cell_type_obs['_Pseudobulk_index'].to_numpy()
+                    X[cell_type] = parallel_subset_2d(
+                        cell_type_X, indices,
+                        process_num_threads(
+                            num_threads,
+                            num_bytes=len(indices) * cell_type_X.shape[1] *
+                            cell_type_X.itemsize))
                     obs[cell_type] = cell_type_obs\
                         .drop('_Pseudobulk_index', '_Pseudobulk_rand')
                 else:
@@ -3335,7 +3503,9 @@ class Pseudobulk:
                                  dict[str, PseudobulkColumn | None] = None,
                       subsample_column: str | None = None,
                       seed: int | np.integer = 0,
-                      overwrite: bool = False) -> Pseudobulk:
+                      overwrite: bool = False,
+                      num_threads: int | np.integer | None = None) -> \
+            Pseudobulk:
         """
         Subsample a specific number or fraction of genes.
 
@@ -3372,6 +3542,16 @@ class Pseudobulk:
             overwrite: if `True`, overwrite `subsample_column` if already
                        present in `var`, instead of raising an error. Must be
                        `False` when `subsample_column` is `None`.
+            num_threads: the number of threads to use when subsetting `X` to
+                         the sampled genes. Set `num_threads=-1` to use all
+                         available cores, as determined by
+                         [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
+                         By default (`num_threads=None`), use
+                         `self.num_threads` cores. Does not affect the
+                         subsampled Pseudobulk dataset's `num_threads`; this
+                         will always be the same as the original dataset's
+                         `num_threads`. Can only be specified when
+                         `subsample_column` is `None`.
 
         Returns:
             A new Pseudobulk dataset subset to the subsampled genes, or if
@@ -3382,6 +3562,11 @@ class Pseudobulk:
             set(self._process_cell_types(cell_types, excluded_cell_types))
         check_type(overwrite, 'overwrite', bool, 'Boolean')
         if subsample_column is not None:
+            if num_threads is not None:
+                error_message = (
+                    'num_threads can only be specified when subsample_column '
+                    'is None')
+                raise ValueError(error_message)
             check_type(subsample_column, 'subsample_column', str, 'a string')
             if not overwrite:
                 for cell_type in cell_types:
@@ -3488,6 +3673,8 @@ class Pseudobulk:
         var = {}
         rng = np.random.default_rng(seed)
         if subsample_column is None:
+            num_threads = process_num_threads(
+                num_threads, default=self._num_threads)
             X = {}
             for cell_type, cell_type_var in self._var.items():
                 if cell_type in cell_types:
@@ -3497,8 +3684,15 @@ class Pseudobulk:
                                 pl.len(), dtype=pl.UInt32),
                             _Pseudobulk_rand=rng.random(len(cell_type_var)))\
                         .filter(expressions[cell_type])
-                    X[cell_type] = self._X[cell_type][
-                        :, cell_type_var['_Pseudobulk_index'].to_numpy()]
+                    cell_type_X = self._X[cell_type]
+                    indices = cell_type_var['_Pseudobulk_index'].to_numpy()
+                    X[cell_type] = parallel_subset_2d(
+                        cell_type_X, None,
+                        process_num_threads(
+                            num_threads,
+                            num_bytes=cell_type_X.shape[0] * len(indices) *
+                            cell_type_X.itemsize),
+                        col_indices=indices)
                     var[cell_type] = cell_type_var\
                         .drop('_Pseudobulk_index', '_Pseudobulk_rand')
                 else:
@@ -5118,8 +5312,7 @@ class Pseudobulk:
                     cell_types: str | Iterable[str] | None = None,
                     excluded_cell_types: str | Iterable[str] | None = None,
                     error_if_int: bool = True,
-                    verbose: bool = False,
-                    num_threads: int | np.integer | None = None) -> Pseudobulk:
+                    verbose: bool = False) -> Pseudobulk:
         """
         Regress out covariates from `obs`. Must be run after `log_cpm()`.
 
@@ -5193,14 +5386,6 @@ class Pseudobulk:
                           integer (indicating the user may not have run
                           `log_cpm()` yet)
             verbose: whether to print out details of the regressing-out process
-            num_threads: the number of threads to use when regressing out. Set
-                         `num_threads=-1` to use all available cores, as
-                         determined by
-                         [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count),
-                         or leave unset to use `self.num_threads` cores. Does
-                         not affect the returned Pseudobulk dataset's
-                         `num_threads`; this will always be the same as the
-                         original dataset's `num_threads`.
 
         Returns:
             A new Pseudobulk dataset with covariates regressed out.
@@ -5316,12 +5501,6 @@ class Pseudobulk:
         # Check that `error_if_int` and `verbose` are Boolean
         check_type(error_if_int, 'error_if_int', bool, 'Boolean')
         check_type(verbose, 'verbose', bool, 'Boolean')
-
-        # Check that `num_threads` is a positive integer, -1 or `None`; if
-        # `None`, set to `self.num_threads`, and if -1, set to
-        # `os.cpu_count()`.
-        num_threads = process_num_threads(
-            num_threads, default=self._num_threads)
 
         # Compute residuals for each cell type
         with threadpool_limits(1):

@@ -54,14 +54,9 @@ def concat_obs(datasets: SingleCell | Iterable[SingleCell] |
         datasets = tuple(datasets) + more_datasets
         check_type(datasets[0], 'the first dataset', (SingleCell, Pseudobulk),
                    'a SingleCell or Pseudobulk dataset')
-    if isinstance(datasets[0], SingleCell):
-        return datasets[0].concat_obs(
-            datasets[1:], flexible=flexible, dataset_column=dataset_column,
-            dataset_labels=dataset_labels, num_threads=num_threads)
-    else:
-        return datasets[0].concat_obs(
-            datasets[1:], flexible=flexible, dataset_column=dataset_column,
-            dataset_labels=dataset_labels)
+    return datasets[0].concat_obs(
+        datasets[1:], flexible=flexible, dataset_column=dataset_column,
+        dataset_labels=dataset_labels, num_threads=num_threads)
 
 
 def concat_var(datasets: SingleCell | Iterable[SingleCell] |
@@ -113,11 +108,6 @@ def concat_var(datasets: SingleCell | Iterable[SingleCell] |
         datasets = tuple(datasets) + more_datasets
         check_type(datasets[0], 'the first dataset', (SingleCell, Pseudobulk),
                    'a SingleCell or Pseudobulk dataset')
-    if isinstance(datasets[0], SingleCell):
-        return datasets[0].concat_var(
-            datasets[1:], flexible=flexible, dataset_column=dataset_column,
-            dataset_labels=dataset_labels, num_threads=num_threads)
-    else:
-        return datasets[0].concat_var(
-            datasets[1:], flexible=flexible, dataset_column=dataset_column,
-            dataset_labels=dataset_labels)
+    return datasets[0].concat_var(
+        datasets[1:], flexible=flexible, dataset_column=dataset_column,
+        dataset_labels=dataset_labels, num_threads=num_threads)

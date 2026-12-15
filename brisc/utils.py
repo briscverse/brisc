@@ -15,6 +15,7 @@ import sys
 import threading
 import warnings
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import reduce
 from typing import Any, Literal, Sequence, Union
@@ -69,11 +70,13 @@ def import_cython(imports: dict[str, Union[str, Sequence[str]]]) -> None:
 
 
 import_cython({'cyutils': (
-    'bin_count', 'concatenate_dense', 'csr_hstack',
-    'get_count_at_least_threshold_csr', 'get_omp_dynamic',
-    'get_omp_thread_limit', 'getnnz_csr', 'getnnz_at_least_threshold_csr',
-    'greater_than_or_equal', 'numa_zeros', 'parallel_subset_1d_cython',
-    'parallel_subset_2d_cython', 'weighted_bin_count_float',
+    'bin_count', 'cast', 'concatenate_dense', 'concatenate_dense_cols',
+    'csr_hstack', 'csr_hstack_indptr', 'csr_vstack_subset_cols',
+    'csr_vstack_subset_cols_indptr', 'get_count_at_least_threshold_csr',
+    'get_omp_dynamic', 'get_omp_thread_limit', 'getnnz_csr',
+    'getnnz_at_least_threshold_csr', 'greater_than_or_equal', 'has_duplicates',
+    'numa_zeros', 'parallel_cumsum', 'parallel_subset_1d_cython',
+    'parallel_subset_2d_cython', 'split_by_group', 'weighted_bin_count_float',
     'weighted_bin_count_uint')})
 
 
@@ -90,7 +93,8 @@ def max_threads() -> int:
 def process_num_threads(num_threads: int | np.integer | None,
                         *,
                         default: int | None = None,
-                        allow_none: bool = False) -> int:
+                        allow_none: bool = False,
+                        num_bytes: int | None = None) -> int:
     """
     Validate `num_threads` against `os.cpu_count()` and OpenMP's thread limit
     (`omp_get_thread_limit()`), returning the number of threads to use.
@@ -101,6 +105,9 @@ def process_num_threads(num_threads: int | np.integer | None,
         default: value to return when `num_threads is None`
         allow_none: whether to include `None` in error messages even if
                     `default` is `None`
+        num_bytes: if specified, cap the returned thread count so each thread
+                   handles at least `min_bytes_per_thread` bytes, avoiding
+                   OpenMP overhead and NUMA huge-page splitting on small arrays
 
     Returns:
         The validated number of threads.
@@ -139,6 +146,10 @@ def process_num_threads(num_threads: int | np.integer | None,
             'OMP_DYNAMIC (or set OMP_DYNAMIC=false) before starting Python, '
             'or pass num_threads=1')
         raise RuntimeError(error_message)
+    if num_bytes is not None:
+        min_bytes_per_thread = 16 * 1024 * 1024
+        num_threads = \
+            min(num_threads, max(1, num_bytes // min_bytes_per_thread))
     return num_threads
 
 
@@ -539,31 +550,130 @@ def check_types(variable: Iterable[Any],
                 raise TypeError(error_message)
 
 
+def check_unique_names(series: pl.Series,
+                       series_name: str,
+                       num_threads: int,
+                       *,
+                       suffix: str = '') -> None:
+    """
+    Verify that `series` has no duplicate values, raising `ValueError` with the
+    exact duplicate count if it does. For large series with multiple threads,
+    hashes chunks in parallel in Polars and checks for duplicate 64-bit hashes
+    in parallel, falling back to exact `n_unique()` whenever a duplicate or
+    hash collision is found.
+
+    Args:
+        series: the Series to be checked
+        series_name: the name of the series (e.g. `obs_names` or `var_names`)
+        num_threads: the number of threads to use when checking large Series
+        suffix: optional suffix to append to the duplicate error message
+    """
+    length = len(series)
+    min_elements_per_thread = 250_000
+    num_workers = min(num_threads, length // min_elements_per_thread, 64)
+    if num_workers > 1:
+        chunk_size = (length + num_workers - 1) // num_workers
+        slices = [
+            chunk.slice(start, chunk_size)
+            for chunk in series.get_chunks()
+            for start in range(0, len(chunk), chunk_size)]
+        has_nulls = series.null_count() > 0
+        with ThreadPoolExecutor(
+                max_workers=min(len(slices), num_workers)) as executor:
+            hash_chunks = list(executor.map(
+                lambda chunk: (chunk.hash().fill_null(0) if has_nulls else
+                               chunk.hash()).to_numpy(),
+                slices))
+        hashes = concatenate(hash_chunks, num_threads=num_threads)
+        if not has_duplicates(hashes, num_workers):
+            return
+    num_unique = series.rechunk().n_unique() \
+        if series.n_chunks() > 1 else series.n_unique()
+    if num_unique < length:
+        error_message = (
+            f'{series_name} contains {length - num_unique:,} duplicates after '
+            f'concatenation{suffix}')
+        raise ValueError(error_message)
+
+
 def concatenate(arrays: Sequence[np.ndarray] | Sequence[np.ndarray],
                 *,
                 num_threads: int,
-                output_dtype: np.typing.DTypeLike | None = None) -> \
+                output_dtype: np.typing.DTypeLike | None = None,
+                axis: int = 0,
+                row_indices: Sequence[np.ndarray | None] | None = None,
+                col_indices: Sequence[np.ndarray | None] | None = None) -> \
         np.ndarray | np.ndarray:
     """
     Concatenate 1D or 2D C-contiguous dense arrays.
 
-    Equivalent to `np.concatenate(axis=0)`, but supports multithreading.
+    Equivalent to `np.concatenate(axis=axis)`, but supports multithreading and
+    optional per-array row/column subsetting without intermediate copies.
 
     Args:
         arrays: the arrays to concatenate
         num_threads: the number of threads to use when concatenating
         output_dtype: an optional dtype to enforce for the output array. If
                       not specified, will be inferred via `np.result_type()`
+        axis: axis along which to concatenate (0 or 1; axis=1 requires 2D
+              arrays)
+        row_indices: optional per-array `uint32` row index arrays (or `None` if
+                     unchanged) when `axis=1`
+        col_indices: optional per-array `uint32` column index arrays (or `None`
+                     if unchanged) when `axis=0`
 
     Returns:
         The concatenated array.
     """
-    if len(arrays) == 0:
-        raise ValueError('need at least one array to concatenate')
     ndim = arrays[0].ndim
     if ndim not in (1, 2):
         error_message = f'arrays must be 1D or 2D, but got {ndim:,}D'
         raise ValueError(error_message)
+    arrays = [array if array.flags['C_CONTIGUOUS'] else
+              np.ascontiguousarray(array) for array in arrays]
+    dtypes = [array.dtype for array in arrays]
+    output_dtype = np.result_type(*dtypes) if output_dtype is None else \
+        np.dtype(output_dtype)
+    check_concatenable(dtypes, output_dtype)
+
+    if axis == 1:
+        num_rows = len(arrays[0]) if row_indices is None else next(
+            (len(indices) for indices in row_indices if indices is not None),
+            len(arrays[0]))
+        total_cols = sum(array.shape[1] for array in arrays)
+        output = numa_zeros((num_rows, total_cols), dtype=output_dtype,
+                            num_threads=num_threads)
+        concatenate_dense_cols(
+            arrays, output, num_threads,
+            list(row_indices) if row_indices is not None else None)
+        return output
+
+    if col_indices is not None and \
+            any(indices is not None for indices in col_indices):
+        num_cols = next(
+            len(indices) for indices in col_indices if indices is not None)
+        output = numa_zeros(
+            (sum(len(array) for array in arrays), num_cols),
+            dtype=output_dtype, num_threads=num_threads)
+        row_offset = 0
+        for array, indices in zip(arrays, col_indices):
+            num_rows = len(array)
+            if num_rows > 0 and num_cols > 0:
+                dest = output[row_offset:row_offset + num_rows]
+                if indices is None:
+                    cast(array, dest, num_threads)
+                elif array.dtype == output_dtype and \
+                        array.itemsize in (2, 4, 8):
+                    parallel_subset_2d_cython(
+                        bitview(array), bitview(dest), num_threads, None,
+                        indices)
+                else:
+                    cast(parallel_subset_2d(
+                        array, None, num_threads, col_indices=indices),
+                        dest, num_threads)
+            row_offset += num_rows
+        return output
+
     trailing_shape = arrays[0].shape[1:]
     for array in arrays[1:]:
         if array.ndim != ndim:
@@ -576,13 +686,10 @@ def concatenate(arrays: Sequence[np.ndarray] | Sequence[np.ndarray],
                 f'all 2D arrays must have the same number of columns, but got '
                 f'{trailing_shape[0]:,} and {array.shape[1]:,}')
             raise ValueError(error_message)
-    dtypes = [array.dtype for array in arrays]
-    output_dtype = np.result_type(*dtypes) if output_dtype is None else \
-        np.dtype(output_dtype)
-    check_concatenable(dtypes, output_dtype)
-    output = np.empty((sum(len(array) for array in arrays),) + trailing_shape,
-                      dtype=output_dtype)
-    concatenate_dense(list(arrays), output, num_threads)
+    output = numa_zeros((sum(len(array) for array in arrays),) +
+                        trailing_shape, dtype=output_dtype,
+                        num_threads=num_threads)
+    concatenate_dense(arrays, output, num_threads)
     return output
 
 
@@ -1045,6 +1152,46 @@ def ix_symmetric(indexer: np.ndarray) -> \
     return indexer[:, None], indexer[None]
 
 
+def parallel_copy(array: np.ndarray,
+                  num_threads: int,
+                  dtype: np.typing.DTypeLike | None = None) -> np.ndarray:
+    """
+    Copy (and optionally cast) a C-contiguous NumPy array in parallel into a
+    NUMA-aware buffer.
+    """
+    output_dtype = array.dtype if dtype is None else np.dtype(dtype)
+    if array.dtype.hasobject or array.size == 0 or \
+            not array.flags['C_CONTIGUOUS'] or \
+            (output_dtype != array.dtype and
+             (array.dtype not in CASTABLE_DTYPES or
+              output_dtype not in CASTABLE_DTYPES)):
+        return array.copy() if dtype is None else \
+            array.astype(output_dtype, copy=True)
+    output = numa_zeros(array.shape, dtype=output_dtype,
+                        num_threads=num_threads)
+    cast(array, output, num_threads)
+    return output
+
+
+def parallel_split_2d(array: np.ndarray,
+                      group_ids: np.ndarray[np.dtype[np.uint32]],
+                      group_counts: Sequence[int],
+                      num_threads: int) -> list[np.ndarray]:
+    """
+    Split a 2D C-contiguous NumPy array along axis 0 into `len(group_counts)`
+    arrays in a single parallel pass.
+    """
+    num_cols = array.shape[1]
+    outputs = [numa_zeros((count, num_cols), dtype=array.dtype,
+                          num_threads=num_threads)
+               for count in group_counts]
+    if num_cols == 0:
+        return outputs
+    split_by_group(group_ids, len(group_counts), outputs, num_threads,
+                   input_arr=array.view(np.uint8).reshape(len(array), -1))
+    return outputs
+
+
 def parallel_subset_1d(array: np.ndarray[np.dtype[np.integer | np.floating]],
                        indices: np.ndarray[np.dtype[np.integer]],
                        num_threads: int) -> \
@@ -1071,29 +1218,53 @@ def parallel_subset_1d(array: np.ndarray[np.dtype[np.integer | np.floating]],
     return subset_array
 
 
-def parallel_subset_2d(array: np.ndarray[np.dtype[np.integer | np.floating]],
-                       indices: np.ndarray[np.dtype[np.integer]],
-                       num_threads: int) -> \
-        np.ndarray[np.dtype[np.integer | np.floating]]:
+def parallel_subset_2d(array: np.ndarray,
+                       indices: np.ndarray[np.dtype[np.integer]] | None,
+                       num_threads: int,
+                       *,
+                       col_indices: np.ndarray[np.dtype[np.integer]] |
+                                    None = None) -> np.ndarray:
     """
-    Subset a 2D NumPy array to the specified integer indices in parallel.
-    Though subsetting in parallel is rarely faster except for massive arrays,
-    this function is necessary to ensure optimal memory distribution of the
-    subset array on NUMA machines, to avoid memory bandwidth slowdowns on
-    subsequent steps.
+    Subset a 2D C-contiguous NumPy array along rows, columns, or both in
+    parallel. Though subsetting in parallel is rarely faster except for large
+    arrays, this function ensures optimal memory distribution of the subset
+    array on NUMA machines, avoiding memory bandwidth slowdowns on subsequent
+    steps.
 
     Args:
         array: the array to subset
-        indices: the indices to subset to
+        indices: the row indices to subset to, or `None` to keep all rows when
+                 `col_indices` is specified
         num_threads: the number of threads to use when subsetting
+        col_indices: optional column indices to subset to
 
     Returns:
-        `array[indices]`.
+        The subsetted 2D array.
     """
-    subset_array = numa_zeros((len(indices), array.shape[1]),
-                              dtype=array.dtype, num_threads=num_threads)
-    parallel_subset_2d_cython(bitview(array), bitview(indices),
-                              bitview(subset_array), num_threads)
+    if array.dtype.hasobject or array.itemsize not in (2, 4, 8) or \
+            not array.flags['C_CONTIGUOUS']:
+        if col_indices is None:
+            return np.ascontiguousarray(array[indices])
+        return np.ascontiguousarray(
+            array[:, col_indices] if indices is None else
+            array[np.ix_(indices, col_indices)])
+    num_rows = array.shape[0] if indices is None else len(indices)
+    num_cols = array.shape[1] if col_indices is None else len(col_indices)
+    subset_array = numa_zeros((num_rows, num_cols), dtype=array.dtype,
+                              num_threads=num_threads)
+    if num_rows > 0 and num_cols > 0:
+        row_uint32 = None if indices is None else (
+            indices.view(np.uint32)
+            if indices.dtype == np.int32 and indices.flags['C_CONTIGUOUS'] else
+            np.ascontiguousarray(indices, dtype=np.uint32))
+        col_uint32 = None if col_indices is None else (
+            col_indices.view(np.uint32)
+            if col_indices.dtype == np.int32 and
+            col_indices.flags['C_CONTIGUOUS'] else
+            np.ascontiguousarray(col_indices, dtype=np.uint32))
+        parallel_subset_2d_cython(
+            bitview(array), bitview(subset_array), num_threads, row_uint32,
+            col_uint32)
     return subset_array
 
 
@@ -1340,9 +1511,12 @@ def sparse_equal(a1: 'csr_array' | 'csc_array',
         array_equal(a1.data, a2.data) and array_equal(a1.indices, a2.indices)
 
 
-def sparse_major_stack(arrays: Sequence['csr_array'] | Sequence['csc_array'],
-                       *,
-                       num_threads: int) -> 'csr_array' | 'csc_array':
+def sparse_major_stack(
+        arrays: Sequence['csr_array'] | Sequence['csc_array'],
+        *,
+        num_threads: int,
+        column_maps: Sequence[np.ndarray | None] | None = None,
+        num_minor: int | None = None) -> 'csr_array' | 'csc_array':
     """
     Concatenate sparse arrays along their major axis. Equivalent to
     `scipy.sparse.vstack()` for CSR arrays and `scipy.sparse.hstack()` for CSC
@@ -1353,6 +1527,13 @@ def sparse_major_stack(arrays: Sequence['csr_array'] | Sequence['csc_array'],
         num_threads: the number of threads to use when concatenating. Does not
                      affect the concatenated array's `num_threads`; this will
                      always be the same as the first array's `num_threads`.
+        column_maps: optional per-array `int32` column remapping tables (with
+                     `-1` for dropped columns, or `None` for arrays whose
+                     columns are unchanged), fusing minor-axis subsetting/
+                     reordering into the stack without intermediate sparse
+                     copies
+        num_minor: number of minor-axis elements in the output when
+                   `column_maps` is specified
 
     Returns:
         The concatenated sparse array.
@@ -1360,28 +1541,55 @@ def sparse_major_stack(arrays: Sequence['csr_array'] | Sequence['csc_array'],
     from .sparse import csc_array, csr_array
     first_array = arrays[0]
     is_csr = isinstance(first_array, csr_array)
-
-    # Determine whether the output sparse array can get away with using int32
-    # instead of int64 `indices` and `indptr`
-    nnz = [int(array.indptr[-1]) for array in arrays]
-    total_nnz = sum(nnz)
     total_major = sum(array.shape[not is_csr] for array in arrays)
-    num_minor = first_array.shape[is_csr]
-    index_dtype = np.int64 \
-        if (num_minor > 2_147_483_647 or total_major > 2_147_483_647 or
-            total_nnz > 2_147_483_647) else np.int32
 
-    # Concatenate `data`, `indices` and `indptr`
-    data = concatenate([array.data for array in arrays],
-                       num_threads=num_threads)
-    indices = concatenate([array.indices for array in arrays],
-                          num_threads=num_threads, output_dtype=index_dtype)
-    # For `indptr`, skip each array's leading 0 and add the nnz of the arrays
-    # before it
-    indptr = np.empty(total_major + 1, dtype=index_dtype)
-    indptr[0] = 0
-    concatenate_dense([array.indptr[1:] for array in arrays], indptr[1:],
-                      num_threads, np.cumsum([0] + nnz[:-1], dtype=np.int64))
+    if column_maps is not None:
+        # Subset and reorder columns while stacking along the major axis so we
+        # avoid allocating intermediate copies of `X`
+        dtypes = [array.dtype for array in arrays]
+        data_dtype = np.result_type(*dtypes)
+        check_concatenable(dtypes, data_dtype)
+        indptr = numa_zeros(total_major + 1, dtype=np.int64,
+                            num_threads=num_threads)
+        csr_vstack_subset_cols_indptr(list(arrays), list(column_maps), indptr,
+                                      num_threads)
+        total_nnz = int(indptr[-1])
+        index_dtype = np.int64 \
+            if (num_minor > 2_147_483_647 or total_major > 2_147_483_647 or
+                total_nnz > 2_147_483_647) else np.int32
+        if index_dtype == np.int32:
+            indptr_32 = numa_zeros(total_major + 1, dtype=np.int32,
+                                   num_threads=num_threads)
+            cast(indptr, indptr_32, num_threads)
+            indptr = indptr_32
+        data = numa_zeros(total_nnz, dtype=data_dtype, num_threads=num_threads)
+        indices = numa_zeros(total_nnz, dtype=index_dtype,
+                             num_threads=num_threads)
+        csr_vstack_subset_cols(list(arrays), list(column_maps), data, indices,
+                               indptr, num_threads)
+    else:
+        # Determine whether the output sparse array can get away with using
+        # int32 instead of int64 `indices` and `indptr`
+        nnz = [int(array.indptr[-1]) for array in arrays]
+        total_nnz = sum(nnz)
+        num_minor = first_array.shape[is_csr]
+        index_dtype = np.int64 \
+            if (num_minor > 2_147_483_647 or total_major > 2_147_483_647 or
+                total_nnz > 2_147_483_647) else np.int32
+
+        # Concatenate `data`, `indices` and `indptr`
+        data = concatenate([array.data for array in arrays],
+                           num_threads=num_threads)
+        indices = concatenate([array.indices for array in arrays],
+                              num_threads=num_threads,
+                              output_dtype=index_dtype)
+        # For `indptr`, skip each array's leading 0 and add the nnz of the
+        # arrays before it
+        indptr = numa_zeros(total_major + 1, dtype=index_dtype,
+                            num_threads=num_threads)
+        concatenate_dense([array.indptr[1:] for array in arrays], indptr[1:],
+                          num_threads,
+                          np.cumsum([0] + nnz[:-1], dtype=np.int64))
 
     # Construct the final sparse array
     num_major = len(indptr) - 1
@@ -1397,7 +1605,10 @@ def sparse_major_stack(arrays: Sequence['csr_array'] | Sequence['csc_array'],
 
 def sparse_minor_stack(arrays: Sequence['csr_array'] | Sequence['csc_array'],
                        *,
-                       num_threads: int) -> 'csr_array' | 'csc_array':
+                       num_threads: int,
+                       row_indices: Sequence[np.ndarray | None] | None = None,
+                       num_major: int | None = None) -> \
+        'csr_array' | 'csc_array':
     """
     Concatenate sparse arrays along their minor axis. Equivalent to
     `scipy.sparse.hstack()` for CSR arrays and `scipy.sparse.vstack()` for CSC
@@ -1408,37 +1619,56 @@ def sparse_minor_stack(arrays: Sequence['csr_array'] | Sequence['csc_array'],
         num_threads: the number of threads to use when concatenating. Does not
                      affect the concatenated array's `num_threads`; this will
                      always be the same as the first array's `num_threads`.
+        row_indices: optional per-array `uint32` major-axis index arrays (or
+                     `None` if unchanged), fusing major-axis subsetting/
+                     reordering into the stack without intermediate copies
+        num_major: number of major-axis elements in the output when
+                   `row_indices` is specified
 
     Returns:
         The concatenated sparse array.
     """
-    # Get the offset of each array along the minor axis, and the total number
-    # of non-zero elements across all arrays
+    # Get the offset of each array along the minor axis
     from .sparse import csc_array, csr_array
     first_array = arrays[0]
     is_csr = isinstance(first_array, csr_array)
     offsets = np.cumsum([0] + [array.shape[is_csr] for array in arrays[:-1]],
                         dtype=np.int64)
-    total_nnz = sum(array.nnz for array in arrays)
-
-    # Determine whether the output sparse array can get away with using int32
-    # instead of int64 `indices` and `indptr`
     num_minor = int(offsets[-1]) + arrays[-1].shape[is_csr]
-    index_dtype = np.int64 \
-        if num_minor > 2_147_483_647 or total_nnz > 2_147_483_647 else np.int32
 
-    # Allocate output arrays
     dtypes = [array.dtype for array in arrays]
     data_dtype = np.result_type(*dtypes)
     check_concatenable(dtypes, data_dtype)
-    num_major = first_array.shape[not is_csr]
-    data = np.empty(total_nnz, dtype=data_dtype)
-    indices = np.empty(total_nnz, dtype=index_dtype)
-    indptr = np.empty(num_major + 1, dtype=index_dtype)
+
+    if row_indices is not None:
+        indptr = numa_zeros(num_major + 1, dtype=np.int64,
+                            num_threads=num_threads)
+        csr_hstack_indptr(list(arrays), list(row_indices), indptr, num_threads)
+        total_nnz = int(indptr[-1])
+        index_dtype = np.int64 \
+            if (num_major > 2_147_483_647 or num_minor > 2_147_483_647 or
+                total_nnz > 2_147_483_647) else np.int32
+        if index_dtype == np.int32:
+            indptr_32 = numa_zeros(num_major + 1, dtype=np.int32,
+                                   num_threads=num_threads)
+            cast(indptr, indptr_32, num_threads)
+            indptr = indptr_32
+    else:
+        total_nnz = sum(array.nnz for array in arrays)
+        num_major = first_array.shape[not is_csr]
+        index_dtype = np.int64 \
+            if (num_major > 2_147_483_647 or num_minor > 2_147_483_647 or
+                total_nnz > 2_147_483_647) else np.int32
+        indptr = numa_zeros(num_major + 1, dtype=index_dtype,
+                            num_threads=num_threads)
+
+    data = numa_zeros(total_nnz, dtype=data_dtype, num_threads=num_threads)
+    indices = numa_zeros(total_nnz, dtype=index_dtype, num_threads=num_threads)
 
     # Perform the concatenation, filling `data`, `indices`, and `indptr`
     csr_hstack(list(arrays), offsets.astype(index_dtype, copy=False), data,
-               indices, indptr, num_threads)
+               indices, indptr, num_threads,
+               list(row_indices) if row_indices is not None else None)
 
     # Construct the final sparse array
     if is_csr:

@@ -21,18 +21,18 @@ from .sparse import csc_array, csr_array
 from .threadpoolctl import brisc_blas, threadpool_limits
 from .type_aliases import Color, Indexer, Scalar, UnsDict, UnsItem, \
     SingleCellColumn
-from .utils import array_equal, cast_to_Enum, check_bounds, check_dtype, \
-    check_R_variable_name, check_seed, check_type, check_types, concatenate, \
-    filter_columns, generate_palette, \
+from .utils import array_equal, bincount, cast_to_Enum, check_bounds, \
+    check_dtype, check_R_variable_name, check_seed, check_type, check_types, \
+    check_unique_names, concatenate, filter_columns, generate_palette, \
     get_count_at_least_threshold, getnnz, getnnz_at_least_threshold, \
-    ignore_sigint, import_cython, is_in, ix_symmetric, parallel_subset_1d, \
-    parallel_subset_2d, plural, process_num_threads, \
-    read_parallel_multiprocessing, sparse_equal, sparse_major_stack, \
-    sparse_minor_stack, to_tuple, to_tuple_checked, unsigned_view, \
-    INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
+    ignore_sigint, import_cython, is_in, ix_symmetric, parallel_copy, \
+    parallel_split_2d, parallel_subset_1d, parallel_subset_2d, plural, \
+    process_num_threads, read_parallel_multiprocessing, sparse_equal, \
+    sparse_major_stack, sparse_minor_stack, to_tuple, to_tuple_checked, \
+    unsigned_view, INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
 from .validated_dict import Obsm, Obsp, Uns, Varm, Varp
 import_cython({
-    'cyutils': ('cast', 'check_finite', 'numa_zeros'),
+    'cyutils': ('cast', 'check_finite', 'numa_zeros', 'split_by_group'),
     'doublets': ('call_doublets', 'compute_cxds', 'compute_obs', 'compute_S',
                  'get_hvgs', 'get_simulated_doublets_max_nnz',
                  'simulate_doublets'),
@@ -3652,15 +3652,24 @@ class SingleCell:
                 raise ValueError(error_message)
             dtype = subitem.dtype
             if dtype in (pl.String, pl.Enum, pl.Categorical):
+                first_column = df.columns[0]
                 names_dtype = df[:, 0].dtype
                 original_subitem = subitem
                 if dtype != names_dtype:
                     subitem = subitem.cast(names_dtype, strict=False)
+                right = df.select(
+                    pl.col(first_column),
+                    _SingleCell_index=pl.int_range(pl.len(), dtype=pl.UInt32))
+                # Polars builds its left-join hash table on the right table,
+                # which is slow when `df` has millions of rows and `subitem` is
+                # small; prefiltering `right` with `is_in()` shrinks it first
+                if len(subitem) < len(df) // 4:
+                    right = right.filter(
+                        pl.col(first_column).is_in(subitem.implode()))
                 indices = subitem\
-                    .to_frame(df.columns[0])\
-                    .join(df.with_columns(_SingleCell_index=pl.int_range(
-                              pl.len(), dtype=pl.UInt32)),
-                          on=df.columns[0], how='left', maintain_order='left')\
+                    .to_frame(first_column)\
+                    .join(right, on=first_column, how='left',
+                          maintain_order='left')\
                     ['_SingleCell_index']
                 if indices.null_count():
                     error_message = \
@@ -3746,6 +3755,8 @@ class SingleCell:
                 self._getitem_error(item)
         else:
             item = item,
+        num_threads = \
+            self._X._num_threads if self._X is not None else self._num_threads
         rows = self._getitem_process(item, 0, self._obs)
         rows_is_Series = isinstance(rows, pl.Series)
         if rows_is_Series:
@@ -3757,11 +3768,21 @@ class SingleCell:
             obs = self._obs[rows]
             rows_NumPy = \
                 np.asarray(rows) if not isinstance(rows, slice) else rows
+        rows_is_slice = isinstance(rows, slice)
+        if not rows_is_slice:
+            if rows_NumPy.dtype == bool:
+                rows_NumPy = np.flatnonzero(rows_NumPy).astype(np.uint32)
+            elif rows_NumPy.dtype.kind == 'i' and len(rows_NumPy) > 0 and \
+                    rows_NumPy.min() < 0:
+                rows_NumPy = np.where(
+                    rows_NumPy < 0, rows_NumPy + len(self._obs),
+                    rows_NumPy).astype(np.uint32)
         obsm = {key: (value.filter(rows) if boolean_Series else
                       value[rows]) if isinstance(value, pl.DataFrame) else
-                     np.ascontiguousarray(value[rows_NumPy])
+                     (np.ascontiguousarray(value[rows_NumPy])
+                      if rows_is_slice else
+                      parallel_subset_2d(value, rows_NumPy, num_threads))
                 for key, value in self._obsm.items()} if self._obsm else {}
-        rows_is_slice = isinstance(rows, slice)
         obsp = ({key: value[rows_NumPy, rows_NumPy]
                  for key, value in self._obsp.items()} if rows_is_slice else
                 {key: value[ix_symmetric(rows_NumPy)]
@@ -3770,7 +3791,7 @@ class SingleCell:
             return SingleCell(
                 X=self._X[rows_NumPy] if self._X is not None else None,
                 obs=obs, var=self._var, obsm=obsm, varm=self._varm, obsp=obsp,
-                varp=self._varp,uns=self._uns, num_threads=self._num_threads)
+                varp=self._varp, uns=self._uns, num_threads=self._num_threads)
         cols = self._getitem_process(item, 1, self._var)
         cols_is_Series = isinstance(cols, pl.Series)
         if cols_is_Series:
@@ -3782,11 +3803,21 @@ class SingleCell:
             var = self._var[cols]
             cols_NumPy = \
                 np.asarray(cols) if not isinstance(cols, slice) else cols
+        cols_is_slice = isinstance(cols, slice)
+        if not cols_is_slice:
+            if cols_NumPy.dtype == bool:
+                cols_NumPy = np.flatnonzero(cols_NumPy).astype(np.uint32)
+            elif cols_NumPy.dtype.kind == 'i' and len(cols_NumPy) > 0 and \
+                    cols_NumPy.min() < 0:
+                cols_NumPy = np.where(
+                    cols_NumPy < 0, cols_NumPy + len(self._var),
+                    cols_NumPy).astype(np.uint32)
         varm = {key: (value.filter(cols) if boolean_Series else
                       value[cols]) if isinstance(value, pl.DataFrame) else
-                     np.ascontiguousarray(value[cols_NumPy])
+                     (np.ascontiguousarray(value[cols_NumPy])
+                      if cols_is_slice else
+                      parallel_subset_2d(value, cols_NumPy, num_threads))
                 for key, value in self._varm.items()} if self._varm else {}
-        cols_is_slice = isinstance(cols, slice)
         varp = ({key: value[cols_NumPy, cols_NumPy]
                  for key, value in self._varp.items()} if cols_is_slice else
                 {key: value[ix_symmetric(cols_NumPy)]
@@ -6119,11 +6150,14 @@ class SingleCell:
                     error_message = \
                         'num_threads can only be specified when X is not None'
                     raise ValueError(error_message)
+                num_threads = self._num_threads
                 X = None
             obsm = {key: value if isinstance(value, pl.DataFrame) else
-                         value.copy() for key, value in self._obsm.items()}
+                         parallel_copy(value, num_threads)
+                    for key, value in self._obsm.items()}
             varm = {key: value if isinstance(value, pl.DataFrame) else
-                         value.copy() for key, value in self._varm.items()}
+                         parallel_copy(value, num_threads)
+                    for key, value in self._varm.items()}
             obsp = {key: value.copy() for key, value in self._obsp.items()}
             varp = {key: value.copy() for key, value in self._varp.items()}
             uns = self._uns.copy(deep=True)
@@ -6291,7 +6325,8 @@ class SingleCell:
                     'the first column of var (the var_names column)')
                 raise TypeError(error_message)
 
-            # Subset to genes in common across all datasets
+            # Find genes in common across all datasets and per-dataset gene
+            # index arrays without copying `X`
             genes_in_common = self.var_names\
                 .to_frame()\
                 .filter(pl.all_horizontal(
@@ -6302,48 +6337,59 @@ class SingleCell:
                 error_message = \
                     'no genes are shared across all SingleCell datasets'
                 raise ValueError(error_message)
-            if var_names_dtype in INTEGER_DTYPES:
-                datasets = [
-                    dataset.copy()
-                    if len(genes_in_common) == len(dataset.var_names) and
-                    dataset.var_names.equals(genes_in_common) else
-                    dataset[:, genes_in_common.to_frame(var_names_name).join(
-                        dataset._var.select(
-                            pl.col(var_names_name),
-                            _SingleCell_index=pl.int_range(
-                                pl.len(), dtype=pl.UInt32)),
-                        on=var_names_name, how='left', maintain_order='left')
-                        ['_SingleCell_index']]
-                    for dataset in datasets]
-            else:
-                datasets = [
-                    dataset.copy()
-                    if len(genes_in_common) == len(dataset.var_names) and
-                    dataset.var_names.equals(genes_in_common) else
-                    dataset[:, genes_in_common] for dataset in datasets]
+            num_common_genes = len(genes_in_common)
+            genes_frame = genes_in_common.to_frame(var_names_name)
+            gene_indices_list = []
+            for dataset in datasets:
+                if len(dataset.var_names) == num_common_genes and \
+                        dataset.var_names.equals(genes_in_common):
+                    gene_indices_list.append(None)
+                else:
+                    gene_indices_list.append(
+                        genes_frame.join(
+                            dataset._var.select(
+                                pl.col(var_names_name),
+                                _SingleCell_index=pl.int_range(
+                                    pl.len(), dtype=pl.UInt32)),
+                            on=var_names_name, how='left',
+                            maintain_order='left')
+                        ['_SingleCell_index'].to_numpy())
 
-            # Subset to columns of `var` and keys of `varm`, `varp`, and `uns`
-            # that are identical in all datasets after this subsetting
+            # Subset only the lightweight `var`, `varm`, `varp` metadata to
+            # find columns/keys identical across all datasets
+            var_list = [
+                dataset._var if indices is None else dataset._var[indices]
+                for dataset, indices in zip(datasets, gene_indices_list)]
+            varm_list = [
+                dataset._varm if indices is None else {
+                    key: value[indices] if isinstance(value, pl.DataFrame) else
+                         parallel_subset_2d(value, indices, num_threads)
+                    for key, value in dataset._varm.items()}
+                for dataset, indices in zip(datasets, gene_indices_list)]
+            varp_list = [
+                dataset._varp if indices is None else {
+                    key: value[ix_symmetric(indices)]
+                    for key, value in dataset._varp.items()}
+                for dataset, indices in zip(datasets, gene_indices_list)]
             var_columns_in_common = [
-                column.name for column in datasets[0]._var[:, 1:]
-                if all(column.name in dataset._var and
-                       dataset._var[column.name].equals(column)
-                       for dataset in datasets[1:])]
+                column.name for column in var_list[0][:, 1:]
+                if all(column.name in var and var[column.name].equals(column)
+                       for var in var_list[1:])]
             varm_keys_in_common = [
-                key for key, value in datasets[0]._varm.items()
-                if all(key in dataset._varm and
-                       type(value) is type(dataset._varm[key]) and
-                       (dataset._varm[key].dtype == value.dtype and
-                        array_equal(dataset._varm[key], value)
+                key for key, value in varm_list[0].items()
+                if all(key in varm and
+                       type(value) is type(varm[key]) and
+                       (varm[key].dtype == value.dtype and
+                        array_equal(varm[key], value)
                         if isinstance(value, np.ndarray) else
-                        dataset._varm[key].equals(value))
-                       for dataset in datasets[1:])]
+                        varm[key].equals(value))
+                       for varm in varm_list[1:])]
             varp_keys_in_common = [
-                key for key, value in datasets[0]._varp.items()
-                if all(key in dataset._varp and
-                       dataset._varp[key].dtype == value.dtype and
-                       sparse_equal(dataset._varp[key], value)
-                       for dataset in datasets[1:])]
+                key for key, value in varp_list[0].items()
+                if all(key in varp and
+                       varp[key].dtype == value.dtype and
+                       sparse_equal(varp[key], value)
+                       for varp in varp_list[1:])]
             uns_keys_in_common = [
                 key for key, value in datasets[0]._uns.items()
                 if all(key in dataset._uns and
@@ -6351,15 +6397,14 @@ class SingleCell:
                            {key: value}, {key: dataset._uns[key]},
                            different_order_ok=True)
                        for dataset in datasets[1:])]
-            for dataset in datasets:
-                dataset._var = dataset._var.select(dataset.var_names,
-                                                   *var_columns_in_common)
-                dataset._varm = {key: dataset._varm[key]
-                                 for key in varm_keys_in_common}
-                dataset._varp = {key: dataset._varp[key]
-                                 for key in varp_keys_in_common}
-                dataset._uns = {key: dataset._uns[key]
-                                for key in uns_keys_in_common}
+            result_var = var_list[0].select(var_list[0][:, 0],
+                                            *var_columns_in_common)
+            result_varm = {key: varm_list[0][key]
+                           for key in varm_keys_in_common}
+            result_varp = {key: varp_list[0][key]
+                           for key in varp_keys_in_common}
+            result_uns = {key: datasets[0]._uns[key]
+                          for key in uns_keys_in_common}
 
             # Subset to columns of `obs` and keys of `obsm` that are present in
             # all datasets, and have the same data types. Also include columns
@@ -6389,13 +6434,13 @@ class SingleCell:
                            for dataset in datasets])
                 .unique(maintain_order=True))
                 for column in obs_mismatched_categoricals}
-            for dataset in datasets:
-                # the `.with_columns(...)` is a faster `.cast(cast_dict)`
-                dataset._obs = dataset._obs\
-                    .select(dataset.obs_names, *obs_columns_in_common)\
-                    .with_columns(cast_to_Enum(dataset._obs[column], enum_type)
-                                  .alias(column)
-                                  for column, enum_type in cast_dict.items())
+            obs_list = [
+                dataset._obs
+                .select(dataset.obs_names, *obs_columns_in_common)
+                .with_columns(cast_to_Enum(dataset._obs[column], enum_type)
+                              .alias(column)
+                              for column, enum_type in cast_dict.items())
+                for dataset in datasets]
             obsm_keys_in_common = [
                 key for key, value in self._obsm.items()
                 if all(key in dataset._obsm and
@@ -6405,10 +6450,8 @@ class SingleCell:
                         if isinstance(value, np.ndarray) else
                         dataset._obsm[key].schema == value.schema)
                        for dataset in datasets[1:])]
-            for dataset in datasets:
-                dataset._obsm = {key: dataset._obsm[key]
-                                 for key in obsm_keys_in_common}
         else:  # non-flexible
+            gene_indices_list = None
             # Check that all `var`, `varm`, `varp`, and `uns` are identical
             var = self._var
             for dataset in datasets[1:]:
@@ -6493,47 +6536,85 @@ class SingleCell:
                         'columns for each NumPy array key in obsm, unless '
                         'flexible=True')
                     raise ValueError(error_message)
+            obs_list = [dataset._obs for dataset in datasets]
+            obsm_keys_in_common = list(self._obsm.keys())
+            result_var = self._var
+            result_varm = self._varm
+            result_varp = self._varp
+            result_uns = self._uns
 
         # Concatenate; if `dataset_column` is not `None`, add labels as an Enum
         # column
         if dataset_column is not None:
-            label_dtype = pl.Enum(dict.fromkeys(dataset_labels))
+            label_dtype = pl.Enum(list(dict.fromkeys(dataset_labels)))
             obs = pl.concat([
-                dataset._obs.with_columns(
+                obs_df.with_columns(
                     pl.lit(label, dtype=label_dtype).alias(dataset_column))
-                for dataset, label in zip(datasets, dataset_labels)])
+                for obs_df, label in zip(obs_list, dataset_labels)])
         else:
-            obs = pl.concat([dataset._obs for dataset in datasets])
-        num_unique = obs[:, 0].n_unique()
-        if num_unique < len(obs):
-            error_message = (
-                f'obs_names contains {len(obs) - num_unique:,} duplicates '
-                f'after concatenation')
-            raise ValueError(error_message)
+            obs = pl.concat(obs_list)
+        check_unique_names(obs[:, 0], 'obs_names', num_threads)
         if X_present:
+            needs_gene_subset = gene_indices_list is not None and \
+                any(indices is not None for indices in gene_indices_list)
             if all(isinstance(dataset._X, csr_array) for dataset in datasets):
-                X = sparse_major_stack([dataset._X for dataset in datasets],
-                                       num_threads=num_threads)
+                column_maps = None
+                if needs_gene_subset:
+                    column_maps = []
+                    for dataset, indices in zip(datasets, gene_indices_list):
+                        if indices is None:
+                            column_maps.append(None)
+                        elif len(indices) != num_common_genes:
+                            column_maps = None
+                            break
+                        else:
+                            column_map = np.full(
+                                dataset._X.shape[1], -1, dtype=np.int32)
+                            column_map[indices] = \
+                                np.arange(num_common_genes, dtype=np.int32)
+                            if int((column_map >= 0).sum()) != \
+                                    num_common_genes:
+                                column_maps = None
+                                break
+                            column_maps.append(column_map)
+                if not needs_gene_subset or column_maps is not None:
+                    X = sparse_major_stack(
+                        [dataset._X for dataset in datasets],
+                        num_threads=num_threads, column_maps=column_maps,
+                        num_minor=num_common_genes
+                        if column_maps is not None else None)
+                else:
+                    X = sparse_major_stack([
+                        dataset._X if indices is None else
+                        dataset._X[:, indices]
+                        for dataset, indices in zip(
+                            datasets, gene_indices_list)],
+                        num_threads=num_threads)
             elif all(isinstance(dataset._X, csc_array)
                      for dataset in datasets):
-                X = sparse_minor_stack([dataset._X for dataset in datasets],
-                                       num_threads=num_threads)
+                X = sparse_minor_stack(
+                    [dataset._X for dataset in datasets],
+                    num_threads=num_threads,
+                    row_indices=gene_indices_list
+                    if needs_gene_subset else None,
+                    num_major=num_common_genes if needs_gene_subset else None)
             else:
-                X = sparse_major_stack([dataset._X.tocsr()
-                                        if isinstance(dataset._X, csc_array)
-                                        else dataset._X
-                                        for dataset in datasets],
-                                       num_threads=num_threads)
+                Xs = [dataset._X.tocsr()
+                      if isinstance(dataset._X, csc_array) else dataset._X
+                      for dataset in datasets]
+                if needs_gene_subset:
+                    Xs = [X if indices is None else X[:, indices]
+                          for X, indices in zip(Xs, gene_indices_list)]
+                X = sparse_major_stack(Xs, num_threads=num_threads)
         else:
             X = None
         obsm = {key: concatenate([dataset._obsm[key] for dataset in datasets],
                                  num_threads=num_threads)
-                if isinstance(value, np.ndarray) else
+                if isinstance(datasets[0]._obsm[key], np.ndarray) else
                 pl.concat([dataset._obsm[key] for dataset in datasets])
-                for key, value in datasets[0]._obsm.items()}
-        return SingleCell(X=X, obs=obs, var=datasets[0]._var, obsm=obsm,
-                          varm=datasets[0]._varm, varp=datasets[0]._varp,
-                          uns=datasets[0]._uns,
+                for key in obsm_keys_in_common}
+        return SingleCell(X=X, obs=obs, var=result_var, obsm=obsm,
+                          varm=result_varm, varp=result_varp, uns=result_uns,
                           num_threads=datasets[0]._num_threads)
 
     def concat_var(self,
@@ -6687,7 +6768,8 @@ class SingleCell:
                     'the first column of var (the var_names column)')
                 raise TypeError(error_message)
 
-            # Subset to cells in common across all datasets
+            # Find cells in common across all datasets and per-dataset cell
+            # index arrays without copying `X`
             cells_in_common = self.obs_names\
                 .to_frame()\
                 .filter(pl.all_horizontal(
@@ -6698,48 +6780,59 @@ class SingleCell:
                 error_message = \
                     'no cells are shared across all SingleCell datasets'
                 raise ValueError(error_message)
-            if obs_names_dtype in INTEGER_DTYPES:
-                datasets = [
-                    dataset.copy()
-                    if len(cells_in_common) == len(dataset.obs_names) and
-                    dataset.obs_names.equals(cells_in_common) else
-                    dataset[cells_in_common.to_frame(obs_names_name).join(
-                        dataset._obs.select(
-                            pl.col(obs_names_name),
-                            _SingleCell_index=pl.int_range(
-                                pl.len(), dtype=pl.UInt32)),
-                        on=obs_names_name, how='left', maintain_order='left')
-                        ['_SingleCell_index']]
-                    for dataset in datasets]
-            else:
-                datasets = [
-                    dataset.copy()
-                    if len(cells_in_common) == len(dataset.obs_names) and
-                    dataset.obs_names.equals(cells_in_common) else
-                    dataset[cells_in_common] for dataset in datasets]
+            num_common_cells = len(cells_in_common)
+            cells_frame = cells_in_common.to_frame(obs_names_name)
+            cell_indices_list = []
+            for dataset in datasets:
+                if len(dataset.obs_names) == num_common_cells and \
+                        dataset.obs_names.equals(cells_in_common):
+                    cell_indices_list.append(None)
+                else:
+                    cell_indices_list.append(
+                        cells_frame.join(
+                            dataset._obs.select(
+                                pl.col(obs_names_name),
+                                _SingleCell_index=pl.int_range(
+                                    pl.len(), dtype=pl.UInt32)),
+                            on=obs_names_name, how='left',
+                            maintain_order='left')
+                        ['_SingleCell_index'].to_numpy())
 
-            # Subset to columns of `obs` and keys of `obsm`, `obsp`, and `uns`
-            # that are identical in all datasets after this subsetting
+            # Subset `obs`, `obsm`, `obsp` to find columns/keys identical
+            # across all datasets without touching `X`
+            obs_list = [
+                dataset._obs if indices is None else dataset._obs[indices]
+                for dataset, indices in zip(datasets, cell_indices_list)]
+            obsm_list = [
+                dataset._obsm if indices is None else {
+                    key: value[indices] if isinstance(value, pl.DataFrame) else
+                         parallel_subset_2d(value, indices, num_threads)
+                    for key, value in dataset._obsm.items()}
+                for dataset, indices in zip(datasets, cell_indices_list)]
+            obsp_list = [
+                dataset._obsp if indices is None else {
+                    key: value[ix_symmetric(indices)]
+                    for key, value in dataset._obsp.items()}
+                for dataset, indices in zip(datasets, cell_indices_list)]
             obs_columns_in_common = [
-                column.name for column in datasets[0]._obs[:, 1:]
-                if all(column.name in dataset._obs and
-                       dataset._obs[column.name].equals(column)
-                       for dataset in datasets[1:])]
+                column.name for column in obs_list[0][:, 1:]
+                if all(column.name in obs and obs[column.name].equals(column)
+                       for obs in obs_list[1:])]
             obsm_keys_in_common = [
-                key for key, value in datasets[0]._obsm.items()
-                if all(key in dataset._obsm and
-                       type(value) is type(dataset._obsm[key]) and
-                       (dataset._obsm[key].dtype == value.dtype and
-                        array_equal(dataset._obsm[key], value)
+                key for key, value in obsm_list[0].items()
+                if all(key in obsm and
+                       type(value) is type(obsm[key]) and
+                       (obsm[key].dtype == value.dtype and
+                        array_equal(obsm[key], value)
                         if isinstance(value, np.ndarray) else
-                        dataset._obsm[key].equals(value))
-                       for dataset in datasets[1:])]
+                        obsm[key].equals(value))
+                       for obsm in obsm_list[1:])]
             obsp_keys_in_common = [
-                key for key, value in datasets[0]._obsp.items()
-                if all(key in dataset._obsp and
-                       dataset._obsp[key].dtype == value.dtype and
-                       sparse_equal(dataset._obsp[key], value)
-                       for dataset in datasets[1:])]
+                key for key, value in obsp_list[0].items()
+                if all(key in obsp and
+                       obsp[key].dtype == value.dtype and
+                       sparse_equal(obsp[key], value)
+                       for obsp in obsp_list[1:])]
             uns_keys_in_common = [
                 key for key, value in datasets[0]._uns.items()
                 if all(key in dataset._uns and
@@ -6747,15 +6840,14 @@ class SingleCell:
                            {key: value}, {key: dataset._uns[key]},
                            different_order_ok=True)
                        for dataset in datasets[1:])]
-            for dataset in datasets:
-                dataset._obs = dataset._obs.select(dataset.obs_names,
-                                                   *obs_columns_in_common)
-                dataset._obsm = {key: dataset._obsm[key]
-                                 for key in obsm_keys_in_common}
-                dataset._obsp = {key: dataset._obsp[key]
-                                 for key in obsp_keys_in_common}
-                dataset._uns = {key: dataset._uns[key]
-                                for key in uns_keys_in_common}
+            result_obs = obs_list[0].select(obs_list[0][:, 0],
+                                            *obs_columns_in_common)
+            result_obsm = {key: obsm_list[0][key]
+                           for key in obsm_keys_in_common}
+            result_obsp = {key: obsp_list[0][key]
+                           for key in obsp_keys_in_common}
+            result_uns = {key: datasets[0]._uns[key]
+                          for key in uns_keys_in_common}
 
             # Subset to columns of `var` and keys of `varm` that are present in
             # all datasets, and have the same data types. Also include columns
@@ -6785,14 +6877,13 @@ class SingleCell:
                            for dataset in datasets])
                 .unique(maintain_order=True))
                 for column in var_mismatched_categoricals}
-            for dataset in datasets:
-                # the `.with_columns(...)` is a faster `.cast(cast_dict)`
-                dataset._var = dataset._var\
-                    .select(dataset.var_names, *var_columns_in_common)\
-                    .with_columns(cast_to_Enum(dataset._var[column], enum_type)
-                                  .alias(column)
-                                  for column, enum_type in cast_dict.items())
-
+            var_list = [
+                dataset._var
+                .select(dataset.var_names, *var_columns_in_common)
+                .with_columns(cast_to_Enum(dataset._var[column], enum_type)
+                              .alias(column)
+                              for column, enum_type in cast_dict.items())
+                for dataset in datasets]
             varm_keys_in_common = [
                 key for key, value in self._varm.items()
                 if all(key in dataset._varm and
@@ -6802,10 +6893,8 @@ class SingleCell:
                         if isinstance(value, np.ndarray) else
                         dataset._varm[key].schema == value.schema)
                        for dataset in datasets[1:])]
-            for dataset in datasets:
-                dataset._varm = {key: dataset._varm[key]
-                                 for key in varm_keys_in_common}
         else:  # non-flexible
+            cell_indices_list = None
             # Check that all `obs`, `obsm`, `obsp`, and `uns` are identical
             obs = self._obs
             for dataset in datasets[1:]:
@@ -6890,47 +6979,84 @@ class SingleCell:
                         'columns for each NumPy array key in varm, unless '
                         'flexible=True')
                     raise ValueError(error_message)
+            var_list = [dataset._var for dataset in datasets]
+            varm_keys_in_common = list(self._varm.keys())
+            result_obs = self._obs
+            result_obsm = self._obsm
+            result_obsp = self._obsp
+            result_uns = self._uns
 
         # Concatenate; if `dataset_column` is not `None`, add labels as an Enum
         # column
         if dataset_column is not None:
-            label_dtype = pl.Enum(dict.fromkeys(dataset_labels))
+            label_dtype = pl.Enum(list(dict.fromkeys(dataset_labels)))
             var = pl.concat([
-                dataset._var.with_columns(
+                var_df.with_columns(
                     pl.lit(label, dtype=label_dtype).alias(dataset_column))
-                for dataset, label in zip(datasets, dataset_labels)])
+                for var_df, label in zip(var_list, dataset_labels)])
         else:
-            var = pl.concat([dataset._var for dataset in datasets])
-        num_unique = var[:, 0].n_unique()
-        if num_unique != len(var):
-            error_message = (
-                f'var_names contains {len(var) - num_unique:,} duplicates '
-                f'after concatenation')
-            raise ValueError(error_message)
+            var = pl.concat(var_list)
+        check_unique_names(var[:, 0], 'var_names', num_threads)
         if X_present:
+            needs_cell_subset = cell_indices_list is not None and \
+                any(indices is not None for indices in cell_indices_list)
             if all(isinstance(dataset._X, csr_array) for dataset in datasets):
-                X = sparse_minor_stack([dataset._X for dataset in datasets],
-                                       num_threads=num_threads)
+                X = sparse_minor_stack(
+                    [dataset._X for dataset in datasets],
+                    num_threads=num_threads,
+                    row_indices=cell_indices_list
+                    if needs_cell_subset else None,
+                    num_major=num_common_cells if needs_cell_subset else None)
             elif all(isinstance(dataset._X, csc_array)
                      for dataset in datasets):
-                X = sparse_major_stack([dataset._X for dataset in datasets],
-                                       num_threads=num_threads)
+                column_maps = None
+                if needs_cell_subset:
+                    column_maps = []
+                    for dataset, indices in zip(datasets, cell_indices_list):
+                        if indices is None:
+                            column_maps.append(None)
+                        elif len(indices) != num_common_cells:
+                            column_maps = None
+                            break
+                        else:
+                            column_map = np.full(
+                                dataset._X.shape[0], -1, dtype=np.int32)
+                            column_map[indices] = \
+                                np.arange(num_common_cells, dtype=np.int32)
+                            if int((column_map >= 0).sum()) != \
+                                    num_common_cells:
+                                column_maps = None
+                                break
+                            column_maps.append(column_map)
+                if not needs_cell_subset or column_maps is not None:
+                    X = sparse_major_stack(
+                        [dataset._X for dataset in datasets],
+                        num_threads=num_threads, column_maps=column_maps,
+                        num_minor=num_common_cells
+                        if column_maps is not None else None)
+                else:
+                    X = sparse_major_stack([
+                        dataset._X if indices is None else dataset._X[indices]
+                        for dataset, indices in zip(
+                            datasets, cell_indices_list)],
+                        num_threads=num_threads)
             else:
-                X = sparse_minor_stack([dataset._X.tocsr()
-                                        if isinstance(dataset._X, csc_array)
-                                        else dataset._X
-                                        for dataset in datasets],
-                                       num_threads=num_threads)
+                Xs = [dataset._X.tocsr()
+                      if isinstance(dataset._X, csc_array) else dataset._X
+                      for dataset in datasets]
+                if needs_cell_subset:
+                    Xs = [X if indices is None else X[indices]
+                          for X, indices in zip(Xs, cell_indices_list)]
+                X = sparse_minor_stack(Xs, num_threads=num_threads)
         else:
             X = None
         varm = {key: concatenate([dataset._varm[key] for dataset in datasets],
                                  num_threads=num_threads)
-                if isinstance(value, np.ndarray) else
+                if isinstance(datasets[0]._varm[key], np.ndarray) else
                 pl.concat([dataset._varm[key] for dataset in datasets])
-                for key, value in datasets[0]._varm.items()}
-        return SingleCell(X=X, obs=datasets[0]._obs, var=var,
-                          obsm=datasets[0]._obsm, varm=varm,
-                          obsp=datasets[0]._obsp, uns=datasets[0]._uns,
+                for key in varm_keys_in_common}
+        return SingleCell(X=X, obs=result_obs, var=var, obsm=result_obsm,
+                          varm=varm, obsp=result_obsp, uns=result_uns,
                           num_threads=datasets[0]._num_threads)
 
     def split_by_obs(self,
@@ -6995,6 +7121,7 @@ class SingleCell:
                 error_message = \
                     'num_threads can only be specified when X is not None'
                 raise ValueError(error_message)
+            num_threads = self._num_threads
         else:
             num_threads = process_num_threads(
                 num_threads, default=self._num_threads)
@@ -7004,14 +7131,75 @@ class SingleCell:
             .value_counts(sort=True, name='_SingleCell_count')\
             .to_series().drop_nulls() \
             if sort_by_size else values_source.unique().sort().drop_nulls()
-        if QC_column is None:
-            return {value: self.filter_obs(by_column == value,
-                                           num_threads=num_threads)
-                    for value in values}
+        num_groups = len(values)
+        if num_groups == 0:
+            error_message = 'all values in by_column are null'
+            if QC_column is not None:
+                erorr_message += ' among cells passing QC'
+            raise ValueError(error_message)
+
+        if by_column.dtype == pl.Enum:
+            lookup = np.full(len(by_column.dtype.categories), num_groups,
+                             dtype=np.uint32)
+            lookup[values.to_physical().to_numpy()] = \
+                np.arange(num_groups, dtype=np.uint32)
+            group_ids_series = pl.Series(lookup)\
+                .gather(by_column.to_physical())\
+                .fill_null(num_groups)
         else:
-            return {value: self.filter_obs(by_column.eq(value) & QC_column,
-                                           num_threads=num_threads)
-                    for value in values}
+            group_ids_series = by_column.replace_strict(
+                values, pl.int_range(num_groups, dtype=pl.UInt32, eager=True),
+                default=num_groups, return_dtype=pl.UInt32)\
+                .fill_null(num_groups)
+        if QC_column is not None:
+            group_ids_series = pl.DataFrame(
+                {'QC': QC_column, 'group': group_ids_series}).select(
+                pl.when('QC').then('group')
+                .otherwise(pl.lit(num_groups, dtype=pl.UInt32))).to_series()
+        group_ids = group_ids_series.to_numpy()
+
+        if isinstance(self._X, csr_array):
+            group_indices_list, X_list = \
+                self._X.split_major(group_ids, num_groups, num_threads)
+            group_counts = [len(indices) for indices in group_indices_list]
+        else:
+            group_counts = bincount(
+                group_ids, num_bins=num_groups + 1,
+                num_threads=num_threads)[:num_groups]
+            group_indices_list = [
+                numa_zeros(int(count), dtype=np.uint32,
+                           num_threads=num_threads)
+                for count in group_counts]
+            if self._X is None:
+                split_by_group(
+                    group_ids, num_groups, group_indices_list, num_threads)
+                X_list = [None] * num_groups
+            else:
+                column_local_index = np.empty(len(group_ids), dtype=np.uint32)
+                split_by_group(
+                    group_ids, num_groups, group_indices_list, num_threads,
+                    local_indices=column_local_index)
+                X_list = self._X.split_minor(
+                    group_ids, column_local_index, group_counts, num_groups,
+                    num_threads)
+        obsm_splits = {
+            key: parallel_split_2d(value, group_ids, group_counts, num_threads)
+                 if isinstance(value, np.ndarray) and
+                 not value.dtype.hasobject else
+                 [value[indices] for indices in group_indices_list]
+            for key, value in self._obsm.items()}
+        return {
+            value: SingleCell(
+                X=X_list[group], obs=self._obs[group_indices_list[group]],
+                var=self._var,
+                obsm={key: split_values[group]
+                      for key, split_values in obsm_splits.items()},
+                varm=self._varm,
+                obsp={key: matrix[ix_symmetric(group_indices_list[group])]
+                      for key, matrix in self._obsp.items()}
+                     if self._obsp else {},
+                varp=self._varp, uns=self._uns, num_threads=self._num_threads)
+            for group, value in enumerate(values)}
 
     def split_by_var(self,
                      by_column: SingleCellColumn,
@@ -7058,15 +7246,75 @@ class SingleCell:
                 error_message = \
                     'num_threads can only be specified when X is not None'
                 raise ValueError(error_message)
+            num_threads = self._num_threads
         else:
             num_threads = process_num_threads(
                 num_threads, default=self._num_threads)
         values = by_column.value_counts(sort=True, name='_SingleCell_count')\
             .to_series().drop_nulls() \
             if sort_by_size else by_column.unique().sort().drop_nulls()
-        return {value: self.filter_var(by_column == value,
-                                       num_threads=num_threads)
-                for value in values}
+        num_groups = len(values)
+        if num_groups == 0:
+            error_message = 'all values in by_column are null'
+            raise ValueError(error_message)
+
+        if by_column.dtype == pl.Enum:
+            lookup = np.full(len(by_column.dtype.categories), num_groups,
+                             dtype=np.uint32)
+            lookup[values.to_physical().to_numpy()] = \
+                np.arange(num_groups, dtype=np.uint32)
+            group_ids_series = pl.Series(lookup)\
+                .gather(by_column.to_physical())\
+                .fill_null(num_groups)
+        else:
+            group_ids_series = by_column.replace_strict(
+                values, pl.int_range(num_groups, dtype=pl.UInt32, eager=True),
+                default=num_groups, return_dtype=pl.UInt32)\
+                .fill_null(num_groups)
+        group_ids = group_ids_series.to_numpy()
+
+        if isinstance(self._X, csc_array):
+            group_indices_list, X_list = \
+                self._X.split_major(group_ids, num_groups, num_threads)
+            group_counts = [len(indices) for indices in group_indices_list]
+        else:
+            group_counts = bincount(
+                group_ids, num_bins=num_groups + 1,
+                num_threads=num_threads)[:num_groups]
+            group_indices_list = [
+                numa_zeros(int(count), dtype=np.uint32,
+                           num_threads=num_threads)
+                for count in group_counts]
+            if self._X is None:
+                split_by_group(
+                    group_ids, num_groups, group_indices_list, num_threads)
+                X_list = [None] * num_groups
+            else:
+                column_local_index = np.empty(len(group_ids), dtype=np.uint32)
+                split_by_group(
+                    group_ids, num_groups, group_indices_list, num_threads,
+                    local_indices=column_local_index)
+                X_list = self._X.split_minor(
+                    group_ids, column_local_index, group_counts, num_groups,
+                    num_threads)
+        varm_splits = {
+            key: parallel_split_2d(value, group_ids, group_counts, num_threads)
+                 if isinstance(value, np.ndarray) and
+                 not value.dtype.hasobject else
+                 [value[indices] for indices in group_indices_list]
+            for key, value in self._varm.items()}
+        return {
+            value: SingleCell(
+                X=X_list[group], obs=self._obs,
+                var=self._var[group_indices_list[group]], obsm=self._obsm,
+                varm={key: split_values[group]
+                      for key, split_values in varm_splits.items()},
+                obsp=self._obsp,
+                varp={key: matrix[ix_symmetric(group_indices_list[group])]
+                      for key, matrix in self._varp.items()}
+                     if self._varp else {},
+                uns=self._uns, num_threads=self._num_threads)
+            for group, value in enumerate(values)}
 
     def tocsr(self,
               *,
@@ -7183,7 +7431,7 @@ class SingleCell:
         """
         obs = self._obs\
             .with_columns(_SingleCell_index=pl.int_range(pl.len(),
-                                                         dtype=pl.Int32))\
+                                                         dtype=pl.UInt32))\
             .filter(*predicates, **constraints)
         indices = obs['_SingleCell_index'].to_numpy()
         if self._X is None:
@@ -7191,31 +7439,34 @@ class SingleCell:
                 error_message = \
                     'num_threads can only be specified when X is not None'
                 raise ValueError(error_message)
-            return SingleCell(X=None,
-                              obs=obs.drop('_SingleCell_index'), var=self._var,
-                              obsm={key: value[indices]
-                                    for key, value in self._obsm.items()},
-                              varm=self._varm,
-                              obsp={key: value[ix_symmetric(indices)]
-                                    for key, value in self._obsp.items()},
-                              varp=self._varp, uns=self._uns,
-                              num_threads=self._num_threads)
+            return SingleCell(
+                X=None, obs=obs.drop('_SingleCell_index'), var=self._var,
+                obsm={key: value[indices] if isinstance(value, pl.DataFrame)
+                           else parallel_subset_2d(
+                               value, indices, self._num_threads)
+                      for key, value in self._obsm.items()},
+                varm=self._varm,
+                obsp={key: value[ix_symmetric(indices)]
+                      for key, value in self._obsp.items()},
+                varp=self._varp, uns=self._uns, num_threads=self._num_threads)
         else:
             num_threads = process_num_threads(
                 num_threads, default=self._num_threads)
             original_num_threads = self._X._num_threads
             try:
                 self._X._num_threads = num_threads
-                return SingleCell(X=self._X[indices],
-                                  obs=obs.drop('_SingleCell_index'),
-                                  var=self._var,
-                                  obsm={key: value[indices]
-                                        for key, value in self._obsm.items()},
-                                  varm=self._varm,
-                                  obsp={key: value[ix_symmetric(indices)]
-                                        for key, value in self._obsp.items()},
-                                  varp=self._varp, uns=self._uns,
-                                  num_threads=self._num_threads)
+                return SingleCell(
+                    X=self._X[indices], obs=obs.drop('_SingleCell_index'),
+                    var=self._var,
+                    obsm={key: value[indices]
+                               if isinstance(value, pl.DataFrame) else
+                               parallel_subset_2d(value, indices, num_threads)
+                          for key, value in self._obsm.items()},
+                    varm=self._varm,
+                    obsp={key: value[ix_symmetric(indices)]
+                          for key, value in self._obsp.items()},
+                    varp=self._varp, uns=self._uns,
+                    num_threads=self._num_threads)
             finally:
                 self._X._num_threads = original_num_threads
 
@@ -7252,7 +7503,7 @@ class SingleCell:
         """
         var = self._var\
             .with_columns(_SingleCell_index=pl.int_range(pl.len(),
-                                                         dtype=pl.Int32))\
+                                                         dtype=pl.UInt32))\
             .filter(*predicates, **constraints)
         indices = var['_SingleCell_index'].to_numpy()
         if self._X is None:
@@ -7260,31 +7511,34 @@ class SingleCell:
                 error_message = \
                     'num_threads can only be specified when X is not None'
                 raise ValueError(error_message)
-            return SingleCell(X=None,
-                              obs=self._obs, var=var.drop('_SingleCell_index'),
-                              obsm=self._obsm,
-                              varm={key: value[indices]
-                                    for key, value in self._varm.items()},
-                              obsp=self._obsp,
-                              varp={key: value[ix_symmetric(indices)]
-                                    for key, value in self._varp.items()},
-                              uns=self._uns, num_threads=self._num_threads)
+            return SingleCell(
+                X=None, obs=self._obs, var=var.drop('_SingleCell_index'),
+                obsm=self._obsm,
+                varm={key: value[indices] if isinstance(value, pl.DataFrame)
+                           else parallel_subset_2d(
+                               value, indices, self._num_threads)
+                      for key, value in self._varm.items()},
+                obsp=self._obsp,
+                varp={key: value[ix_symmetric(indices)]
+                      for key, value in self._varp.items()},
+                uns=self._uns, num_threads=self._num_threads)
         else:
             num_threads = process_num_threads(
                 num_threads, default=self._num_threads)
             original_num_threads = self._X._num_threads
             try:
                 self._X._num_threads = num_threads
-                return SingleCell(X=self._X[:, indices],
-                                  obs=self._obs,
-                                  var=var.drop('_SingleCell_index'),
-                                  obsm=self._obsm,
-                                  varm={key: value[indices]
-                                        for key, value in self._varm.items()},
-                                  obsp=self._obsp,
-                                  varp={key: value[ix_symmetric(indices)]
-                                        for key, value in self._varp.items()},
-                                  uns=self._uns, num_threads=self._num_threads)
+                return SingleCell(
+                    X=self._X[:, indices], obs=self._obs,
+                    var=var.drop('_SingleCell_index'), obsm=self._obsm,
+                    varm={key: value[indices]
+                               if isinstance(value, pl.DataFrame) else
+                               parallel_subset_2d(value, indices, num_threads)
+                          for key, value in self._varm.items()},
+                    obsp=self._obsp,
+                    varp={key: value[ix_symmetric(indices)]
+                          for key, value in self._varp.items()},
+                    uns=self._uns, num_threads=self._num_threads)
             finally:
                 self._X._num_threads = original_num_threads
 

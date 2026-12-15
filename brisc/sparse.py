@@ -9,24 +9,56 @@ from scipy import sparse
 from scipy.sparse._compressed import _cs_matrix
 from typing import Any
 from .utils import bitview, CASTABLE_DTYPES, import_cython, max_threads, \
-    process_num_threads, unsigned_view, sparse_equal
+    numa_zeros, parallel_copy, process_num_threads, unsigned_view, sparse_equal
 import_cython({'cysparse': (
     'check_bounds_only', 'check_bounds_and_negative_indices',
-    'check_bounds_and_wrap_around', 'csr_column_index1', 'csr_column_index2',
-    'csr_eliminate_zeros', 'csr_has_canonical_format',
-    'csr_has_sorted_indices', 'csr_outer_index1', 'csr_outer_index2',
-    'csr_row_index', 'csr_row_index_check', 'csr_row_slice',
-    'csr_row_slice_check', 'csr_sample_values', 'csr_sample_values_canonical',
-    'csr_sample_values_sorted', 'csr_sort_indices', 'csr_tocsc',
+    'check_bounds_and_wrap_around', 'csr_build_column_map',
+    'csr_column_index1', 'csr_column_index1_unique', 'csr_column_index2',
+    'csr_column_index2_unique', 'csr_eliminate_zeros',
+    'csr_has_canonical_format', 'csr_has_sorted_indices', 'csr_row_index',
+    'csr_row_index_lengths', 'csr_row_slice', 'csr_row_slice_lengths',
+    'csr_sample_values', 'csr_sample_values_canonical',
+    'csr_sample_values_sorted', 'csr_sort_indices', 'csr_split_major1',
+    'csr_split_major2', 'csr_split_minor1', 'csr_split_minor2', 'csr_tocsc',
     'get_csr_submatrix1', 'get_csr_submatrix1_check',
     'get_csr_submatrix1_sorted', 'get_csr_submatrix2',
-    'get_csr_submatrix2_sorted', 'wrap_around'), 'cyutils': 'cast'})
+    'get_csr_submatrix2_sorted', 'wrap_around'),
+    'cyutils': ('cast', 'parallel_cumsum')})
+
+
+def _finalize_indptr(Bp: np.ndarray,
+                     num_major: int,
+                     num_minor: int,
+                     num_threads: int,
+                     total_nnz: int | None = None) -> np.ndarray:
+    if total_nnz is None:
+        parallel_cumsum(Bp, num_threads)
+        total_nnz = int(Bp[-1])
+        needs_cumsum = False
+    else:
+        needs_cumsum = True
+    index_dtype = np.int64 if (
+        num_major > 2_147_483_647 or num_minor > 2_147_483_647 or
+        total_nnz > 2_147_483_647) else np.int32
+    if Bp.dtype != index_dtype:
+        Bp_cast = numa_zeros(len(Bp), dtype=index_dtype,
+                             num_threads=num_threads)
+        cast(Bp, Bp_cast, num_threads)
+        Bp = Bp_cast
+    if needs_cumsum:
+        parallel_cumsum(Bp, num_threads)
+    return Bp
 
 
 def get_csr_submatrix(n_row, n_col, Ap, Aj, Ax, ir0, ir1, ic0, ic1,
                       num_threads, has_canonical_format, has_sorted_indices):
-    # Allocate indptr
-    Bp = np.empty(ir1 - ir0 + 1, dtype=Ap.dtype)
+    new_n_row = ir1 - ir0
+    new_n_col = ic1 - ic0
+    max_possible_nnz = int(Ap[ir1]) - int(Ap[ir0]) if new_n_row > 0 else 0
+    bp_dtype = np.int64 if (
+        new_n_row > 2_147_483_647 or new_n_col > 2_147_483_647 or
+        max_possible_nnz > 2_147_483_647) else np.int32
+    Bp = numa_zeros(new_n_row + 1, dtype=bp_dtype, num_threads=num_threads)
 
     # Count non-zeros and populate indptr.
     # The _sorted path uses binary search and works whenever indices are sorted.
@@ -47,10 +79,13 @@ def get_csr_submatrix(n_row, n_col, Ap, Aj, Ax, ir0, ir1, ic0, ic1,
         get_csr_submatrix1(n_row, n_col, Ap, Aj, ir0, ir1, ic0, ic1, Bp,
                            num_threads)
 
+    # Prefix-sum counts into `Bp` and downcast to `int32` if `new_nnz` fits
+    Bp = _finalize_indptr(Bp, new_n_row, new_n_col, num_threads)
+    new_nnz = int(Bp[-1])
+
     # Allocate indices and data
-    new_nnz = Bp[-1]
-    Bj = np.empty(new_nnz, dtype=Aj.dtype)
-    Bx = np.empty(new_nnz, dtype=Ax.dtype)
+    Bj = numa_zeros(new_nnz, dtype=Bp.dtype, num_threads=num_threads)
+    Bx = numa_zeros(new_nnz, dtype=Ax.dtype, num_threads=num_threads)
 
     # Populate indices and data
     if has_sorted_indices:
@@ -549,43 +584,70 @@ class cs_matrix(_cs_matrix):
         result._has_canonical_format = self._has_canonical_format
         return result
 
-    def _get_columnXarray(self, row, col):
-        # outer indexing
-        new_shape = len(row), len(col)
-        row, col = self._swap((row, col))
+    def _index_minor(self, col, row=None):
         indices = self.indices
         indptr = self.indptr
         M, N = self._swap(self._shape_as_2d)
-        if len(col) == 0:
+        num_rows = M if row is None else len(row)
+        k = len(col)
+        new_shape = self._swap((num_rows, k)) if self.ndim == 2 else (k,)
+        if k == 0:
             result = self.__class__(new_shape, dtype=self.dtype)
             result._num_threads = self._num_threads
             result._has_sorted_indices = self._has_sorted_indices
             result._has_canonical_format = self._has_canonical_format
             return result
 
-        # pass 1: count column index entries and compute new indptr
-        index_dtype = indices.dtype
-        col_offsets = np.empty(N, dtype=index_dtype)
-        res_indptr = np.empty(len(row) + 1, dtype=index_dtype)
-        csr_outer_index1(bitview(row), bitview(col), N, indptr, indices,
-                         col_offsets, res_indptr, self._num_threads)
+        num_threads = self._num_threads
+        row_uint32 = None if row is None else (
+            row.view(np.uint32) if row.dtype == np.int32 else
+            row.astype(np.uint32, copy=False))
+        column_map = np.empty(N, dtype=np.int32)
+        has_duplicates, col_sorted, col_strictly_increasing = \
+            csr_build_column_map(bitview(col), column_map)
+        if not has_duplicates:
+            res_indptr = numa_zeros(
+                num_rows + 1,
+                dtype=np.int64 if k > 2_147_483_647 else np.int32,
+                num_threads=num_threads)
+            nnz = csr_column_index1_unique(
+                column_map, indptr, indices, res_indptr, num_threads,
+                row_uint32)
+            res_indptr = \
+                _finalize_indptr(res_indptr, num_rows, k, num_threads, nnz)
+            res_indices = numa_zeros(nnz, dtype=res_indptr.dtype,
+                                     num_threads=num_threads)
+            res_data = numa_zeros(nnz, dtype=self.dtype,
+                                  num_threads=num_threads)
+            csr_column_index2_unique(
+                column_map, indptr, indices, bitview(self.data), res_indptr,
+                res_indices, bitview(res_data), num_threads, row_uint32)
+        else:
+            # Pass 1: count selected column entries and compute new indptr
+            col_offsets = np.empty(N, dtype=np.int64)
+            res_indptr = numa_zeros(num_rows + 1, dtype=np.int64,
+                                    num_threads=num_threads)
+            csr_column_index1(bitview(col), N, indptr, indices, col_offsets,
+                              res_indptr, num_threads, row_uint32)
+            res_indptr = _finalize_indptr(res_indptr, num_rows, k, num_threads)
 
-        # pass 2: copy indices/data for selected column indices
-        col_order = np.argsort(col, kind='stable')
-        nnz = res_indptr[-1]
-        res_indices = np.empty(nnz, dtype=index_dtype)
-        res_data = np.empty(nnz, dtype=self.dtype)
-        csr_outer_index2(bitview(row), col_order, col_offsets, len(indices),
-                         indptr, indices, bitview(self.data), res_indptr,
-                         res_indices, bitview(res_data), self._num_threads)
+            # Pass 2: copy indices and data for selected columns
+            col_order = np.argsort(col, kind='stable')
+            nnz = int(res_indptr[-1])
+            res_indices = numa_zeros(nnz, dtype=res_indptr.dtype,
+                                     num_threads=num_threads)
+            res_data = numa_zeros(nnz, dtype=self.dtype,
+                                  num_threads=num_threads)
+            csr_column_index2(
+                col_order, col_offsets, indptr, indices, bitview(self.data),
+                res_indptr, res_indices, bitview(res_data), num_threads,
+                row_uint32)
         result = self.__class__((res_data, res_indices, res_indptr),
                                 shape=new_shape)
-        result._num_threads = self._num_threads
+        result._num_threads = num_threads
         # With a stable sort, `result` preserves sortedness/canonicalness when
         # `col` is strictly increasing, and is both sorted and canonical when
         # `col` is sorted (with repeats) and the parent is canonical
-        col_sorted = (col[:-1] <= col[1:]).all()
-        col_strictly_increasing = col_sorted and (col[:-1] < col[1:]).all()
         if col_strictly_increasing:
             result._has_sorted_indices = self._has_sorted_indices
             result._has_canonical_format = self._has_canonical_format
@@ -596,6 +658,11 @@ class cs_matrix(_cs_matrix):
             result._has_sorted_indices = None
             result._has_canonical_format = None
         return result
+
+    def _get_columnXarray(self, row, col):
+        # outer indexing
+        row, col = self._swap((row, col))
+        return self._index_minor(col, row)
 
     def _major_index_fancy(self, idx):
         """Index along the major axis where idx is an array of ints.
@@ -613,43 +680,35 @@ class cs_matrix(_cs_matrix):
             result._has_sorted_indices = self._has_sorted_indices
             result._has_canonical_format = self._has_canonical_format
             return result
-        row_nnz = self.indptr[idx + 1] - self.indptr[idx]
-        index_dtype = indices.dtype
-        res_indptr = np.empty(M + 1, dtype=index_dtype)
-        res_indptr[0] = 0
-        np.cumsum(row_nnz, out=res_indptr[1:])
-
-        nnz = res_indptr[-1]
-        res_indices = np.empty(nnz, dtype=index_dtype)
-        res_data = np.empty(nnz, dtype=self.dtype)
-        if self._has_canonical_format:
-            csr_row_index(M, bitview(idx), indptr, indices,
-                          data.view(np.uint8), res_indptr, res_indices,
-                          res_data.view(np.uint8), data.itemsize,
-                          self._num_threads)
-            has_canonical_format, has_sorted_indices = True, True
-        elif self._has_canonical_format is None:
-            has_canonical_format, has_sorted_indices = csr_row_index_check(
-                M, bitview(idx), indptr, indices, data.view(np.uint8),
-                res_indptr, res_indices, res_data.view(np.uint8),
-                data.itemsize, self._num_threads)
+        num_threads = self._num_threads
+        res_indptr = numa_zeros(
+            M + 1, dtype=np.int64 if N > 2_147_483_647 else np.int32,
+            num_threads=num_threads)
+        nnz = csr_row_index_lengths(bitview(idx), indptr, res_indptr,
+                                    num_threads)
+        res_indptr = _finalize_indptr(res_indptr, M, N, num_threads, nnz)
+        res_indices = numa_zeros(nnz, dtype=res_indptr.dtype,
+                                 num_threads=num_threads)
+        res_data = numa_zeros(nnz, dtype=self.dtype, num_threads=num_threads)
+        check_canonical = self._has_canonical_format is None
+        has_canonical_format, has_sorted_indices = csr_row_index(
+            bitview(idx), indptr, indices, data.view(np.uint8), res_indptr,
+            res_indices, res_data.view(np.uint8), data.itemsize, num_threads,
+            check_canonical)
+        if check_canonical:
             # Propagate: can't confirm parent is canonical from a subset, but
             # can confirm it's non-canonical
             if has_canonical_format is False:
                 self._has_canonical_format = False
             if has_sorted_indices is False:
                 self._has_sorted_indices = False
-        else:
-            csr_row_index(M, bitview(idx), indptr, indices,
-                          data.view(np.uint8), res_indptr, res_indices,
-                          res_data.view(np.uint8), data.itemsize,
-                          self._num_threads)
+        elif not self._has_canonical_format:
             has_canonical_format = False
             has_sorted_indices = self._has_sorted_indices
 
         result = self.__class__((res_data, res_indices, res_indptr),
                                 shape=new_shape)
-        result._num_threads = self._num_threads
+        result._num_threads = num_threads
         result._has_sorted_indices = has_sorted_indices
         result._has_canonical_format = has_canonical_format
         return result
@@ -671,61 +730,62 @@ class cs_matrix(_cs_matrix):
             result._has_canonical_format = self._has_canonical_format
             return result
 
-        # Work out what slices are needed for `row_nnz`
-        # start,stop can be -1, only if step is negative
-        start0, stop0 = start, stop
-        if stop == -1 and start >= 0:
-            stop0 = None
-        start1, stop1 = start + 1, stop + 1
-
-        row_nnz = self.indptr[start1:stop1:step] - \
-            self.indptr[start0:stop0:step]
-        index_dtype = self.indices.dtype
-        res_indptr = np.empty(M + 1, dtype=index_dtype)
-        res_indptr[0] = 0
-        np.cumsum(row_nnz, out=res_indptr[1:])
-
+        num_threads = self._num_threads
         if step == 1:
-            all_idx = slice(self.indptr[start], self.indptr[stop])
-            res_indices = np.array(self.indices[all_idx], copy=copy)
-            res_data = np.array(self.data[all_idx], copy=copy)
+            all_idx = slice(int(self.indptr[start]), int(self.indptr[stop]))
+            nnz = all_idx.stop - all_idx.start
+            if copy:
+                index_dtype = np.int64 if (
+                    M > 2_147_483_647 or N > 2_147_483_647 or
+                    nnz > 2_147_483_647) else np.int32
+                res_indptr = (self.indptr[start:stop + 1] -
+                              self.indptr[start]).astype(index_dtype,
+                                                         copy=False)
+                res_indices = numa_zeros(nnz, dtype=index_dtype,
+                                         num_threads=num_threads)
+                res_data = numa_zeros(nnz, dtype=self.dtype,
+                                      num_threads=num_threads)
+                if nnz > 0:
+                    cast(self.indices[all_idx], res_indices, num_threads)
+                    cast(self.data[all_idx], res_data, num_threads)
+            else:
+                res_indptr = self.indptr[start:stop + 1] - self.indptr[start]
+                res_indices = self.indices[all_idx]
+                res_data = self.data[all_idx]
             has_canonical_format = self._has_canonical_format
             has_sorted_indices = self._has_sorted_indices
         else:
             if M == 1:
                 step = 1
-            nnz = res_indptr[-1]
-            res_indices = np.empty(nnz, dtype=index_dtype)
-            res_data = np.empty(nnz, dtype=self.dtype)
-            if self._has_canonical_format:
-                csr_row_slice(start, step, M, self.indptr, self.indices,
-                              self.data.view(np.uint8), res_indptr,
-                              res_indices, res_data.view(np.uint8),
-                              self.data.itemsize, self._num_threads)
-                has_canonical_format = True
-                has_sorted_indices = True
-            elif self._has_canonical_format is None:
-                has_canonical_format, has_sorted_indices = csr_row_slice_check(
-                    start, step, M, self.indptr, self.indices,
-                    self.data.view(np.uint8), res_indptr, res_indices,
-                    res_data.view(np.uint8), self.data.itemsize,
-                    self._num_threads)
+            res_indptr = numa_zeros(
+                M + 1, dtype=np.int64 if N > 2_147_483_647 else np.int32,
+                num_threads=num_threads)
+            nnz = csr_row_slice_lengths(
+                start, step, M, self.indptr, res_indptr, num_threads)
+            res_indptr = _finalize_indptr(res_indptr, M, N, num_threads, nnz)
+            res_indices = numa_zeros(nnz, dtype=res_indptr.dtype,
+                                     num_threads=num_threads)
+            res_data = numa_zeros(nnz, dtype=self.dtype,
+                                  num_threads=num_threads)
+            check_canonical = self._has_canonical_format is None
+            has_canonical_format, has_sorted_indices = csr_row_slice(
+                start, step, M, self.indptr, self.indices,
+                self.data.view(np.uint8), res_indptr, res_indices,
+                res_data.view(np.uint8), self.data.itemsize, num_threads,
+                check_canonical)
+            if check_canonical:
                 # Propagate non-canonicalness to parent
                 if has_canonical_format is False:
                     self._has_canonical_format = False
                 if has_sorted_indices is False:
                     self._has_sorted_indices = False
-            else:
-                csr_row_slice(start, step, M, self.indptr, self.indices,
-                              self.data.view(np.uint8), res_indptr,
-                              res_indices, res_data.view(np.uint8),
-                              self.data.itemsize, self._num_threads)
+            elif not self._has_canonical_format:
                 has_canonical_format = False
                 has_sorted_indices = self._has_sorted_indices
 
         result = self.__class__((res_data, res_indices, res_indptr),
                                 shape=new_shape)
-        result._num_threads = self._num_threads
+        result._num_threads = num_threads
         result._has_sorted_indices = has_sorted_indices
         result._has_canonical_format = has_canonical_format
         return result
@@ -733,53 +793,7 @@ class cs_matrix(_cs_matrix):
     def _minor_index_fancy(self, idx):
         """Index along the minor axis where idx is an array of ints.
         """
-        indices = self.indices
-        indptr = self.indptr
-        idx = idx.ravel()
-
-        M, N = self._swap(self._shape_as_2d)
-        k = len(idx)
-        new_shape = self._swap((M, k)) if self.ndim == 2 else (k,)
-        if k == 0:
-            result = self.__class__(new_shape, dtype=self.dtype)
-            result._num_threads = self._num_threads
-            result._has_sorted_indices = self._has_sorted_indices
-            result._has_canonical_format = self._has_canonical_format
-            return result
-
-        # pass 1: count idx entries and compute new indptr
-        index_dtype = indices.dtype
-        col_offsets = np.empty(N, dtype=index_dtype)
-        res_indptr = np.empty_like(indptr, dtype=index_dtype)
-        csr_column_index1(k, bitview(idx), M, N, indptr, indices,
-                          col_offsets, res_indptr, self._num_threads)
-
-        # pass 2: copy indices/data for selected idxs
-        col_order = np.argsort(idx, kind='stable')
-        nnz = res_indptr[-1]
-        res_indices = np.empty(nnz, dtype=index_dtype)
-        res_data = np.empty(nnz, dtype=self.dtype)
-        csr_column_index2(col_order, col_offsets, len(indices),
-                          indptr, indices, bitview(self.data), res_indptr,
-                          res_indices, bitview(res_data), self._num_threads)
-        result = self.__class__((res_data, res_indices, res_indptr),
-                                shape=new_shape)
-        result._num_threads = self._num_threads
-        # With a stable sort, `result` preserves sortedness/canonicalness when
-        # `idx` is strictly increasing, and is both sorted and canonical when
-        # `idx` is sorted (with repeats) and the parent is canonical
-        idx_sorted = (idx[:-1] <= idx[1:]).all()
-        idx_strictly_increasing = idx_sorted and (idx[:-1] < idx[1:]).all()
-        if idx_strictly_increasing:
-            result._has_sorted_indices = self._has_sorted_indices
-            result._has_canonical_format = self._has_canonical_format
-        elif idx_sorted and self._has_canonical_format:
-            result._has_sorted_indices = True
-            result._has_canonical_format = True
-        else:
-            result._has_sorted_indices = None
-            result._has_canonical_format = None
-        return result
+        return self._index_minor(idx.ravel())
 
     def _minor_slice(self, idx, copy=False):
         """Index along the minor axis where idx is a slice object.
@@ -936,29 +950,175 @@ class cs_matrix(_cs_matrix):
             # bits, so return a view
             new_data = old_data.view(dtype)
         else:
-            new_data = np.empty_like(old_data, dtype=dtype)
-            cast(old_data, new_data, self._num_threads)
-        result = self._with_data(new_data, copy=copy)
+            new_data = numa_zeros(old_data.shape, dtype=dtype,
+                                  num_threads=self._num_threads)
+            if old_data.size > 0:
+                cast(old_data, new_data, self._num_threads)
+        if copy:
+            new_indices = parallel_copy(self.indices, self._num_threads)
+            new_indptr = parallel_copy(self.indptr, self._num_threads)
+            result = self.__class__((new_data, new_indices, new_indptr),
+                                    shape=self.shape)
+        else:
+            result = self._with_data(new_data, copy=False)
         result._num_threads = self._num_threads
         result._has_sorted_indices = self._has_sorted_indices
         result._has_canonical_format = self._has_canonical_format
         return result
 
     def copy(self):
-        result = self._with_data(self.data.copy(), copy=True)
-        result._num_threads = self._num_threads
+        num_threads = self._num_threads
+        result = self.__class__(
+            (parallel_copy(self.data, num_threads),
+             parallel_copy(self.indices, num_threads),
+             parallel_copy(self.indptr, num_threads)),
+            shape=self.shape)
+        result._num_threads = num_threads
         result._has_sorted_indices = self._has_sorted_indices
         result._has_canonical_format = self._has_canonical_format
         return result
+
+    def split_major(self,
+                    group_ids: np.ndarray,
+                    num_groups: int,
+                    num_threads: int | None = None):
+        """Split along the major axis into `num_groups` sparse arrays in a
+        single parallel pass. Also returns each group's sorted `uint32` row
+        indices.
+        """
+        M, N = self._swap(self._shape_as_2d)
+        if num_threads is None:
+            num_threads = self._num_threads
+        num_threads = min(num_threads, max(M, 1))
+        stride = max(num_groups, 16)
+        thread_row_offsets = np.zeros((num_threads + 1, stride),
+                                      dtype=np.uint32)
+        thread_nnz_offsets = np.zeros((num_threads + 1, stride),
+                                      dtype=np.uint64)
+        if M > 0:
+            csr_split_major1(group_ids, num_groups, self.indptr,
+                             thread_row_offsets, thread_nnz_offsets,
+                             num_threads)
+        group_num_rows = thread_row_offsets[num_threads, :num_groups].tolist()
+        group_nnz = thread_nnz_offsets[num_threads, :num_groups].tolist()
+        index_dtypes = [
+            np.int64 if (row_count > 2_147_483_647 or N > 2_147_483_647 or
+                         nnz_count > 2_147_483_647) else np.int32
+            for row_count, nnz_count in zip(group_num_rows, group_nnz)]
+        row_indices_list = [
+            numa_zeros(row_count, dtype=np.uint32, num_threads=num_threads)
+            for row_count in group_num_rows]
+        Bp_list = [
+            numa_zeros(row_count + 1, dtype=index_dtype,
+                       num_threads=num_threads)
+            for row_count, index_dtype in zip(group_num_rows, index_dtypes)]
+        Bj_list = [
+            numa_zeros(nnz_count, dtype=index_dtype, num_threads=num_threads)
+            for nnz_count, index_dtype in zip(group_nnz, index_dtypes)]
+        Bx_list = [
+            numa_zeros(nnz_count, dtype=self.dtype, num_threads=num_threads)
+            for nnz_count in group_nnz]
+
+        check_canonical = self._has_canonical_format is None
+        group_canonical = \
+            np.ones(num_groups, dtype=np.uint8) if check_canonical else None
+        group_sorted = \
+            np.ones(num_groups, dtype=np.uint8) if check_canonical else None
+        if M > 0:
+            csr_split_major2(
+                group_ids, num_groups, self.indptr, self.indices,
+                self.data.view(np.uint8), self.data.itemsize,
+                thread_row_offsets, thread_nnz_offsets, row_indices_list,
+                Bp_list, Bj_list, Bx_list, group_canonical, group_sorted,
+                num_threads)
+        if check_canonical:
+            all_rows_included = sum(group_num_rows) == M
+            if not group_canonical.all():
+                self._has_canonical_format = False
+            elif all_rows_included:
+                self._has_canonical_format = True
+            if not group_sorted.all():
+                self._has_sorted_indices = False
+            elif all_rows_included:
+                self._has_sorted_indices = True
+        results = []
+        for group in range(num_groups):
+            new_shape = self._swap((group_num_rows[group], N)) \
+                if self.ndim == 2 else (group_num_rows[group],)
+            result = self.__class__(
+                (Bx_list[group], Bj_list[group], Bp_list[group]),
+                shape=new_shape)
+            result._num_threads = self._num_threads
+            if check_canonical:
+                result._has_canonical_format = bool(group_canonical[group])
+                result._has_sorted_indices = bool(group_sorted[group])
+            elif self._has_canonical_format:
+                result._has_canonical_format = True
+                result._has_sorted_indices = True
+            else:
+                result._has_canonical_format = False
+                result._has_sorted_indices = self._has_sorted_indices
+            results.append(result)
+        return row_indices_list, results
+
+    def split_minor(self,
+                    column_group: np.ndarray,
+                    column_local_index: np.ndarray,
+                    group_num_columns: np.ndarray,
+                    num_groups: int,
+                    num_threads: int | None = None):
+        """Split along the minor axis into `num_groups` sparse arrays in two
+        parallel passes over the matrix.
+        """
+        M = self._swap(self._shape_as_2d)[0]
+        if num_threads is None:
+            num_threads = self._num_threads
+        Bp_list = [numa_zeros(M + 1, dtype=np.int32, num_threads=num_threads)
+                   for _ in range(num_groups)]
+        group_nnz = np.zeros(num_groups, dtype=np.uint64)
+        if M > 0 and self.nnz > 0:
+            csr_split_minor1(column_group, self.indptr, self.indices, Bp_list,
+                             group_nnz, num_threads)
+        group_num_columns_list = group_num_columns.tolist()
+        group_nnz_list = group_nnz.tolist()
+        Bp_list = [
+            _finalize_indptr(Bp, M, num_columns, num_threads, nnz_count)
+            for Bp, num_columns, nnz_count in zip(
+                Bp_list, group_num_columns_list, group_nnz_list)]
+        Bj_list = [
+            numa_zeros(nnz_count, dtype=Bp.dtype, num_threads=num_threads)
+            for Bp, nnz_count in zip(Bp_list, group_nnz_list)]
+        Bx_list = [
+            numa_zeros(nnz_count, dtype=self.dtype, num_threads=num_threads)
+            for nnz_count in group_nnz_list]
+        if M > 0 and self.nnz > 0:
+            csr_split_minor2(
+                column_group, column_local_index, self.indptr, self.indices,
+                bitview(self.data), Bp_list, Bj_list, Bx_list, num_threads)
+        results = []
+        for group in range(num_groups):
+            new_shape = self._swap((M, group_num_columns_list[group])) \
+                if self.ndim == 2 else (group_num_columns_list[group],)
+            result = self.__class__(
+                (Bx_list[group], Bj_list[group], Bp_list[group]),
+                shape=new_shape)
+            result._num_threads = self._num_threads
+            result._has_sorted_indices = self._has_sorted_indices
+            result._has_canonical_format = self._has_canonical_format
+            results.append(result)
+        return results
 
 
 class csr_array(cs_matrix, sparse.csr_array):
     def tocsc(self, copy=False):
         M, N = self.shape
         index_dtype = self.indices.dtype
-        indptr = np.empty(N + 1, dtype=index_dtype)
-        indices = np.empty(self.nnz, dtype=index_dtype)
-        data = np.empty(self.nnz, dtype=self.dtype)
+        indptr = numa_zeros(N + 1, dtype=index_dtype,
+                            num_threads=self._num_threads)
+        indices = numa_zeros(self.nnz, dtype=index_dtype,
+                             num_threads=self._num_threads)
+        data = numa_zeros(self.nnz, dtype=self.dtype,
+                          num_threads=self._num_threads)
 
         csr_tocsc(M, N, self.indptr, self.indices, bitview(self.data), indptr,
                   indices, bitview(data), self._num_threads)
@@ -1127,9 +1287,12 @@ class csc_array(cs_matrix, sparse.csc_array):
     def tocsr(self, copy=False):
         M, N = self.shape
         index_dtype = self.indices.dtype
-        indptr = np.empty(M + 1, dtype=index_dtype)
-        indices = np.empty(self.nnz, dtype=index_dtype)
-        data = np.empty(self.nnz, dtype=self.dtype)
+        indptr = numa_zeros(M + 1, dtype=index_dtype,
+                            num_threads=self._num_threads)
+        indices = numa_zeros(self.nnz, dtype=index_dtype,
+                             num_threads=self._num_threads)
+        data = numa_zeros(self.nnz, dtype=self.dtype,
+                          num_threads=self._num_threads)
         # csc_tocsr(M, N, ...) is equivalent to csr_tocsc(N, M, ...)
         csr_tocsc(N, M, self.indptr, self.indices, bitview(self.data), indptr,
                   indices, bitview(data), self._num_threads)

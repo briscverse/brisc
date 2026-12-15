@@ -13,8 +13,8 @@ from libcpp cimport bool
 from .cyutils cimport atomic_or, get_thread_offset, sort
 from .numa cimport numa_allocate, numa_free, numa_vector, uninitialized_vector
 from .types cimport bit_width, castable, count_type, floating, \
-    signed_integer, unsigned_, unsigned_integer, unsigned_long_long_, \
-    unsigned_numeric
+    signed_integer, signed_integer2, unsigned_, unsigned_integer, \
+    unsigned_long_long_, unsigned_numeric
 
 
 cdef extern from "<omp.h>" nogil:
@@ -390,6 +390,81 @@ def concatenate_dense(list arrays,
                         break
 
 
+def concatenate_dense_cols(list arrays,
+                           np.ndarray output,
+                           unsigned num_threads,
+                           list row_indices=None):
+    # Concatenate 2D C-contiguous arrays horizontally into `output`, casting
+    # dtypes if needed, with optional per-array `uint32` row subsetting
+    cdef unsigned array_index, i, row, num_arrays = len(arrays), \
+        num_rows = output.shape[0], itemsize = output.itemsize
+    cdef unsigned long long total_cols = output.shape[1], col_offset = 0
+    cdef char output_kind = output.descr.kind
+    cdef char* output_pointer = <char*> np.PyArray_DATA(output)
+    cdef np.ndarray array
+    cdef uninitialized_vector[char*] array_pointers
+    cdef uninitialized_vector[const unsigned*] row_index_pointers
+    cdef uninitialized_vector[char] kinds
+    cdef uninitialized_vector[unsigned] itemsizes
+    cdef uninitialized_vector[unsigned long long] num_cols, col_offsets, \
+        row_bytes
+
+    array_pointers.resize(num_arrays)
+    row_index_pointers.resize(num_arrays)
+    kinds.resize(num_arrays)
+    itemsizes.resize(num_arrays)
+    num_cols.resize(num_arrays)
+    col_offsets.resize(num_arrays)
+    row_bytes.resize(num_arrays)
+    for array_index in range(num_arrays):
+        array = arrays[array_index]
+        array_pointers[array_index] = <char*> np.PyArray_DATA(array)
+        kinds[array_index] = array.descr.kind
+        itemsizes[array_index] = array.itemsize
+        num_cols[array_index] = array.shape[1]
+        col_offsets[array_index] = col_offset
+        row_bytes[array_index] = \
+            <unsigned long long> array.shape[1] * array.itemsize
+        col_offset += array.shape[1]
+        if row_indices is None or row_indices[array_index] is None:
+            row_index_pointers[array_index] = NULL
+        else:
+            row_index_pointers[array_index] = \
+                <const unsigned*> np.PyArray_DATA(row_indices[array_index])
+
+    num_threads = min(num_threads, num_rows)
+    if num_threads <= 1:
+        with nogil:
+            for i in range(num_rows):
+                for array_index in range(num_arrays):
+                    if num_cols[array_index] > 0:
+                        row = i if row_index_pointers[array_index] == NULL \
+                            else row_index_pointers[array_index][i]
+                        copy_cast_to(
+                            output_pointer +
+                            (i * total_cols + col_offsets[array_index]) *
+                            itemsize,
+                            output_kind, itemsize,
+                            array_pointers[array_index] +
+                            row * row_bytes[array_index],
+                            kinds[array_index], itemsizes[array_index],
+                            num_cols[array_index], 0)
+    else:
+        for i in prange(num_rows, nogil=True, num_threads=num_threads):
+            for array_index in range(num_arrays):
+                if num_cols[array_index] > 0:
+                    row = i if row_index_pointers[array_index] == NULL else \
+                        row_index_pointers[array_index][i]
+                    copy_cast_to(
+                        output_pointer +
+                        (i * total_cols + col_offsets[array_index]) * itemsize,
+                        output_kind, itemsize,
+                        array_pointers[array_index] +
+                        row * row_bytes[array_index],
+                        kinds[array_index], itemsizes[array_index],
+                        num_cols[array_index], 0)
+
+
 cdef inline void copy_cast(castable* dest,
                            const char* src,
                            const char src_kind,
@@ -509,28 +584,65 @@ cdef void copy_cast_to(char* dest,
                 <unsigned long long> (<const double*> src)[j]
 
 
+cdef void count_subset_cols(const signed_integer[::1] Ap,
+                            const signed_integer[::1] Aj,
+                            const int[::1] column_map,
+                            long long[::1] indptr,
+                            const unsigned row_offset,
+                            unsigned num_threads) noexcept nogil:
+    cdef unsigned i, thread_index, start_row, end_row, \
+        num_rows = Ap.shape[0] - 1
+    cdef signed_integer jj
+    cdef long long row_nnz
+
+    num_threads = min(num_threads, num_rows)
+    if column_map is None:
+        for i in prange(num_rows, num_threads=num_threads):
+            indptr[row_offset + i + 1] = Ap[i + 1] - Ap[i]
+    elif Ap[num_rows] > 0:
+        with parallel(num_threads=num_threads):
+            thread_index = threadid()
+            start_row, end_row = \
+                get_thread_offset(Ap, thread_index, num_threads)
+            for i in range(start_row, end_row):
+                row_nnz = 0
+                for jj in range(Ap[i], Ap[i + 1]):
+                    if column_map[Aj[jj]] >= 0:
+                        row_nnz = row_nnz + 1
+                indptr[row_offset + i + 1] = row_nnz
+
+
 def csr_hstack(list arrays,
                const signed_integer[::1] offsets,
                np.ndarray data,
                signed_integer[::1] indices,
                signed_integer[::1] indptr,
-               const unsigned num_threads):
+               unsigned num_threads,
+               list row_indices=None):
     # Closely based on SciPy's `csr_hstack()` function from sparsetools/csr.h,
-    # but casts each array's `data` and `indices` to the output's dtypes
+    # but cast each array's `data` and `indices` to the output's dtypes, with
+    # optional per-array row subsetting
 
-    cdef unsigned array_index, i, num_arrays = len(arrays), \
-        num_major = indptr.shape[0] - 1, itemsize = data.itemsize
+    cdef unsigned array_index, i, thread_index, start_row, end_row, row, \
+        num_arrays = len(arrays), num_major = indptr.shape[0] - 1, \
+        itemsize = data.itemsize
     cdef char data_kind = data.descr.kind
-    cdef long long start, end, total_nnz
+    cdef long long total_nnz, start, end
     cdef char* data_pointer = <char*> np.PyArray_DATA(data)
+    cdef const int* indptr32
+    cdef const long long* indptr64
     cdef np.ndarray array_data, array_indices
     cdef uninitialized_vector[char*] data_pointers, indices_pointers, \
         indptr_pointers
+    cdef uninitialized_vector[const unsigned*] row_index_pointers
     cdef uninitialized_vector[char] data_kinds
     cdef uninitialized_vector[unsigned] data_itemsizes, index_itemsizes
+    cdef SigintChecker checker
+
     data_pointers.resize(num_arrays)
     indices_pointers.resize(num_arrays)
     indptr_pointers.resize(num_arrays)
+    row_index_pointers.resize(num_arrays)
     data_kinds.resize(num_arrays)
     data_itemsizes.resize(num_arrays)
     index_itemsizes.resize(num_arrays)
@@ -547,39 +659,279 @@ def csr_hstack(list arrays,
         data_kinds[array_index] = array_data.descr.kind
         data_itemsizes[array_index] = array_data.itemsize
         index_itemsizes[array_index] = array_indices.itemsize
+        if row_indices is None or row_indices[array_index] is None:
+            row_index_pointers[array_index] = NULL
+        else:
+            row_index_pointers[array_index] = \
+                <const unsigned*> np.PyArray_DATA(row_indices[array_index])
 
-    indptr[0] = 0
+    if num_major == 0:
+        indptr[0] = 0
+        return
+
+    num_threads = min(num_threads, num_major)
+    with SigintChecker() as checker, nogil:
+        # Compute `indptr` directly when rows are not subsetted; when
+        # `row_indices` is provided, the caller already computed `indptr`
+        if row_indices is None:
+            indptr[0] = 0
+            for i in prange(num_major, num_threads=num_threads):
+                total_nnz = 0
+                for array_index in range(num_arrays):
+                    if index_itemsizes[array_index] == 8:
+                        total_nnz = total_nnz + \
+                            (<long long*> indptr_pointers[array_index])[i + 1]
+                    else:
+                        total_nnz = total_nnz + \
+                            (<int*> indptr_pointers[array_index])[i + 1]
+                indptr[i + 1] = total_nnz
+
+        if indptr[num_major] > 0:
+            # Copy rows across threads balanced by output nnz
+            with parallel(num_threads=num_threads):
+                thread_index = threadid()
+                start_row, end_row = \
+                    get_thread_offset(indptr, thread_index, num_threads)
+                for i in range(start_row, end_row):
+                    total_nnz = indptr[i]
+                    for array_index in range(num_arrays):
+                        row = i if row_index_pointers[array_index] == NULL \
+                            else row_index_pointers[array_index][i]
+                        if index_itemsizes[array_index] == 8:
+                            indptr64 = \
+                                <const long long*> indptr_pointers[array_index]
+                            start = indptr64[row]
+                            end = indptr64[row + 1]
+                        else:
+                            indptr32 = \
+                                <const int*> indptr_pointers[array_index]
+                            start = indptr32[row]
+                            end = indptr32[row + 1]
+                        if end > start:
+                            copy_cast_to(
+                                data_pointer + total_nnz * itemsize, data_kind,
+                                itemsize, data_pointers[array_index] +
+                                start * data_itemsizes[array_index],
+                                data_kinds[array_index],
+                                data_itemsizes[array_index], end - start, 0)
+                            copy_cast(
+                                &indices[total_nnz],
+                                indices_pointers[array_index] +
+                                start * index_itemsizes[array_index], c'i',
+                                index_itemsizes[array_index], end - start,
+                                offsets[array_index])
+                            total_nnz = total_nnz + end - start
+                    if i % 8192 == 8191 and checker.interrupted():
+                        break
+
+
+def csr_hstack_indptr(list arrays,
+                      list row_indices,
+                      long long[::1] indptr,
+                      unsigned num_threads):
+    # Compute output `indptr` for `csr_hstack()` when rows are subsetted or
+    # reordered per input array, avoiding intermediate copies of `X`
+    cdef unsigned array_index, i, row, num_arrays = len(arrays), \
+        num_major = indptr.shape[0] - 1
+    cdef long long row_nnz
+    cdef np.ndarray array_indptr
+    cdef const int* indptr32
+    cdef const long long* indptr64
+    cdef uninitialized_vector[const int*] indptr32_pointers
+    cdef uninitialized_vector[const long long*] indptr64_pointers
+    cdef uninitialized_vector[const unsigned*] row_index_pointers
+
+    indptr32_pointers.resize(num_arrays)
+    indptr64_pointers.resize(num_arrays)
+    row_index_pointers.resize(num_arrays)
+    for array_index in range(num_arrays):
+        array_indptr = arrays[array_index].indptr
+        if array_indptr.itemsize == 8:
+            indptr64_pointers[array_index] = \
+                <const long long*> np.PyArray_DATA(array_indptr)
+            indptr32_pointers[array_index] = NULL
+        else:
+            indptr32_pointers[array_index] = \
+                <const int*> np.PyArray_DATA(array_indptr)
+            indptr64_pointers[array_index] = NULL
+        if row_indices[array_index] is None:
+            row_index_pointers[array_index] = NULL
+        else:
+            row_index_pointers[array_index] = \
+                <const unsigned*> np.PyArray_DATA(row_indices[array_index])
+
+    if num_major == 0:
+        indptr[0] = 0
+        return
+    num_threads = min(num_threads, num_major)
     for i in prange(num_major, nogil=True, num_threads=num_threads):
-        # Row i's position in the output is the total nnz before row i
-        # across all arrays
-        total_nnz = 0
+        row_nnz = 0
         for array_index in range(num_arrays):
-            if index_itemsizes[array_index] == 8:
-                total_nnz = total_nnz + \
-                    (<long long*> indptr_pointers[array_index])[i]
+            row = i if row_index_pointers[array_index] == NULL else \
+                row_index_pointers[array_index][i]
+            indptr64 = indptr64_pointers[array_index]
+            if indptr64 != NULL:
+                row_nnz = row_nnz + indptr64[row + 1] - indptr64[row]
             else:
-                total_nnz = total_nnz + \
-                    (<int*> indptr_pointers[array_index])[i]
+                indptr32 = indptr32_pointers[array_index]
+                row_nnz = row_nnz + indptr32[row + 1] - indptr32[row]
+        indptr[i + 1] = row_nnz
+    parallel_cumsum(indptr, num_threads)
 
-        # Append each array's row i, adding the array's offset to its indices
-        for array_index in range(num_arrays):
+
+def csr_vstack_subset_cols(list arrays,
+                           list column_maps,
+                           np.ndarray data,
+                           signed_integer[::1] indices,
+                           const signed_integer[::1] indptr,
+                           unsigned num_threads):
+    # Concatenate CSR arrays vertically while subsetting and reordering columns
+    # on the fly using per-array `column_maps` (`None` if unchanged), avoiding
+    # intermediate copies of `X`
+    cdef unsigned array_index, thread_index, start_row, end_row, row, \
+        local_row, src_itemsize, num_arrays = len(arrays), \
+        total_major = indptr.shape[0] - 1, itemsize = data.itemsize
+    cdef char src_kind, data_kind = data.descr.kind
+    cdef long long start, end, dest
+    cdef char* data_pointer = <char*> np.PyArray_DATA(data)
+    cdef const char* src_data
+    cdef const int* indptr32
+    cdef const int* column_map
+    cdef const long long* indptr64
+    cdef np.ndarray array_data, array_indices
+    cdef uninitialized_vector[char*] data_pointers, indices_pointers, \
+        indptr_pointers
+    cdef uninitialized_vector[const int*] column_map_pointers
+    cdef uninitialized_vector[char] data_kinds, data_same
+    cdef uninitialized_vector[unsigned] data_itemsizes, index_itemsizes, \
+        row_offsets
+    cdef SigintChecker checker
+
+    data_pointers.resize(num_arrays)
+    indices_pointers.resize(num_arrays)
+    indptr_pointers.resize(num_arrays)
+    column_map_pointers.resize(num_arrays)
+    data_kinds.resize(num_arrays)
+    data_same.resize(num_arrays)
+    data_itemsizes.resize(num_arrays)
+    index_itemsizes.resize(num_arrays)
+    row_offsets.resize(num_arrays + 1)
+
+    row_offsets[0] = 0
+    for array_index in range(num_arrays):
+        array_data = arrays[array_index].data
+        array_indices = arrays[array_index].indices
+        data_pointers[array_index] = <char*> np.PyArray_DATA(array_data)
+        indices_pointers[array_index] = <char*> np.PyArray_DATA(array_indices)
+        indptr_pointers[array_index] = \
+            <char*> np.PyArray_DATA(arrays[array_index].indptr)
+        data_kinds[array_index] = array_data.descr.kind
+        data_itemsizes[array_index] = array_data.itemsize
+        index_itemsizes[array_index] = array_indices.itemsize
+        data_same[array_index] = data_itemsizes[array_index] == itemsize and (
+            data_kinds[array_index] == data_kind or
+            (data_kind == c'i' or data_kind == c'u') and
+            data_kinds[array_index] != c'f')
+        if column_maps[array_index] is None:
+            column_map_pointers[array_index] = NULL
+        else:
+            column_map_pointers[array_index] = \
+                <const int*> np.PyArray_DATA(column_maps[array_index])
+        row_offsets[array_index + 1] = \
+            row_offsets[array_index] + arrays[array_index].indptr.shape[0] - 1
+
+    if indptr[total_major] == 0:
+        return
+
+    num_threads = min(num_threads, total_major)
+    with SigintChecker() as checker, nogil, parallel(num_threads=num_threads):
+        thread_index = threadid()
+        start_row, end_row = \
+            get_thread_offset(indptr, thread_index, num_threads)
+        array_index = 0
+        while array_index + 1 < num_arrays and \
+                row_offsets[array_index + 1] <= start_row:
+            array_index = array_index + 1
+
+        for row in range(start_row, end_row):
+            while row >= row_offsets[array_index + 1]:
+                array_index = array_index + 1
+            local_row = row - row_offsets[array_index]
             if index_itemsizes[array_index] == 8:
-                start = (<long long*> indptr_pointers[array_index])[i]
-                end = (<long long*> indptr_pointers[array_index])[i + 1]
+                indptr64 = <const long long*> indptr_pointers[array_index]
+                start = indptr64[local_row]
+                end = indptr64[local_row + 1]
             else:
-                start = (<int*> indptr_pointers[array_index])[i]
-                end = (<int*> indptr_pointers[array_index])[i + 1]
-            copy_cast_to(data_pointer + total_nnz * itemsize, data_kind,
-                         itemsize, data_pointers[array_index] +
-                         start * data_itemsizes[array_index],
-                         data_kinds[array_index], data_itemsizes[array_index],
-                         end - start, 0)
-            copy_cast(&indices[total_nnz], indices_pointers[array_index] +
-                      start * index_itemsizes[array_index], c'i',
-                      index_itemsizes[array_index], end - start,
-                      offsets[array_index])
-            total_nnz = total_nnz + end - start
-        indptr[i + 1] = total_nnz
+                indptr32 = <const int*> indptr_pointers[array_index]
+                start = indptr32[local_row]
+                end = indptr32[local_row + 1]
+            if start == end:
+                continue
+            dest = indptr[row]
+            column_map = column_map_pointers[array_index]
+            src_data = data_pointers[array_index]
+            src_itemsize = data_itemsizes[array_index]
+            src_kind = data_kinds[array_index]
+            if column_map == NULL:
+                copy_cast_to(
+                    data_pointer + dest * itemsize, data_kind, itemsize,
+                    src_data + start * src_itemsize, src_kind, src_itemsize,
+                    end - start, 0)
+                if index_itemsizes[array_index] == sizeof(signed_integer):
+                    memcpy(&indices[dest],
+                           indices_pointers[array_index] +
+                           start * sizeof(signed_integer),
+                           (end - start) * sizeof(signed_integer))
+                else:
+                    copy_cast(&indices[dest],
+                              indices_pointers[array_index] +
+                              start * index_itemsizes[array_index], c'i',
+                              index_itemsizes[array_index], end - start, 0)
+            elif index_itemsizes[array_index] == 8:
+                scatter_subset_row(
+                    <const long long*> indices_pointers[array_index], start,
+                    end, column_map, src_data, src_kind, src_itemsize,
+                    data_same[array_index], data_pointer, data_kind, itemsize,
+                    indices, dest)
+            else:
+                scatter_subset_row(
+                    <const int*> indices_pointers[array_index], start, end,
+                    column_map, src_data, src_kind, src_itemsize,
+                    data_same[array_index], data_pointer, data_kind, itemsize,
+                    indices, dest)
+            if row % 8192 == 8191 and checker.interrupted():
+                break
+
+
+def csr_vstack_subset_cols_indptr(list arrays,
+                                  list column_maps,
+                                  long long[::1] indptr,
+                                  unsigned num_threads):
+    # Compute output `indptr` for `csr_vstack_subset_cols()`
+    cdef unsigned array_index, num_rows, row_offset = 0, \
+        num_arrays = len(arrays)
+    cdef const int[::1] Ap32, Aj32, column_map
+    cdef const long long[::1] Ap64, Aj64
+
+    for array_index in range(num_arrays):
+        num_rows = arrays[array_index].indptr.shape[0] - 1
+        if num_rows == 0:
+            continue
+        column_map = column_maps[array_index]
+        if arrays[array_index].indices.itemsize == 8:
+            Ap64 = arrays[array_index].indptr
+            Aj64 = arrays[array_index].indices
+            with nogil:
+                count_subset_cols(Ap64, Aj64, column_map, indptr, row_offset,
+                                  num_threads)
+        else:
+            Ap32 = arrays[array_index].indptr
+            Aj32 = arrays[array_index].indices
+            with nogil:
+                count_subset_cols(Ap32, Aj32, column_map, indptr, row_offset,
+                                  num_threads)
+        row_offset += num_rows
+    parallel_cumsum(indptr, num_threads)
 
 
 def get_count_at_least_threshold_csr(const unsigned_numeric[::1] data,
@@ -701,6 +1053,72 @@ def has_all_zero_columns(const unsigned_numeric[:, ::1] X):
     return False
 
 
+def has_duplicates(const unsigned long long[::1] values,
+                   unsigned num_threads):
+    # Check whether `values` contains any duplicate 64-bit hashes using a
+    # 1024-way parallel radix partition on the top 10 bits followed by
+    # per-bucket sorting
+    cdef unsigned thread_index, bucket, num_buckets = 1024
+    cdef unsigned long long i, start, end, running_offset, count, value, \
+        bucket_start, bucket_end, num_elements = values.shape[0]
+    cdef bint has_duplicate = False
+    cdef numa_vector[unsigned long long] buckets_buffer, thread_offsets_buffer
+    cdef uninitialized_vector[unsigned long long] bucket_offsets_buffer
+    cdef unsigned long long[::1] buckets, bucket_offsets
+    cdef unsigned long long[:, ::1] thread_offsets
+
+    num_threads = min(num_threads, num_elements)
+    buckets_buffer = numa_vector[unsigned_long_long_](num_threads)
+    buckets_buffer.resize(num_elements)
+    buckets = <unsigned long long[:num_elements]> buckets_buffer.data()
+    thread_offsets_buffer = numa_vector[unsigned_long_long_](num_threads)
+    thread_offsets_buffer.resize(
+        <unsigned long long> (num_threads + 1) * num_buckets)
+    thread_offsets = \
+        <unsigned long long[:num_threads + 1, :num_buckets]> \
+        thread_offsets_buffer.data()
+    bucket_offsets_buffer.resize(num_buckets + 1)
+    bucket_offsets = \
+        <unsigned long long[:num_buckets + 1]> bucket_offsets_buffer.data()
+
+    with nogil:
+        with parallel(num_threads=num_threads):
+            thread_index = threadid()
+            start = thread_index * num_elements / num_threads
+            end = (thread_index + 1) * num_elements / num_threads
+            for i in range(start, end):
+                thread_offsets[thread_index + 1, values[i] >> 54] += 1
+        running_offset = 0
+        for bucket in range(num_buckets):
+            bucket_offsets[bucket] = running_offset
+            for thread_index in range(num_threads):
+                count = thread_offsets[thread_index + 1, bucket]
+                thread_offsets[thread_index, bucket] = running_offset
+                running_offset += count
+        bucket_offsets[num_buckets] = num_elements
+        with parallel(num_threads=num_threads):
+            thread_index = threadid()
+            start = thread_index * num_elements / num_threads
+            end = (thread_index + 1) * num_elements / num_threads
+            for i in range(start, end):
+                value = values[i]
+                bucket = value >> 54
+                buckets[thread_offsets[thread_index, bucket]] = value
+                thread_offsets[thread_index, bucket] += 1
+        for bucket in prange(num_buckets, num_threads=num_threads):
+            if has_duplicate:
+                continue
+            bucket_start = bucket_offsets[bucket]
+            bucket_end = bucket_offsets[bucket + 1]
+            if bucket_end - bucket_start > 1:
+                sort(&buckets[0] + bucket_start, &buckets[0] + bucket_end)
+                for i in range(bucket_start + 1, bucket_end):
+                    if buckets[i] == buckets[i - 1]:
+                        atomic_or(has_duplicate, True)
+                        break
+    return has_duplicate
+
+
 cdef class NumaBuffer:
     """
     Zeroed memory from `numa_allocate()`, exposed via the buffer protocol so
@@ -752,28 +1170,229 @@ def numa_zeros(shape: int | np.integer | tuple[int | np.integer, ...],
                       buffer=NumaBuffer(num_bytes, num_threads))
 
 
+def parallel_cumsum(signed_integer[::1] values,
+                    unsigned num_threads):
+    # In-place exclusive prefix sum of counts stored in `values[1..num_rows]`,
+    # setting `values[0] = 0`
+    cdef unsigned i, thread_index, start, end, num_rows = values.shape[0] - 1
+    cdef signed_integer running_sum, offset
+    cdef uninitialized_vector[signed_integer] thread_totals_buffer
+    cdef signed_integer[::1] thread_totals
+
+    values[0] = 0
+    if num_rows == 0:
+        return
+    num_threads = min(num_threads, num_rows)
+    if num_threads <= 1:
+        running_sum = 0
+        for i in range(num_rows):
+            running_sum += values[i + 1]
+            values[i + 1] = running_sum
+        return
+
+    thread_totals_buffer.resize(num_threads)
+    thread_totals = <signed_integer[:num_threads]> thread_totals_buffer.data()
+    with nogil:
+        with parallel(num_threads=num_threads):
+            thread_index = threadid()
+            start = <unsigned long long> thread_index * num_rows / num_threads
+            end = <unsigned long long> (thread_index + 1) * num_rows / \
+                num_threads
+            running_sum = 0
+            for i in range(start, end):
+                running_sum = running_sum + values[i + 1]
+                values[i + 1] = running_sum
+            thread_totals[thread_index] = running_sum
+
+        offset = 0
+        for thread_index in range(num_threads):
+            running_sum = thread_totals[thread_index]
+            thread_totals[thread_index] = offset
+            offset += running_sum
+
+        with parallel(num_threads=num_threads):
+            thread_index = threadid()
+            offset = thread_totals[thread_index]
+            if offset != 0:
+                start = \
+                    <unsigned long long> thread_index * num_rows / num_threads
+                end = <unsigned long long> (thread_index + 1) * num_rows / \
+                    num_threads
+                for i in range(start, end):
+                    values[i + 1] = values[i + 1] + offset
+
+
 def parallel_subset_1d_cython(const bit_width[::1] input_arr,
                               const unsigned_integer[::1] indices,
                               bit_width[::1] output_arr,
-                              const unsigned num_threads):
-    cdef unsigned i, j, input_row, num_rows = indices.shape[0]
+                              unsigned num_threads):
+    cdef unsigned i, input_row, num_rows = indices.shape[0]
 
-    for i in prange(num_rows, num_threads=num_threads, nogil=True):
-        input_row = indices[i]
-        output_arr[i] = input_arr[input_row]
+    num_threads = min(num_threads, num_rows)
+    if num_threads <= 1:
+        for i in range(num_rows):
+            output_arr[i] = input_arr[indices[i]]
+    else:
+        for i in prange(num_rows, num_threads=num_threads, nogil=True):
+            input_row = indices[i]
+            output_arr[i] = input_arr[input_row]
 
 
 def parallel_subset_2d_cython(const bit_width[:, ::1] input_arr,
-                              const unsigned_integer[::1] indices,
                               bit_width[:, ::1] output_arr,
-                              const unsigned num_threads):
-    cdef unsigned i, j, input_row, num_rows = indices.shape[0], \
-        num_cols = input_arr.shape[1]
+                              unsigned num_threads,
+                              const unsigned[::1] row_indices=None,
+                              const unsigned[::1] col_indices=None):
+    cdef unsigned i, input_row, j, num_rows = output_arr.shape[0], \
+        num_cols = output_arr.shape[1]
 
-    for i in prange(num_rows, num_threads=num_threads, nogil=True):
-        input_row = indices[i]
-        for j in range(num_cols):
-            output_arr[i, j] = input_arr[input_row, j]
+    num_threads = min(num_threads, num_rows)
+    if num_threads <= 1:
+        if col_indices is None:
+            for i in range(num_rows):
+                input_row = row_indices[i]
+                for j in range(num_cols):
+                    output_arr[i, j] = input_arr[input_row, j]
+        else:
+            for i in range(num_rows):
+                input_row = i if row_indices is None else row_indices[i]
+                for j in range(num_cols):
+                    output_arr[i, j] = input_arr[input_row, col_indices[j]]
+    elif col_indices is None:
+        for i in prange(num_rows, num_threads=num_threads, nogil=True):
+            input_row = row_indices[i]
+            for j in range(num_cols):
+                output_arr[i, j] = input_arr[input_row, j]
+    else:
+        for i in prange(num_rows, num_threads=num_threads, nogil=True):
+            input_row = i if row_indices is None else row_indices[i]
+            for j in range(num_cols):
+                output_arr[i, j] = input_arr[input_row, col_indices[j]]
+
+
+cdef inline void scatter_subset_row(const signed_integer* src_indices,
+                                    const long long start,
+                                    const long long end,
+                                    const int* column_map,
+                                    const char* src_data,
+                                    const char src_kind,
+                                    const unsigned src_itemsize,
+                                    const bint same_data,
+                                    char* dest_data,
+                                    const char dest_kind,
+                                    const unsigned dest_itemsize,
+                                    signed_integer2[::1] dest_indices,
+                                    long long dest) noexcept nogil:
+    cdef long long jj
+    cdef int new_column
+
+    if same_data:
+        for jj in range(start, end):
+            new_column = column_map[src_indices[jj]]
+            if new_column >= 0:
+                dest_indices[dest] = new_column
+                if dest_itemsize == 4:
+                    (<unsigned*> dest_data)[dest] = \
+                        (<const unsigned*> src_data)[jj]
+                elif dest_itemsize == 8:
+                    (<unsigned long long*> dest_data)[dest] = \
+                        (<const unsigned long long*> src_data)[jj]
+                elif dest_itemsize == 2:
+                    (<unsigned short*> dest_data)[dest] = \
+                        (<const unsigned short*> src_data)[jj]
+                else:
+                    memcpy(dest_data + dest * dest_itemsize,
+                           src_data + jj * dest_itemsize, dest_itemsize)
+                dest = dest + 1
+    else:
+        for jj in range(start, end):
+            new_column = column_map[src_indices[jj]]
+            if new_column >= 0:
+                dest_indices[dest] = new_column
+                copy_cast_to(dest_data + dest * dest_itemsize, dest_kind,
+                             dest_itemsize, src_data + jj * src_itemsize,
+                             src_kind, src_itemsize, 1, 0)
+                dest = dest + 1
+
+
+def split_by_group(const unsigned[::1] group_ids,
+                   const unsigned num_groups,
+                   list outputs,
+                   unsigned num_threads,
+                   const unsigned char[:, ::1] input_arr=None,
+                   unsigned[::1] local_indices=None):
+    # Partition `0..len(group_ids) - 1` into `num_groups` preallocated output
+    # arrays in two parallel passes. If `input_arr` is provided (a 2D
+    # C-contiguous array viewed as bytes of shape `(num_rows, row_bytes)`),
+    # copy its rows into `outputs`; otherwise write the sorted row indices into
+    # `uint32` `outputs` and optionally record each row's within-group index in
+    # `local_indices`.
+    cdef unsigned group, thread_index, start, end, i, dest_row, \
+        num_rows = group_ids.shape[0], stride = max(num_groups, 16u)
+    cdef unsigned long long row_bytes = 0
+    cdef uninitialized_vector[unsigned char*] byte_output_pointers
+    cdef uninitialized_vector[unsigned*] index_output_pointers
+    cdef numa_vector[unsigned] thread_offsets_buffer
+    cdef unsigned[:, ::1] thread_offsets
+
+    if input_arr is not None:
+        row_bytes = input_arr.shape[1]
+        byte_output_pointers.resize(num_groups)
+        for group in range(num_groups):
+            byte_output_pointers[group] = \
+                <unsigned char*> np.PyArray_DATA(outputs[group])
+    else:
+        index_output_pointers.resize(num_groups)
+        for group in range(num_groups):
+            index_output_pointers[group] = \
+                <unsigned*> np.PyArray_DATA(outputs[group])
+
+    num_threads = min(num_threads, num_rows)
+    thread_offsets_buffer = numa_vector[unsigned_](num_threads)
+    thread_offsets_buffer.resize(
+        <unsigned long long> (num_threads + 1) * stride)
+    thread_offsets = \
+        <unsigned[:num_threads + 1, :stride]> thread_offsets_buffer.data()
+    with nogil:
+        with parallel(num_threads=num_threads):
+            thread_index = threadid()
+            start = <unsigned long long> thread_index * num_rows / num_threads
+            end = <unsigned long long> (thread_index + 1) * num_rows / \
+                num_threads
+            for i in range(start, end):
+                group = group_ids[i]
+                if group < num_groups:
+                    thread_offsets[thread_index + 1, group] += 1
+
+        for group in prange(num_groups,
+                            num_threads=min(num_threads, num_groups)):
+            for thread_index in range(num_threads):
+                thread_offsets[thread_index + 1, group] += \
+                    thread_offsets[thread_index, group]
+
+        with parallel(num_threads=num_threads):
+            thread_index = threadid()
+            start = <unsigned long long> thread_index * num_rows / num_threads
+            end = <unsigned long long> (thread_index + 1) * num_rows / \
+                num_threads
+            if input_arr is not None:
+                for i in range(start, end):
+                    group = group_ids[i]
+                    if group < num_groups:
+                        dest_row = thread_offsets[thread_index, group]
+                        thread_offsets[thread_index, group] = dest_row + 1
+                        memcpy(
+                            byte_output_pointers[group] + dest_row * row_bytes,
+                            &input_arr[i, 0], row_bytes)
+            else:
+                for i in range(start, end):
+                    group = group_ids[i]
+                    if group < num_groups:
+                        dest_row = thread_offsets[thread_index, group]
+                        thread_offsets[thread_index, group] = dest_row + 1
+                        index_output_pointers[group][dest_row] = i
+                        if local_indices is not None:
+                            local_indices[i] = dest_row
 
 
 def weighted_bin_count_float(const signed_integer[::1] arr,
