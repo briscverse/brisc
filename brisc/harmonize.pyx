@@ -1,4 +1,4 @@
-# Functions for harmonization and label transfer
+# Functions for harmonization
 
 from cpython.exc cimport PyErr_CheckSignals
 from cython.parallel cimport parallel, prange, threadid
@@ -173,78 +173,6 @@ cdef inline void reduce_block_observed(
                     segment_observed[segment_index, j]
         for j in range(num_clusters):
             O[i, j] += block_observed[block_index, i, j]
-
-
-def label_transfer(const unsigned[:, ::1] neighbors,
-                   const unsigned[::1] original_cell_type_column,
-                   const unsigned num_cell_types,
-                   unsigned[::1] cell_types,
-                   float[::1] confidences,
-                   unsigned[::1] next_best_cell_types,
-                   float[::1] next_best_confidences,
-                   unsigned num_threads):
-    cdef unsigned long long num_cells = neighbors.shape[0]
-    cdef unsigned i, j, thread_index, cell_type, count, num_seen, \
-        most_common_cell_type, second_most_common_cell_type, \
-        max_count, second_max_count, num_neighbors = neighbors.shape[1], \
-        counts_stride = ((num_cell_types + 15) >> 4) << 4, \
-        seen_stride = ((num_neighbors + 15) >> 4) << 4
-    cdef float inv_num_neighbors = <float> 1 / num_neighbors
-    cdef bint next_best = next_best_cell_types is not None
-    cdef uninitialized_vector[unsigned_] counts_buffer, seen_buffer
-    cdef unsigned[:, ::1] thread_counts, thread_seen
-
-    num_threads = min(num_threads, num_cells)
-    counts_buffer.resize(<unsigned long long> num_threads * counts_stride)
-    seen_buffer.resize(<unsigned long long> num_threads * seen_stride)
-    thread_counts = <unsigned[:num_threads, :counts_stride]> \
-        counts_buffer.data()
-    thread_seen = <unsigned[:num_threads, :seen_stride]> seen_buffer.data()
-
-    with nogil, parallel(num_threads=num_threads):
-        thread_index = threadid()
-        memset(&thread_counts[thread_index, 0], 0,
-               num_cell_types * sizeof(unsigned))
-        for i in prange(num_cells):
-            num_seen = 0
-            for j in range(num_neighbors):
-                # Get the cell-type label of this nearest neighbor (using our
-                # integer encoding where the most common cell type is 0, the
-                # next-most common 1, etc.)
-                cell_type = original_cell_type_column[neighbors[i, j]]
-                if thread_counts[thread_index, cell_type] == 0:
-                    thread_seen[thread_index, num_seen] = cell_type
-                    num_seen = num_seen + 1
-                thread_counts[thread_index, cell_type] += 1
-            max_count = 0
-            second_max_count = 0
-            most_common_cell_type = 0
-            second_most_common_cell_type = 0
-            for j in range(num_seen):
-                cell_type = thread_seen[thread_index, j]
-                count = thread_counts[thread_index, cell_type]
-                thread_counts[thread_index, cell_type] = 0
-                if count > max_count or (
-                        count == max_count and
-                        cell_type < most_common_cell_type):
-                    second_max_count = max_count
-                    second_most_common_cell_type = most_common_cell_type
-                    max_count = count
-                    most_common_cell_type = cell_type
-                elif count > second_max_count or (
-                        count == second_max_count and
-                        cell_type < second_most_common_cell_type):
-                    second_max_count = count
-                    second_most_common_cell_type = cell_type
-            cell_types[i] = most_common_cell_type
-            confidences[i] = max_count * inv_num_neighbors
-            if next_best:
-                if second_max_count == 0:
-                    second_most_common_cell_type = \
-                        1 if most_common_cell_type == 0 else 0
-                next_best_cell_types[i] = second_most_common_cell_type
-                next_best_confidences[i] = \
-                    second_max_count * inv_num_neighbors
 
 
 def normalize_rows(const float[:, ::1] arr,

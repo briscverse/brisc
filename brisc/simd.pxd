@@ -367,9 +367,9 @@ cdef inline void scan_panels_topk(const unsigned num_queries,
                                   const unsigned base_id,
                                   const unsigned num_items,
                                   const unsigned num_quads) noexcept nogil:
-    # 8-bit panel scanner shared by `kmeans()`, `knn_self()`, and
-    # `knn_cross()`. Tiles over 32-panel slabs so packed data stays in L1/L2
-    # cache while batches of 8 (on AVX-512), 4, and 1 queries scan in
+    # 8-bit panel scanner shared by `kmeans()`, `knn()`, and
+    # `label_transfer()`. Tiles over 32-panel slabs so packed data stays in
+    # L1/L2 cache while batches of 8 (on AVX-512), 4, and 1 queries scan in
     # registers. Callers guarantee `num_queries > 0` and `num_items > 0`.
     cdef unsigned num_panels = (num_items + 15) >> 4
     cdef unsigned long long panel_bytes = <unsigned long long> num_quads * 64

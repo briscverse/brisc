@@ -38,12 +38,12 @@ import_cython({
                  'simulate_doublets'),
     'pacmap': ('localmap', 'pacmap'),
     'umap': ('umap', 'umap_curve_fit'),
-    'harmonize': ('label_transfer', 'harmony', 'normalize_rows'),
+    'harmonize': ('harmony', 'normalize_rows'),
     'hdf5': 'read_all_datasets',
     'hvg': ('clipped_sum_csc', 'clipped_sum_csr', 'gene_mean_and_variance_csc',
             'gene_mean_and_variance_csr'),
     'kmeans': 'kmeans',
-    'knn': ('knn_self', 'knn_cross', 'sort_clusters', 'invert_permutation'),
+    'knn': ('knn', 'label_transfer', 'sort_clusters', 'invert_permutation'),
     'leiden': 'leiden',
     'loess': 'loess',
     'normalize': ('normalize_csc', 'normalize_csr'),
@@ -13103,17 +13103,17 @@ class SingleCell:
                                num_threads=num_threads)
         with threadpool_limits(
                 1, user_api=None if num_threads == 1 else 'blas'):
-            knn_self(X=PCs, sorted_order=sorted_order, centroids=centroids,
-                     num_cells_per_cluster=num_cells_per_cluster,
-                     neighbors=neighbors, distances=distances,
-                     num_neighbors=num_neighbors,
-                     num_clusters_searched=num_clusters_searched,
-                     num_threads=num_threads)
+            knn(X=PCs, sorted_order=sorted_order, centroids=centroids,
+                num_cells_per_cluster=num_cells_per_cluster,
+                neighbors=neighbors, distances=distances,
+                num_neighbors=num_neighbors,
+                num_clusters_searched=num_clusters_searched,
+                num_threads=num_threads)
 
         # Invert the argsort so that `neighbors` and `distances` are with
         # respect to the original dataset, rather than being sorted by cluster.
         # (The remapping of the nearest-neighbor indices themselves is taken
-        # care of in `knn_self()` via the `sorted_order` argument.)
+        # care of in `knn()` via the `sorted_order` argument.)
         if num_threads == 1:
             unsorted_neighbors = np.empty_like(neighbors)
             unsorted_neighbors[sorted_order] = neighbors
@@ -14676,29 +14676,10 @@ class SingleCell:
 
         # Find the `num_neighbors` nearest neighbors in `other` of each cell in
         # `self`, according to `self_Harmony_embeddings` and
-        # `other_Harmony_embeddings`.
-        neighbors = numa_zeros((num_self, num_neighbors), dtype=np.uint32,
-                               num_threads=num_threads)
-        distances = numa_zeros((num_self, num_neighbors), dtype=np.float32,
-                               num_threads=num_threads)
-        with threadpool_limits(
-                1, user_api=None if num_threads == 1 else 'blas'):
-            knn_cross(Y=self_Harmony_embeddings, X=other_Harmony_embeddings,
-                      centroids=centroids,
-                      num_cells_per_cluster=num_cells_per_cluster,
-                      neighbors=neighbors, distances=distances,
-                      num_neighbors=num_neighbors,
-                      num_clusters_searched=num_clusters_searched,
-                      num_threads=num_threads)
-        del distances, other_Harmony_embeddings, centroids, \
-            num_cells_per_cluster
-
-        # Get the (two) most common cell type(s) for each cell in `self` among
-        # its `num_neighbors` nearest neighbors in `other`. Pick the first
-        # element in case of ties, which according to our encoding is the most
-        # common cell type. Also get the cell-type confidence of each cell's
-        # type(s), i.e. the frequency of the cell type among the cell's
-        # `num_neighbors` nearest neighbors.
+        # `other_Harmony_embeddings`, and immediately vote on the (two) most
+        # common cell type(s) and their confidence(s) from each thread's heap.
+        # Pick the first element in case of ties, which according to our
+        # encoding is the most common cell type.
         cell_types = numa_zeros(num_self, dtype=np.uint32,
                                 num_threads=num_threads)
         confidences = numa_zeros(num_self, dtype=np.float32,
@@ -14711,13 +14692,21 @@ class SingleCell:
         else:
             next_best_cell_types = None
             next_best_confidences = None
-        label_transfer(neighbors=neighbors,
-                       original_cell_type_column=original_cell_type_column,
-                       num_cell_types=len(most_common_cell_types),
-                       cell_types=cell_types, confidences=confidences,
-                       next_best_cell_types=next_best_cell_types,
-                       next_best_confidences=next_best_confidences,
-                       num_threads=num_threads)
+        with threadpool_limits(
+                1, user_api=None if num_threads == 1 else 'blas'):
+            label_transfer(
+                Y=self_Harmony_embeddings, X=other_Harmony_embeddings,
+                centroids=centroids,
+                num_cells_per_cluster=num_cells_per_cluster,
+                original_cell_type_column=original_cell_type_column,
+                num_cell_types=len(most_common_cell_types),
+                cell_types=cell_types, confidences=confidences,
+                next_best_cell_types=next_best_cell_types,
+                next_best_confidences=next_best_confidences,
+                num_neighbors=num_neighbors,
+                num_clusters_searched=num_clusters_searched,
+                num_threads=num_threads)
+        del other_Harmony_embeddings, centroids, num_cells_per_cluster
 
         # Map the cell-type codes back to their labels by gathering from
         # `most_common_cell_types`, preserving the original dtype and category
