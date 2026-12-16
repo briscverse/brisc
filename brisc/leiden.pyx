@@ -7,7 +7,7 @@ from libc.math cimport frexp, ldexp, llround
 from libc.string cimport memcpy
 from libcpp.vector cimport vector
 from .cyutils cimport PREFETCH, THREAD_STRIDE, SigintChecker, atomic_add, \
-    atomic_or, atomic_subtract, barrier, fill, randint, sort, srand
+    atomic_or, atomic_subtract, barrier, fill, mix, randint, sort, srand
 from .numa cimport numa_vector, uninitialized_vector
 from .types cimport long_long_, signed_integer, unsigned_, unsigned_long_long_
 
@@ -35,14 +35,6 @@ cdef inline unsigned next_pow2_minus_1(unsigned x) noexcept nogil:
     x |= x >> 8
     x |= x >> 16
     return x
-
-
-cdef inline unsigned long long mix(unsigned long long x) noexcept nogil:
-    # The SplitMix64 finalizer: a bijection on 64-bit integers that scrambles
-    # every input bit into every output bit
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL
-    return x ^ (x >> 31)
 
 
 # `append_edge()`, `map_grow()` and `map_add()` allocate memory inside parallel

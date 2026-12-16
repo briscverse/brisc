@@ -76,7 +76,8 @@ import_cython({'cyutils': (
     'get_omp_dynamic', 'get_omp_thread_limit', 'getnnz_csr',
     'getnnz_at_least_threshold_csr', 'greater_than_or_equal', 'has_duplicates',
     'numa_zeros', 'parallel_cumsum', 'parallel_subset_1d_cython',
-    'parallel_subset_2d_cython', 'split_by_group', 'weighted_bin_count_float',
+    'parallel_subset_2d_cython', 'split_by_group', 'subsample_grouped',
+    'subsample_ungrouped', 'weighted_bin_count_float',
     'weighted_bin_count_uint')})
 
 
@@ -1679,6 +1680,80 @@ def sparse_minor_stack(arrays: Sequence['csr_array'] | Sequence['csc_array'],
         result = csc_array((data, indices, indptr), shape=shape)
     result._num_threads = first_array._num_threads
     return result
+
+
+def subsample(num_elements: int,
+              *,
+              n: int | None,
+              fraction: float | None,
+              by_column: pl.Series | None,
+              seed: int | np.integer,
+              return_indices: bool,
+              num_threads: int,
+              QC_mask: np.ndarray | None = None,
+              seed_offset: int = 0,
+              entity_name: str = 'values',
+              suffix: str = '') -> np.ndarray:
+    """
+    Uniformly subsample `0..num_elements - 1` without replacement, optionally
+    stratified by `by_column` and restricted to `QC_mask`, in parallel and
+    deterministically across thread counts.
+
+    Returns either sorted `uint32` selected indices (when `return_indices` is
+    `True`) or a `bool` NumPy array of length `num_elements`.
+    """
+    n_value = -1 if n is None else int(n)
+    fraction_value = 0 if fraction is None else float(fraction)
+    seed_value = int(seed)
+    mask = None if QC_mask is None else QC_mask.view(np.uint8)
+    if by_column is None:
+        return subsample_ungrouped(
+            num_elements, n_value, fraction_value, seed_value, return_indices,
+            num_threads, mask, seed_offset, entity_name, suffix)
+
+    # Encode non-null `by_column` values into unsigned group IDs
+    # `0..num_groups - 1` (with nulls mapped to `num_groups`)
+    if by_column.dtype == pl.Enum:
+        num_groups = len(by_column.dtype.categories)
+        physical = by_column.to_physical()
+        group_ids = physical.to_numpy() if by_column.null_count() == 0 else \
+            physical.cast(pl.UInt32).fill_null(num_groups).to_numpy()
+    else:
+        physical = by_column.cast(pl.Categorical).to_physical() \
+            if by_column.dtype == pl.String else \
+            by_column.to_physical() if by_column.dtype == pl.Categorical else \
+            by_column
+        min_code = physical.min()
+        if min_code is None:
+            num_groups = 0
+            group_ids = np.empty(0, dtype=np.uint32)
+        else:
+            span = int(physical.max()) - int(min_code) + 1
+            # Shift physical codes directly when dense; fall back to remapping
+            # for sparse IDs (e.g. large integers) so the group-count array
+            # stays bounded
+            if span <= min(num_elements, 1_000_000):
+                num_groups = span
+                if min_code == 0 and physical.null_count() == 0 and \
+                        physical.dtype in (pl.UInt8, pl.UInt16, pl.UInt32):
+                    group_ids = physical.to_numpy()
+                else:
+                    shifted = physical if min_code == 0 else \
+                        physical.cast(pl.Int64) - int(min_code)
+                    group_ids = shifted.cast(pl.UInt32)\
+                        .fill_null(num_groups).to_numpy()
+            else:
+                values = by_column.unique().drop_nulls()
+                num_groups = len(values)
+                group_ids = by_column.replace_strict(
+                    values,
+                    pl.int_range(num_groups, dtype=pl.UInt32, eager=True),
+                    default=num_groups, return_dtype=pl.UInt32)\
+                    .fill_null(num_groups).to_numpy()
+
+    return subsample_grouped(
+        group_ids, num_groups, n_value, fraction_value, seed_value,
+        return_indices, num_threads, mask, seed_offset, entity_name, suffix)
 
 
 def to_tuple(variable: Any) -> tuple[Any, ...]:

@@ -32,6 +32,12 @@ ctypedef fused signed_integer2:
     long long
 
 
+ctypedef fused unsigned_code:
+    unsigned char
+    unsigned short
+    unsigned
+
+
 ctypedef fused unsigned_integer:
     unsigned
     unsigned long long
@@ -68,6 +74,7 @@ ctypedef fused castable:
 # arguments inside expressions, e.g. `numa_vector[unsigned_](...)`
 ctypedef signed char signed_char_
 ctypedef unsigned char unsigned_char_
+ctypedef unsigned short unsigned_short_
 ctypedef unsigned unsigned_
 ctypedef long long long_long_
 ctypedef unsigned long long unsigned_long_long_

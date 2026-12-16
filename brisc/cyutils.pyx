@@ -8,13 +8,14 @@ from cpython.buffer cimport PyBuffer_FillInfo
 from cpython.exc cimport PyErr_CheckSignals
 from cython.parallel cimport parallel, prange, threadid
 from libc.signal cimport SIGINT, SIG_IGN, raise_, sig_atomic_t
-from libc.string cimport memcpy
+from libc.string cimport memcpy, memset
 from libcpp cimport bool
-from .cyutils cimport atomic_or, get_thread_offset, sort
+from .cyutils cimport atomic_or, get_thread_offset, hypergeometric, mix, \
+    nearbyint, randint, sort
 from .numa cimport numa_allocate, numa_free, numa_vector, uninitialized_vector
 from .types cimport bit_width, castable, count_type, floating, \
-    signed_integer, signed_integer2, unsigned_, unsigned_integer, \
-    unsigned_long_long_, unsigned_numeric
+    signed_integer, signed_integer2, unsigned_, unsigned_char_, \
+    unsigned_code, unsigned_integer, unsigned_long_long_, unsigned_numeric
 
 
 cdef extern from "<omp.h>" nogil:
@@ -1393,6 +1394,420 @@ def split_by_group(const unsigned[::1] group_ids,
                         index_output_pointers[group][dest_row] = i
                         if local_indices is not None:
                             local_indices[i] = dest_row
+
+
+def subsample_grouped(const unsigned_code[::1] group_ids,
+                      const unsigned num_groups,
+                      const long long n,
+                      const double fraction,
+                      unsigned long long seed,
+                      const bint return_indices,
+                      unsigned num_threads,
+                      const unsigned char[::1] mask=None,
+                      const unsigned seed_offset=0,
+                      str entity_name='values',
+                      str suffix=''):
+    # Grouped uniform subsampling without replacement. Counts group sizes in
+    # one pass (retaining per-thread histograms), splits each group into
+    # fixed-size blocks with hypergeometric targets, samples blocks in parallel
+    # into `group_selected` (Knuth Algorithm S), and maps back to row order.
+    cdef unsigned i, group, thread_index, start, end, group_total, \
+        group_target, j, group_size, block_threads, block, remaining_total, \
+        remaining_target, group_offset, block_count, block_target, remaining, \
+        needed, position, output_index, local_count, block_size = 65_536, \
+        max_buffer_entries = 8_388_608, num_elements = group_ids.shape[0], \
+        stride = max(num_groups, 16u), \
+        histogram_threads = min(num_threads, min(
+            num_elements, max(1u, max_buffer_entries / stride))), \
+        non_null_count = 0, total_target = 0, num_blocks = 0
+    cdef long long diff
+    cdef unsigned long long rng_state, state
+    cdef double scale
+    cdef uninitialized_vector[unsigned] group_sizes_buffer, \
+        group_offsets_buffer, group_targets_buffer, block_starts_buffer, \
+        block_counts_buffer, block_targets_buffer, \
+        thread_selected_counts_buffer
+    cdef uninitialized_vector[unsigned long long] order_buffer
+    cdef uninitialized_vector[unsigned char] group_selected_buffer
+    cdef numa_vector[unsigned] thread_offsets_buffer
+    cdef numa_vector[unsigned char] selected_buffer
+    cdef unsigned[::1] group_sizes, group_offsets, group_targets, \
+        block_starts, block_counts, block_targets, thread_selected_counts, \
+        indices_output = None
+    cdef unsigned long long[::1] order
+    cdef unsigned char[::1] group_selected, flag_output = None
+    cdef unsigned[:, ::1] thread_offsets
+    cdef np.ndarray output
+    cdef str error_message
+
+    if num_groups > 0 and num_elements > 0:
+        group_sizes_buffer.resize(num_groups)
+        group_sizes = <unsigned[:num_groups]> group_sizes_buffer.data()
+        if histogram_threads <= 1:
+            group_sizes[:] = 0
+            with nogil:
+                for i in range(num_elements):
+                    if mask is not None and not mask[i]:
+                        continue
+                    group = group_ids[i]
+                    if group < num_groups:
+                        group_sizes[group] += 1
+        else:
+            thread_offsets_buffer = numa_vector[unsigned_](histogram_threads)
+            thread_offsets_buffer.resize(
+                <unsigned long long> (histogram_threads + 1) * stride)
+            thread_offsets = \
+                <unsigned[:histogram_threads + 1, :stride]> \
+                thread_offsets_buffer.data()
+            with nogil:
+                with parallel(num_threads=histogram_threads):
+                    thread_index = threadid()
+                    start = \
+                        <unsigned long long> thread_index * num_elements / \
+                        histogram_threads
+                    end = \
+                        <unsigned long long> (thread_index + 1) * \
+                        num_elements / histogram_threads
+                    for i in range(start, end):
+                        if mask is not None and not mask[i]:
+                            continue
+                        group = group_ids[i]
+                        if group < num_groups:
+                            thread_offsets[thread_index + 1, group] += 1
+                for group in prange(num_groups,
+                                    num_threads=min(histogram_threads,
+                                                    num_groups)):
+                    group_total = 0
+                    for thread_index in range(histogram_threads):
+                        group_total = \
+                            group_total + \
+                            thread_offsets[thread_index + 1, group]
+                    group_sizes[group] = group_total
+
+        group_offsets_buffer.resize(num_groups + 1)
+        group_offsets = <unsigned[:num_groups + 1]> group_offsets_buffer.data()
+        group_offsets[0] = 0
+        for group in range(num_groups):
+            group_offsets[group + 1] = \
+                group_offsets[group] + group_sizes[group]
+        non_null_count = group_offsets[num_groups]
+
+    if non_null_count == 0:
+        error_message = (
+            f'by_column contains only null values{suffix}' if suffix else
+            'by_column is all-null')
+        raise ValueError(error_message)
+
+    if n > <long long> non_null_count:
+        error_message = (
+            f'n ({n:,}) must be at most the number of non-null '
+            f'{entity_name} in by_column{suffix} ({non_null_count:,})')
+        raise ValueError(error_message)
+
+    group_targets_buffer.resize(num_groups)
+    group_targets = <unsigned[:num_groups]> group_targets_buffer.data()
+    scale = <double> n / non_null_count if n >= 0 else fraction
+    for group in range(num_groups):
+        group_target = min(
+            group_sizes[group],
+            <unsigned> nearbyint(scale * group_sizes[group]))
+        group_targets[group] = group_target
+        total_target += group_target
+
+    if n >= 0:
+        diff = n - <long long> total_target
+        if diff != 0:
+            order_buffer.resize(num_groups)
+            order = <unsigned long long[:num_groups]> order_buffer.data()
+            for group in range(num_groups):
+                order[group] = \
+                    (<unsigned long long> group_sizes[group] << 32) | group
+            sort(order_buffer.begin(), order_buffer.end())
+            while diff != 0:
+                for j in range(num_groups):
+                    group = order[
+                        j if diff > 0 else num_groups - 1 - j] & 0xffffffffu
+                    if (diff > 0 and
+                            group_targets[group] < group_sizes[group]) or \
+                            (diff < 0 and group_targets[group] > 0):
+                        group_targets[group] = \
+                            group_targets[group] + 1 if diff > 0 else \
+                            group_targets[group] - 1
+                        diff += -1 if diff > 0 else 1
+                        if diff == 0:
+                            break
+        total_target = n
+
+    if total_target == 0:
+        return np.empty(0, dtype=np.uint32) if return_indices else \
+            numa_zeros(num_elements, dtype=np.bool_, num_threads=num_threads)
+
+    for group in range(num_groups):
+        group_size = group_sizes[group]
+        if group_size > 0:
+            num_blocks += (group_size + block_size - 1) / block_size
+
+    block_starts_buffer.resize(num_blocks)
+    block_starts = <unsigned[:num_blocks]> block_starts_buffer.data()
+    block_counts_buffer.resize(num_blocks)
+    block_counts = <unsigned[:num_blocks]> block_counts_buffer.data()
+    block_targets_buffer.resize(num_blocks)
+    block_targets = <unsigned[:num_blocks]> block_targets_buffer.data()
+    block_threads = min(num_threads, num_blocks)
+
+    group_selected_buffer.resize(non_null_count)
+    group_selected = \
+        <unsigned char[:non_null_count]> group_selected_buffer.data()
+    if return_indices:
+        output = numa_zeros(total_target, dtype=np.uint32,
+                            num_threads=num_threads)
+        indices_output = output
+    else:
+        output = numa_zeros(num_elements, dtype=np.bool_,
+                            num_threads=num_threads)
+        flag_output = output.view(np.uint8)
+
+    if histogram_threads > 1 and return_indices:
+        selected_buffer = numa_vector[unsigned_char_](histogram_threads)
+        selected_buffer.resize(num_elements)
+        flag_output = <unsigned char[:num_elements]> selected_buffer.data()
+        thread_selected_counts_buffer.resize(histogram_threads + 1)
+        thread_selected_counts = \
+            <unsigned[:histogram_threads + 1]> \
+            thread_selected_counts_buffer.data()
+
+    with nogil:
+        seed = mix(seed ^ mix(seed_offset + 1))
+        rng_state = seed
+        block = 0
+        for group in range(num_groups):
+            remaining_total = group_sizes[group]
+            remaining_target = group_targets[group]
+            group_offset = group_offsets[group]
+            while remaining_total > 0:
+                block_count = min(block_size, remaining_total)
+                block_target = remaining_target \
+                    if block_count == remaining_total else \
+                    hypergeometric(block_count, remaining_total - block_count,
+                                   remaining_target, &rng_state)
+                block_starts[block] = group_offset
+                block_counts[block] = block_count
+                block_targets[block] = block_target
+                block += 1
+                group_offset += block_count
+                remaining_total -= block_count
+                remaining_target -= block_target
+
+        for block in prange(num_blocks, num_threads=block_threads):
+            start = block_starts[block]
+            remaining = block_counts[block]
+            needed = block_targets[block]
+            state = mix(seed ^ mix(block + 1)) if 0 < needed < remaining else 0
+            for position in range(start, start + remaining):
+                if needed == 0:
+                    memset(&group_selected[position], 0, remaining)
+                    break
+                if needed == remaining:
+                    memset(&group_selected[position], 1, remaining)
+                    break
+                if randint(remaining, &state) < needed:
+                    group_selected[position] = 1
+                    needed = needed - 1
+                else:
+                    group_selected[position] = 0
+                remaining = remaining - 1
+
+        if histogram_threads <= 1:
+            output_index = 0
+            for i in range(num_elements):
+                if mask is not None and not mask[i]:
+                    continue
+                group = group_ids[i]
+                if group < num_groups:
+                    position = group_offsets[group]
+                    group_offsets[group] = position + 1
+                    if group_selected[position]:
+                        if return_indices:
+                            indices_output[output_index] = i
+                            output_index = output_index + 1
+                        else:
+                            flag_output[i] = 1
+        else:
+            for group in prange(num_groups,
+                                num_threads=min(histogram_threads,
+                                                num_groups)):
+                thread_offsets[0, group] = group_offsets[group]
+                for thread_index in range(histogram_threads):
+                    thread_offsets[thread_index + 1, group] += \
+                        thread_offsets[thread_index, group]
+
+            with parallel(num_threads=histogram_threads):
+                thread_index = threadid()
+                start = \
+                    <unsigned long long> thread_index * num_elements / \
+                    histogram_threads
+                end = \
+                    <unsigned long long> (thread_index + 1) * num_elements / \
+                    histogram_threads
+                local_count = 0
+                for i in range(start, end):
+                    if mask is not None and not mask[i]:
+                        continue
+                    group = group_ids[i]
+                    if group < num_groups:
+                        position = thread_offsets[thread_index, group]
+                        thread_offsets[thread_index, group] = position + 1
+                        if group_selected[position]:
+                            flag_output[i] = 1
+                            local_count = local_count + 1
+                if return_indices:
+                    thread_selected_counts[thread_index + 1] = local_count
+
+            if return_indices:
+                thread_selected_counts[0] = 0
+                for thread_index in range(histogram_threads):
+                    thread_selected_counts[thread_index + 1] += \
+                        thread_selected_counts[thread_index]
+                with parallel(num_threads=histogram_threads):
+                    thread_index = threadid()
+                    start = \
+                        <unsigned long long> thread_index * num_elements / \
+                        histogram_threads
+                    end = \
+                        <unsigned long long> (thread_index + 1) * \
+                        num_elements / histogram_threads
+                    output_index = thread_selected_counts[thread_index]
+                    for i in range(start, end):
+                        if flag_output[i]:
+                            indices_output[output_index] = i
+                            output_index = output_index + 1
+
+    return output
+
+
+def subsample_ungrouped(const unsigned num_elements,
+                        const long long n,
+                        const double fraction,
+                        unsigned long long seed,
+                        const bint return_indices,
+                        unsigned num_threads,
+                        const unsigned char[::1] mask=None,
+                        const unsigned seed_offset=0,
+                        str entity_name='values',
+                        str suffix=''):
+    # Ungrouped uniform subsampling without replacement across fixed-size
+    # blocks (Knuth Algorithm S), returning sorted `uint32` indices or a `bool`
+    # mask
+    cdef unsigned num_blocks, block_threads, block, start, end, i, \
+        block_count, target, remaining_total, remaining_target, remaining, \
+        needed, output_index, block_size = 65_536, population_size = 0
+    cdef unsigned long long rng_state, state
+    cdef uninitialized_vector[unsigned] block_counts_buffer, \
+        block_targets_buffer, block_offsets_buffer
+    cdef unsigned[::1] block_counts, block_targets, block_offsets, \
+        indices_output = None
+    cdef unsigned char[::1] mask_output = None
+    cdef np.ndarray output
+    cdef str error_message
+
+    if num_elements > 0:
+        num_blocks = (num_elements + block_size - 1) / block_size
+        block_threads = min(num_threads, num_blocks)
+        block_counts_buffer.resize(num_blocks)
+        block_counts = <unsigned[:num_blocks]> block_counts_buffer.data()
+        if mask is None:
+            population_size = num_elements
+            for block in range(num_blocks):
+                block_counts[block] = \
+                    min(block_size, num_elements - block * block_size)
+        else:
+            for block in prange(num_blocks, nogil=True,
+                                num_threads=block_threads):
+                start = block * block_size
+                end = min(start + block_size, num_elements)
+                block_count = 0
+                for i in range(start, end):
+                    block_count = block_count + (mask[i] != 0)
+                block_counts[block] = block_count
+            for block in range(num_blocks):
+                population_size += block_counts[block]
+
+    if n < 0:
+        target = <unsigned> nearbyint(fraction * population_size)
+    else:
+        if n > <long long> population_size:
+            error_message = (
+                f'n ({n:,}) must be at most the number of '
+                f'{entity_name}{suffix} ({population_size:,})')
+            raise ValueError(error_message)
+        target = n
+    if target == 0:
+        return np.empty(0, dtype=np.uint32) if return_indices else \
+            numa_zeros(num_elements, dtype=np.bool_, num_threads=num_threads)
+
+    block_targets_buffer.resize(num_blocks)
+    block_targets = <unsigned[:num_blocks]> block_targets_buffer.data()
+    if return_indices:
+        output = numa_zeros(target, dtype=np.uint32, num_threads=num_threads)
+        indices_output = output
+        block_offsets_buffer.resize(num_blocks + 1)
+        block_offsets = <unsigned[:num_blocks + 1]> block_offsets_buffer.data()
+    else:
+        output = numa_zeros(num_elements, dtype=np.bool_,
+                            num_threads=num_threads)
+        mask_output = output.view(np.uint8)
+
+    with nogil:
+        seed = mix(seed ^ mix(seed_offset + 1))
+        rng_state = seed
+        remaining_total = population_size
+        remaining_target = target
+        for block in range(num_blocks - 1):
+            block_targets[block] = hypergeometric(
+                block_counts[block], remaining_total - block_counts[block],
+                remaining_target, &rng_state)
+            remaining_total -= block_counts[block]
+            remaining_target -= block_targets[block]
+        block_targets[num_blocks - 1] = remaining_target
+
+        if return_indices:
+            block_offsets[0] = 0
+            for block in range(num_blocks):
+                block_offsets[block + 1] = \
+                    block_offsets[block] + block_targets[block]
+
+        for block in prange(num_blocks, num_threads=block_threads):
+            start = block * block_size
+            end = min(start + block_size, num_elements)
+            remaining = block_counts[block]
+            needed = block_targets[block]
+            if needed == 0:
+                continue
+            output_index = block_offsets[block] if return_indices else 0
+            if mask is None and needed == remaining:
+                if return_indices:
+                    for i in range(start, end):
+                        indices_output[output_index] = i
+                        output_index = output_index + 1
+                else:
+                    memset(&mask_output[start], 1, remaining)
+                continue
+            state = mix(seed ^ mix(block + 1)) if needed < remaining else 0
+            for i in range(start, end):
+                if mask is not None and not mask[i]:
+                    continue
+                if needed == remaining or randint(remaining, &state) < needed:
+                    if return_indices:
+                        indices_output[output_index] = i
+                        output_index = output_index + 1
+                    else:
+                        mask_output[i] = 1
+                    needed = needed - 1
+                    if needed == 0:
+                        break
+                remaining = remaining - 1
+
+    return output
 
 
 def weighted_bin_count_float(const signed_integer[::1] arr,

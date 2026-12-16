@@ -28,8 +28,8 @@ from .utils import array_equal, bincount, cast_to_Enum, check_bounds, \
     ignore_sigint, import_cython, is_in, ix_symmetric, parallel_copy, \
     parallel_split_2d, parallel_subset_1d, parallel_subset_2d, plural, \
     process_num_threads, read_parallel_multiprocessing, sparse_equal, \
-    sparse_major_stack, sparse_minor_stack, to_tuple, to_tuple_checked, \
-    unsigned_view, INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
+    sparse_major_stack, sparse_minor_stack, subsample, to_tuple, \
+    to_tuple_checked, unsigned_view, INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
 from .validated_dict import Obsm, Obsp, Uns, Varm, Varp
 import_cython({
     'cyutils': ('cast', 'check_finite', 'numa_zeros', 'split_by_group'),
@@ -8929,16 +8929,15 @@ class SingleCell:
             overwrite: if `True`, overwrite `subsample_column` if already
                        present in `obs`, instead of raising an error. Must be
                        `False` when `subsample_column` is `None`.
-            num_threads: the number of threads to use when subsetting `X` to
-                         the sampled cells. Set `num_threads=-1` to use all
-                         available cores, as determined by
+            num_threads: the number of threads to use when subsampling. Set
+                         `num_threads=-1` to use all available cores, as
+                         determined by
                          [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
                          By default (`num_threads=None`), use
                          `self.num_threads` cores. Does not affect the
                          subsampled SingleCell dataset's `num_threads`; this
                          will always be the same as the original dataset's
-                         `num_threads`. Can only be specified when
-                         `subsample_column` is `None`.
+                         `num_threads`.
 
         Returns:
             A new SingleCell dataset subset to the subsampled cells, or if
@@ -8987,143 +8986,40 @@ class SingleCell:
                 error_message = 'no cells pass QC: QC_column is all-False'
                 raise ValueError(error_message)
         check_seed(seed, allow_negative=False)
-        rng = np.random.default_rng(seed)
-        if subsample_column is None:
-            num_threads = process_num_threads(
-                num_threads, default=self._num_threads)
-        else:
-            if num_threads is not None:
-                error_message = (
-                    'num_threads can only be specified when subsample_column '
-                    'is None')
-                raise ValueError(error_message)
-
-        # Get the indices of cells passing QC, used both for the index-based
-        # fast path and to get `N` cheaply.
-        if QC_column is not None:
-            QC_indices = np.flatnonzero(QC_column.to_numpy())
-            N = len(QC_indices)
-        else:
-            N = len(self._obs)
-
-        # When there is a `QC_column`, the boolean mask and indices we compute
-        # below live in "QCed space" (`[0, number of cells passing QC)`); we
-        # back-project to the full dataset afterwards
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
         if by_column is not None:
-            # Grouped: use polars' `rank().over()`
             by_column = self._get_column(
                 'obs', by_column, 'by_column',
                 (pl.String, pl.Enum, pl.Categorical, 'integer'),
                 QC_column=QC_column, allow_null=True)
-            if QC_column is not None:
-                by_column = by_column.filter(QC_column)
-            non_null_count = len(by_column) - by_column.null_count()
-            if non_null_count == 0:
-                error_message = 'by_column is all-null'
-                raise ValueError(error_message)
-            by_frame = by_column.to_frame('_SingleCell_by')
-            if n is not None:
-                if n > non_null_count:
-                    error_message = (
-                        f'n ({n:,}) must be at most the number of non-null '
-                        f'cells in by_column ({non_null_count:,})')
-                    raise ValueError(error_message)
-                # Get a vector of the number of elements to sample per group.
-                # The total sample size should exactly match the original n; if
-                # necessary, oversample the smallest groups or undersample the
-                # largest groups to make this happen.
-                group_counts = by_frame\
-                    .drop_nulls('_SingleCell_by')\
-                    .group_by('_SingleCell_by', maintain_order=True)\
-                    .agg(_SingleCell_len=pl.len(),
-                         _SingleCell_n=(n / non_null_count * pl.len())
-                                       .round().cast(pl.Int32)
-                                       .clip(0, pl.len()))
-                diff = n - group_counts['_SingleCell_n'].sum()
-                while diff != 0:
-                    eligible = pl.col('_SingleCell_n').lt(
-                        pl.col('_SingleCell_len')) if diff > 0 \
-                        else pl.col('_SingleCell_n').gt(0)
-                    group_counts = group_counts\
-                        .sort('_SingleCell_len', descending=diff < 0,
-                              maintain_order=True)\
-                        .with_columns(
-                            _SingleCell_n=pl.col('_SingleCell_n') + (
-                                eligible &
-                                eligible.cum_sum().le(abs(diff))
-                            ).cast(pl.Int32) * (1 if diff > 0 else -1))
-                    diff = n - group_counts['_SingleCell_n'].sum()
-                selected = by_frame\
-                    .with_columns(_SingleCell_rand=rng.random(len(by_frame)))\
-                    .join(group_counts, on='_SingleCell_by', how='left',
-                          maintain_order='left')\
-                    .select(pl.col('_SingleCell_by').is_not_null() &
-                            pl.col('_SingleCell_rand')
-                            .rank('ordinal')
-                            .over('_SingleCell_by')
-                            .le(pl.col('_SingleCell_n').fill_null(0)))\
-                    .to_series()
-            else:
-                selected = by_frame\
-                    .with_columns(_SingleCell_rand=rng.random(len(by_frame)))\
-                    .select(pl.col('_SingleCell_by').is_not_null() &
-                            pl.col('_SingleCell_rand')
-                            .rank('ordinal')
-                            .over('_SingleCell_by')
-                            .le((fraction * pl.len().over('_SingleCell_by'))
-                                .round()))\
-                    .to_series()
-            if subsample_column is None:
-                # Get the (sorted) indices of the subsampled cells
-                indices = np.flatnonzero(selected.to_numpy())
-                if QC_column is not None:
-                    # Back-project to the full dataset
-                    indices = QC_indices[indices]
-            elif QC_column is not None:
-                # Back-project to the full dataset
-                selected = pl.when(QC_column)\
-                    .then(selected.gather(QC_column.cum_sum() - QC_column,
-                                          null_on_oob=True))
-        else:
-            # Ungrouped: `np.random.choice()`
-            if n is None:
-                n = int(round(fraction * N))
-            indices = rng.choice(N, size=n, replace=False)
-            if subsample_column is None:
-                # Sort to preserve the original ordering of obs
-                indices.sort()
-                if QC_column is not None:
-                    # Back-project to the full dataset
-                    indices = QC_indices[indices]
-            else:
-                selected = np.zeros(N, dtype=bool)
-                selected[indices] = True
-                selected = pl.Series(selected)
-                if QC_column is not None:
-                    selected = pl.when(QC_column)\
-                        .then(selected.gather(QC_column.cum_sum() - QC_column,
-                                              null_on_oob=True))
+        QC_mask = None if QC_column is None else QC_column.to_numpy()
+        result = subsample(
+            len(self._obs), n=n, fraction=fraction, by_column=by_column,
+            seed=seed, return_indices=subsample_column is None,
+            num_threads=num_threads, QC_mask=QC_mask, entity_name='cells')
 
         if subsample_column is None:
             if self._X is not None:
                 original_num_threads = self._X._num_threads
                 try:
                     self._X._num_threads = num_threads
-                    sc = self[indices]
+                    sc = self[result]
                     sc._X.num_threads = \
                         sc._num_threads  # i.e. self._num_threads
                 finally:
                     self._X._num_threads = original_num_threads
             else:
-                sc = self[indices]
+                sc = self[result]
             # Drop the now-redundant QC column, since all subsampled cells pass
             # QC
             if QC_column is not None and QC_column_is_string:
                 sc._obs = sc._obs.drop(QC_column.name)
         else:
+            selected = pl.Series(result) if QC_column is None else \
+                pl.when(QC_column).then(pl.Series(result))
             sc = self.with_columns_obs(selected.alias(subsample_column))
         return sc
-
 
     def subsample_var(self,
                       *,
@@ -9164,16 +9060,15 @@ class SingleCell:
             overwrite: if `True`, overwrite `subsample_column` if already
                        present in `var`, instead of raising an error. Must be
                        `False` when `subsample_column` is `None`.
-            num_threads: the number of threads to use when subsetting `X` to
-                         the sampled genes. Set `num_threads=-1` to use all
-                         available cores, as determined by
+            num_threads: the number of threads to use when subsampling. Set
+                         `num_threads=-1` to use all available cores, as
+                         determined by
                          [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
                          By default (`num_threads=None`), use
                          `self.num_threads` cores. Does not affect the
                          subsampled SingleCell dataset's `num_threads`; this
                          will always be the same as the original dataset's
-                         `num_threads`. Can only be specified when
-                         `subsample_column` is `None`.
+                         `num_threads`.
 
         Returns:
             A new SingleCell dataset subset to the subsampled genes, or if
@@ -9208,107 +9103,32 @@ class SingleCell:
             error_message = 'either n or fraction must be specified'
             raise ValueError(error_message)
         check_seed(seed, allow_negative=False)
-        rng = np.random.default_rng(seed)
-        if subsample_column is None:
-            num_threads = process_num_threads(
-                num_threads, default=self._num_threads)
-        else:
-            if num_threads is not None:
-                error_message = (
-                    'num_threads can only be specified when subsample_column '
-                    'is None')
-                raise ValueError(error_message)
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
         if by_column is not None:
-            # Grouped: use polars' `rank().over()`
             by_column = self._get_column(
                 'var', by_column, 'by_column',
                 (pl.String, pl.Enum, pl.Categorical, 'integer'),
                 allow_null=True)
-            non_null_count = len(by_column) - by_column.null_count()
-            if non_null_count == 0:
-                error_message = 'by_column is all-null'
-                raise ValueError(error_message)
-            by_frame = by_column.to_frame('_SingleCell_by')
-            if n is not None:
-                if n > non_null_count:
-                    error_message = (
-                        f'n ({n:,}) must be at most the number of non-null '
-                        f'genes in by_column ({non_null_count:,})')
-                    raise ValueError(error_message)
-                # Get a vector of the number of elements to sample per group.
-                # The total sample size should exactly match the original n; if
-                # necessary, oversample the smallest groups or undersample the
-                # largest groups to make this happen.
-                group_counts = by_frame\
-                    .drop_nulls('_SingleCell_by')\
-                    .group_by('_SingleCell_by', maintain_order=True)\
-                    .agg(_SingleCell_len=pl.len(),
-                         _SingleCell_n=(n / non_null_count * pl.len())
-                                       .round().cast(pl.Int32)
-                                       .clip(0, pl.len()))
-                diff = n - group_counts['_SingleCell_n'].sum()
-                while diff != 0:
-                    eligible = pl.col('_SingleCell_n').lt(
-                        pl.col('_SingleCell_len')) if diff > 0 \
-                        else pl.col('_SingleCell_n').gt(0)
-                    group_counts = group_counts\
-                        .sort('_SingleCell_len', descending=diff < 0,
-                              maintain_order=True)\
-                        .with_columns(
-                            _SingleCell_n=pl.col('_SingleCell_n') + (
-                                eligible &
-                                eligible.cum_sum().le(abs(diff))
-                            ).cast(pl.Int32) * (1 if diff > 0 else -1))
-                    diff = n - group_counts['_SingleCell_n'].sum()
-                selected = by_frame\
-                    .with_columns(_SingleCell_rand=rng.random(len(by_frame)))\
-                    .join(group_counts, on='_SingleCell_by', how='left',
-                          maintain_order='left')\
-                    .select(pl.col('_SingleCell_by').is_not_null() &
-                            pl.col('_SingleCell_rand')
-                            .rank('ordinal')
-                            .over('_SingleCell_by')
-                            .le(pl.col('_SingleCell_n').fill_null(0)))\
-                    .to_series()
-            else:
-                selected = by_frame\
-                    .with_columns(_SingleCell_rand=rng.random(len(by_frame)))\
-                    .select(pl.col('_SingleCell_by').is_not_null() &
-                            pl.col('_SingleCell_rand')
-                            .rank('ordinal')
-                            .over('_SingleCell_by')
-                            .le((fraction * pl.len().over('_SingleCell_by'))
-                                .round()))\
-                    .to_series()
-            if subsample_column is None:
-                indices = np.flatnonzero(selected.to_numpy())
-        else:
-            # Ungrouped: `np.random.choice()`
-            N = len(self._var)
-            if n is None:
-                n = int(round(fraction * N))
-            indices = rng.choice(N, size=n, replace=False)
-            if subsample_column is None:
-                indices.sort()
-            else:
-                selected = np.zeros(N, dtype=bool)
-                selected[indices] = True
-                selected = pl.Series(selected)
+        result = subsample(
+            len(self._var), n=n, fraction=fraction, by_column=by_column,
+            seed=seed, return_indices=subsample_column is None,
+            num_threads=num_threads, entity_name='genes')
 
         if subsample_column is None:
             if self._X is not None:
                 original_num_threads = self._X._num_threads
                 try:
                     self._X._num_threads = num_threads
-                    sc = self[:, indices]
+                    sc = self[:, result]
                     sc._X.num_threads = \
                         sc._num_threads  # i.e. self._num_threads
                 finally:
                     self._X._num_threads = original_num_threads
             else:
-                sc = self[:, indices]
+                sc = self[:, result]
         else:
-            sc = self.with_columns_var(selected.alias(subsample_column))
+            sc = self.with_columns_var(pl.Series(subsample_column, result))
         return sc
 
     def pipe(self,

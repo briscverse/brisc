@@ -17,7 +17,7 @@ from .type_aliases import Indexer, Scalar, SingleCellColumn, PseudobulkColumn
 from .utils import array_equal, bonferroni, cast_to_Enum, check_bounds, \
     check_dtype, check_seed, check_type, check_types, check_unique_names, \
     concatenate, fdr, import_cython, is_in, max_threads, parallel_copy, \
-    parallel_subset_2d, plural, process_num_threads, to_tuple, \
+    parallel_subset_2d, plural, process_num_threads, subsample, to_tuple, \
     to_tuple_checked, unsigned_view, FLOAT_DTYPES, INTEGER_DTYPES, \
     NUMERIC_DTYPES, X_DTYPES
 from .validated_dict import Obs, Var, X_
@@ -3321,16 +3321,15 @@ class Pseudobulk:
             overwrite: if `True`, overwrite `subsample_column` if already
                        present in `obs`, instead of raising an error. Must be
                        `False` when `subsample_column` is `None`.
-            num_threads: the number of threads to use when subsetting `X` to
-                         the sampled samples. Set `num_threads=-1` to use all
-                         available cores, as determined by
+            num_threads: the number of threads to use when subsampling. Set
+                         `num_threads=-1` to use all available cores, as
+                         determined by
                          [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
                          By default (`num_threads=None`), use
                          `self.num_threads` cores. Does not affect the
                          subsampled Pseudobulk dataset's `num_threads`; this
                          will always be the same as the original dataset's
-                         `num_threads`. Can only be specified when
-                         `subsample_column` is `None`.
+                         `num_threads`.
 
         Returns:
             A new Pseudobulk dataset subset to the subsampled cells, or if
@@ -3341,11 +3340,6 @@ class Pseudobulk:
             set(self._process_cell_types(cell_types, excluded_cell_types))
         check_type(overwrite, 'overwrite', bool, 'Boolean')
         if subsample_column is not None:
-            if num_threads is not None:
-                error_message = (
-                    'num_threads can only be specified when subsample_column '
-                    'is None')
-                raise ValueError(error_message)
             check_type(subsample_column, 'subsample_column', str, 'a string')
             if not overwrite:
                 for cell_type in cell_types:
@@ -3378,119 +3372,40 @@ class Pseudobulk:
             'obs', by_column, 'by_column',
             (pl.String, pl.Enum, pl.Categorical, 'integer'), allow_null=True)
         check_seed(seed, allow_negative=False)
-        for cell_type in cell_types:
-            cell_type_by_column = by_column[cell_type]
-            if cell_type_by_column is not None and \
-                    cell_type_by_column.null_count() == \
-                    len(cell_type_by_column):
-                error_message = (
-                    f'by_column contains only null values for cell type '
-                    f'{cell_type!r}')
-                raise ValueError(error_message)
-        by = lambda expr, cell_type: \
-            expr if by_column[cell_type] is None else \
-            expr.over(by_column[cell_type])
-        if n is not None:
-            # Reassign `n` to be a vector of sample sizes per group, broadcast
-            # to the length of `obs`. The total sample size should exactly
-            # match the original `n`; if necessary, oversample the smallest
-            # groups (with spare capacity) or undersample the largest groups to
-            # make this happen.
-            cell_type_n = {}
-            for cell_type in cell_types:
-                cell_type_by_column = by_column[cell_type]
-                if cell_type_by_column is None:
-                    cell_type_n[cell_type] = n
-                else:
-                    by_frame = cell_type_by_column\
-                        .alias('_Pseudobulk_by').to_frame()
-                    num_non_null = len(cell_type_by_column) - \
-                                   cell_type_by_column.null_count()
-                    if n > num_non_null:
-                        error_message = (
-                            f'n ({n:,}) must be at most the number of '
-                            f'non-null values in by_column for cell type '
-                            f'{cell_type!r} ({num_non_null:,})')
-                        raise ValueError(error_message)
-                    group_counts = by_frame\
-                        .drop_nulls('_Pseudobulk_by')\
-                        .group_by('_Pseudobulk_by', maintain_order=True)\
-                        .agg(_Pseudobulk_len=pl.len(),
-                             _Pseudobulk_n=(n / num_non_null * pl.len())
-                                           .round().cast(pl.Int32)
-                                           .clip(0, pl.len()))
-                    diff = n - group_counts['_Pseudobulk_n'].sum()
-                    while diff != 0:
-                        eligible = pl.col('_Pseudobulk_n').lt(
-                            pl.col('_Pseudobulk_len')) if diff > 0 \
-                            else pl.col('_Pseudobulk_n').gt(0)
-                        group_counts = group_counts\
-                            .sort('_Pseudobulk_len', descending=diff < 0,
-                                  maintain_order=True)\
-                            .with_columns(
-                                _Pseudobulk_n=pl.col('_Pseudobulk_n') + (
-                                    eligible &
-                                    eligible.cum_sum().le(abs(diff))
-                                ).cast(pl.Int32) * (1 if diff > 0 else -1))
-                        diff = n - group_counts['_Pseudobulk_n'].sum()
-                    cell_type_n[cell_type] = by_frame\
-                        .join(group_counts, on='_Pseudobulk_by', how='left',
-                              maintain_order='left')['_Pseudobulk_n']\
-                        .fill_null(0)
-        expressions = {}
-        for cell_type in cell_types:
-            rank = pl.col('_Pseudobulk_rand').rank('ordinal')\
-                .pipe(by, cell_type=cell_type)
-            if fraction is not None:
-                expression = (rank - 1)\
-                    .lt(fraction * pl.len().pipe(by, cell_type=cell_type))
-            else:
-                expression = rank.le(cell_type_n[cell_type])
-            if by_column[cell_type] is not None:
-                expression &= by_column[cell_type].is_not_null()
-            expressions[cell_type] = expression
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
         obs = {}
-        rng = np.random.default_rng(seed)
-        if subsample_column is None:
-            num_threads = process_num_threads(
-                num_threads, default=self._num_threads)
-            X = {}
-            for cell_type, cell_type_obs in self._obs.items():
-                if cell_type in cell_types:
-                    cell_type_obs = cell_type_obs\
-                        .with_columns(
-                            _Pseudobulk_index=pl.int_range(
-                                pl.len(), dtype=pl.UInt32),
-                            _Pseudobulk_rand=rng.random(len(cell_type_obs)))\
-                        .filter(expressions[cell_type])
+        X = {} if subsample_column is None else self._X
+        for cell_type_index, (cell_type, cell_type_obs) in enumerate(
+                self._obs.items()):
+            if cell_type in cell_types:
+                sample_threads = process_num_threads(
+                    num_threads, num_bytes=len(cell_type_obs) * 4)
+                result = subsample(
+                    len(cell_type_obs), n=n, fraction=fraction,
+                    by_column=by_column[cell_type], seed=seed,
+                    seed_offset=cell_type_index,
+                    return_indices=subsample_column is None,
+                    num_threads=sample_threads, entity_name='samples',
+                    suffix=f' for cell type {cell_type!r}')
+                if subsample_column is None:
                     cell_type_X = self._X[cell_type]
-                    indices = cell_type_obs['_Pseudobulk_index'].to_numpy()
+                    obs[cell_type] = cell_type_obs[result]
                     X[cell_type] = parallel_subset_2d(
-                        cell_type_X, indices,
+                        cell_type_X, result,
                         process_num_threads(
                             num_threads,
-                            num_bytes=len(indices) * cell_type_X.shape[1] *
+                            num_bytes=len(result) * cell_type_X.shape[1] *
                             cell_type_X.itemsize))
-                    obs[cell_type] = cell_type_obs\
-                        .drop('_Pseudobulk_index', '_Pseudobulk_rand')
                 else:
+                    obs[cell_type] = cell_type_obs.with_columns(
+                        pl.Series(subsample_column, result))
+            else:
+                if subsample_column is None:
                     X[cell_type] = self._X[cell_type]
-                    obs[cell_type] = cell_type_obs
-            return Pseudobulk(X=X, obs=obs, var=self._var,
-                              num_threads=self._num_threads)
-        else:
-            for cell_type, cell_type_obs in self._obs.items():
-                if cell_type in cell_types:
-                    obs[cell_type] = cell_type_obs\
-                        .with_columns(_Pseudobulk_rand=
-                                      rng.random(len(cell_type_obs)))\
-                        .with_columns(expressions[cell_type]
-                                      .alias(subsample_column))\
-                        .drop('_Pseudobulk_rand')
-                else:
-                    obs[cell_type] = cell_type_obs
-            return Pseudobulk(X=self._X, obs=obs, var=self._var,
-                              num_threads=self._num_threads)
+                obs[cell_type] = cell_type_obs
+        return Pseudobulk(X=X, obs=obs, var=self._var,
+                          num_threads=self._num_threads)
 
     def subsample_var(self,
                       *,
@@ -3542,16 +3457,15 @@ class Pseudobulk:
             overwrite: if `True`, overwrite `subsample_column` if already
                        present in `var`, instead of raising an error. Must be
                        `False` when `subsample_column` is `None`.
-            num_threads: the number of threads to use when subsetting `X` to
-                         the sampled genes. Set `num_threads=-1` to use all
-                         available cores, as determined by
+            num_threads: the number of threads to use when subsampling. Set
+                         `num_threads=-1` to use all available cores, as
+                         determined by
                          [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
                          By default (`num_threads=None`), use
                          `self.num_threads` cores. Does not affect the
                          subsampled Pseudobulk dataset's `num_threads`; this
                          will always be the same as the original dataset's
-                         `num_threads`. Can only be specified when
-                         `subsample_column` is `None`.
+                         `num_threads`.
 
         Returns:
             A new Pseudobulk dataset subset to the subsampled genes, or if
@@ -3562,11 +3476,6 @@ class Pseudobulk:
             set(self._process_cell_types(cell_types, excluded_cell_types))
         check_type(overwrite, 'overwrite', bool, 'Boolean')
         if subsample_column is not None:
-            if num_threads is not None:
-                error_message = (
-                    'num_threads can only be specified when subsample_column '
-                    'is None')
-                raise ValueError(error_message)
             check_type(subsample_column, 'subsample_column', str, 'a string')
             if not overwrite:
                 for cell_type in cell_types:
@@ -3599,120 +3508,41 @@ class Pseudobulk:
             'var', by_column, 'by_column',
             (pl.String, pl.Enum, pl.Categorical, 'integer'), allow_null=True)
         check_seed(seed, allow_negative=False)
-        for cell_type in cell_types:
-            cell_type_by_column = by_column[cell_type]
-            if cell_type_by_column is not None and \
-                    cell_type_by_column.null_count() == \
-                    len(cell_type_by_column):
-                error_message = (
-                    f'by_column contains only null values for cell type '
-                    f'{cell_type!r}')
-                raise ValueError(error_message)
-        by = lambda expr, cell_type: \
-            expr if by_column[cell_type] is None else \
-            expr.over(by_column[cell_type])
-        if n is not None:
-            # Reassign `n` to be a vector of sample sizes per group, broadcast
-            # to the length of `var`. The total sample size should exactly
-            # match the original `n`; if necessary, oversample the smallest
-            # groups (with spare capacity) or undersample the largest groups to
-            # make this happen.
-            cell_type_n = {}
-            for cell_type in cell_types:
-                cell_type_by_column = by_column[cell_type]
-                if cell_type_by_column is None:
-                    cell_type_n[cell_type] = n
-                else:
-                    by_frame = cell_type_by_column\
-                        .alias('_Pseudobulk_by').to_frame()
-                    num_non_null = len(cell_type_by_column) - \
-                                   cell_type_by_column.null_count()
-                    if n > num_non_null:
-                        error_message = (
-                            f'n ({n:,}) must be at most the number of '
-                            f'non-null values in by_column for cell type '
-                            f'{cell_type!r} ({num_non_null:,})')
-                        raise ValueError(error_message)
-                    group_counts = by_frame\
-                        .drop_nulls('_Pseudobulk_by')\
-                        .group_by('_Pseudobulk_by', maintain_order=True)\
-                        .agg(_Pseudobulk_len=pl.len(),
-                             _Pseudobulk_n=(n / num_non_null * pl.len())
-                                           .round().cast(pl.Int32)
-                                           .clip(0, pl.len()))
-                    diff = n - group_counts['_Pseudobulk_n'].sum()
-                    while diff != 0:
-                        eligible = pl.col('_Pseudobulk_n').lt(
-                            pl.col('_Pseudobulk_len')) if diff > 0 \
-                            else pl.col('_Pseudobulk_n').gt(0)
-                        group_counts = group_counts\
-                            .sort('_Pseudobulk_len', descending=diff < 0,
-                                  maintain_order=True)\
-                            .with_columns(
-                                _Pseudobulk_n=pl.col('_Pseudobulk_n') + (
-                                    eligible &
-                                    eligible.cum_sum().le(abs(diff))
-                                ).cast(pl.Int32) * (1 if diff > 0 else -1))
-                        diff = n - group_counts['_Pseudobulk_n'].sum()
-                    cell_type_n[cell_type] = by_frame\
-                        .join(group_counts, on='_Pseudobulk_by', how='left',
-                              maintain_order='left')['_Pseudobulk_n']\
-                        .fill_null(0)
-        expressions = {}
-        for cell_type in cell_types:
-            rank = pl.col('_Pseudobulk_rand').rank('ordinal')\
-                .pipe(by, cell_type=cell_type)
-            if fraction is not None:
-                expression = (rank - 1)\
-                    .lt(fraction * pl.len().pipe(by, cell_type=cell_type))
-            else:
-                expression = rank.le(cell_type_n[cell_type])
-            if by_column[cell_type] is not None:
-                expression &= by_column[cell_type].is_not_null()
-            expressions[cell_type] = expression
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
         var = {}
-        rng = np.random.default_rng(seed)
-        if subsample_column is None:
-            num_threads = process_num_threads(
-                num_threads, default=self._num_threads)
-            X = {}
-            for cell_type, cell_type_var in self._var.items():
-                if cell_type in cell_types:
-                    cell_type_var = cell_type_var\
-                        .with_columns(
-                            _Pseudobulk_index=pl.int_range(
-                                pl.len(), dtype=pl.UInt32),
-                            _Pseudobulk_rand=rng.random(len(cell_type_var)))\
-                        .filter(expressions[cell_type])
+        X = {} if subsample_column is None else self._X
+        for cell_type_index, (cell_type, cell_type_var) in enumerate(
+                self._var.items()):
+            if cell_type in cell_types:
+                sample_threads = process_num_threads(
+                    num_threads, num_bytes=len(cell_type_var) * 4)
+                result = subsample(
+                    len(cell_type_var), n=n, fraction=fraction,
+                    by_column=by_column[cell_type], seed=seed,
+                    seed_offset=cell_type_index,
+                    return_indices=subsample_column is None,
+                    num_threads=sample_threads, entity_name='genes',
+                    suffix=f' for cell type {cell_type!r}')
+                if subsample_column is None:
                     cell_type_X = self._X[cell_type]
-                    indices = cell_type_var['_Pseudobulk_index'].to_numpy()
+                    var[cell_type] = cell_type_var[result]
                     X[cell_type] = parallel_subset_2d(
                         cell_type_X, None,
                         process_num_threads(
                             num_threads,
-                            num_bytes=cell_type_X.shape[0] * len(indices) *
+                            num_bytes=cell_type_X.shape[0] * len(result) *
                             cell_type_X.itemsize),
-                        col_indices=indices)
-                    var[cell_type] = cell_type_var\
-                        .drop('_Pseudobulk_index', '_Pseudobulk_rand')
+                        col_indices=result)
                 else:
+                    var[cell_type] = cell_type_var.with_columns(
+                        pl.Series(subsample_column, result))
+            else:
+                if subsample_column is None:
                     X[cell_type] = self._X[cell_type]
-                    var[cell_type] = cell_type_var
-            return Pseudobulk(X=X, obs=self._obs, var=var,
-                              num_threads=self._num_threads)
-        else:
-            for cell_type, cell_type_var in self._var.items():
-                if cell_type in cell_types:
-                    var[cell_type] = cell_type_var\
-                        .with_columns(_Pseudobulk_rand=
-                                      rng.random(len(cell_type_var)))\
-                        .with_columns(expressions[cell_type]
-                                      .alias(subsample_column))\
-                        .drop('_Pseudobulk_rand')
-                else:
-                    var[cell_type] = cell_type_var
-            return Pseudobulk(X=self._X, obs=self._obs, var=var,
-                              num_threads=self._num_threads)
+                var[cell_type] = cell_type_var
+        return Pseudobulk(X=X, obs=self._obs, var=var,
+                          num_threads=self._num_threads)
 
     def pipe(self,
              function: Callable[[Pseudobulk, ...], Any],

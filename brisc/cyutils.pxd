@@ -28,6 +28,7 @@ cdef extern from "<cmath>" namespace "std" nogil:
     double exp2(double x) noexcept
     float floor(float x) noexcept
     double floor(double x) noexcept
+    double lgamma(double x) noexcept
     float log(float x) noexcept
     double log(double x) noexcept
     float log10(float x) noexcept
@@ -206,6 +207,62 @@ cdef inline void get_thread_offsets(const signed_integer[::1] indptr,
     thread_offsets[num_threads] = num_major
 
 
+cdef inline unsigned hypergeometric(const unsigned good,
+                                    const unsigned bad,
+                                    const unsigned sample,
+                                    unsigned long long* state) noexcept nogil:
+    # Exact mode-based hypergeometric inverse-CDF sampler
+    cdef unsigned low, high, mode, up, down
+    cdef unsigned long long total = <unsigned long long> good + bad
+    cdef double p_mode, p_up, p_down, u
+
+    if sample == 0 or good == 0:
+        return 0
+    if bad == 0:
+        return sample
+    if sample >= total:
+        return good
+
+    low = sample - bad if sample > bad else 0
+    high = min(good, sample)
+    mode = (<unsigned long long> good + 1) * \
+        (<unsigned long long> sample + 1) / (total + 2)
+    p_mode = exp(
+        lgamma(<double> good + 1) + lgamma(<double> bad + 1) +
+        lgamma(<double> sample + 1) + lgamma(<double> (total - sample) + 1) -
+        lgamma(<double> total + 1) - lgamma(<double> mode + 1) -
+        lgamma(<double> (good - mode) + 1) -
+        lgamma(<double> (sample - mode) + 1) -
+        lgamma(<double> bad + mode - sample + 1))
+
+    # 53-bit uniform draw in [0, 1)
+    u = rand(state)
+    u = (u * 2097152 + (rand(state) >> 11)) / <double> (1ULL << 53)
+    u -= p_mode
+    if u <= 0:
+        return mode
+
+    up = down = mode
+    p_up = p_down = p_mode
+    while True:
+        if up < high:
+            p_up *= <double> (good - up) * (sample - up) / \
+                (<double> (up + 1) * (<double> bad + up + 1 - sample))
+            up += 1
+            u -= p_up
+            if u <= 0:
+                return up
+        if down > low:
+            p_down *= <double> down * (<double> bad + down - sample) / \
+                (<double> (good - down + 1) * (sample - down + 1))
+            down -= 1
+            u -= p_down
+            if u <= 0:
+                return down
+        if (up >= high or p_up == 0) and (down <= low or p_down == 0):
+            return up if p_up >= p_down else down
+
+
 cdef inline void max_heap_pop(unsigned* labels_i,
                               float* distances_i,
                               const unsigned k) noexcept nogil:
@@ -342,6 +399,14 @@ cdef inline void min_heap_sort(unsigned* labels_i,
         # Place the minimum element after the end of the heap
         distances_i[k - j - 1] = distance
         labels_i[k - j - 1] = label
+
+
+cdef inline unsigned long long mix(unsigned long long x) noexcept nogil:
+    # The SplitMix64 finalizer: a bijection on 64-bit integers that scrambles
+    # every input bit into every output bit
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL
+    return x ^ (x >> 31)
 
 
 cdef inline float norm(float[::1] array) noexcept nogil:
