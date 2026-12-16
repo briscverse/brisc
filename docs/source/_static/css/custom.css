@@ -962,6 +962,23 @@ pre {
     }
 }
 
+/* Between the hamburger breakpoint (960px) and wide screens, the brand, the
+   five nav chips and the search/theme/GitHub group don't fit on one row, and
+   the search group wraps onto a second line. Drop the least essential pieces
+   in two steps so the row always fits: first the search field's Ctrl+K hint,
+   then the "brisc documentation" wordmark (the logo image stays and still
+   links home). The breakpoints leave slack for wider fallback fonts. */
+@media (min-width: 960px) and (max-width: 1279.98px) {
+    .bd-header .search-button__kbd-shortcut {
+        display: none !important;
+    }
+}
+@media (min-width: 960px) and (max-width: 1139.98px) {
+    .bd-header .navbar-brand .logo__title {
+        display: none !important;
+    }
+}
+
 /* =====================================================================
    Code highlighting — Monokai Pro Ristretto Filter
    Hardcoded here as the final CSS file to guarantee override.
@@ -1456,6 +1473,14 @@ html[data-theme="dark"]  { --api-nav-label: #faf4f2; }
     border: 1px solid var(--pst-color-border);
     line-height: 1.35;
     color: var(--pst-color-text-base);
+    /* pydata-sphinx-theme >= 0.17 makes each header nav link a full-height
+       tab (height: var(--pst-header-height), margin-inline: 6px, bold when
+       current) inside a stretching flex <li>. Undo that so the chip keeps its
+       own height and is vertically centered, on both old and new themes. */
+    height: auto !important;
+    align-self: center;
+    margin-inline: 0 !important;
+    font-weight: 400 !important;
 }
 /* Drop pydata's hover/current underline (the ::before bar) on chips. */
 .bd-header .bd-navbar-elements .nav-link.api-nav-chip::before {
