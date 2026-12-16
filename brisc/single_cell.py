@@ -2024,30 +2024,42 @@ class SingleCell:
         non-categorical polars Series.
         """
         import pandas as pd
-        schema_overrides = {}
-        non_string_cats = {}
-        for column, dtype in df.dtypes[df.dtypes == 'category'].items():
-            categories_dtype = dtype.categories.dtype
-            if categories_dtype == object or \
-                    pd.api.types.is_string_dtype(categories_dtype):
-                schema_overrides[column] = pl.Enum(list(dtype.categories))
+        if len(df.columns) == 0 and not include_index:
+            return pl.from_pandas(df, include_index=False)
+        masked_types = (
+            pd.arrays.IntegerArray, pd.arrays.FloatingArray,
+            pd.arrays.BooleanArray)
+        items = ([(df.index.name, df.index.array)] if include_index else []) \
+            + [(column, df[column].array) for column in df.columns]
+        columns = []
+        for name, array in items:
+            dtype = array.dtype
+            if isinstance(dtype, pd.CategoricalDtype):
+                categories = dtype.categories
+                if categories.dtype == object or \
+                        pd.api.types.is_string_dtype(categories.dtype):
+                    category_list = categories.tolist()
+                    category_series = pl.Series(
+                        name, category_list, dtype=pl.Enum(category_list))
+                else:
+                    category_series = pl.Series(
+                        name, categories.to_numpy(), nan_to_null=True)
+                codes = pl.Series(array.codes)
+                if len(codes) > 0 and codes.min() < 0:
+                    codes = codes.replace(-1, None)
+                columns.append(category_series.gather(codes))
+            elif isinstance(array, pd.arrays.ArrowExtensionArray):
+                columns.append(pl.from_arrow(array._pa_array).alias(name))
+            elif isinstance(array, masked_types):
+                columns.append(
+                    pl.from_arrow(array.__arrow_array__()).alias(name)
+                    if array._mask.any() else pl.Series(name, array._data))
+            elif isinstance(dtype, np.dtype) and \
+                    dtype.kind in ('b', 'i', 'u', 'f') and dtype.isnative:
+                columns.append(pl.Series(name, array.to_numpy(copy=False)))
             else:
-                categories = pl.Series(
-                    column, dtype.categories.to_numpy(), nan_to_null=True)
-                codes = pl.Series(df[column].cat.codes.to_numpy())
-                non_string_cats[column] = categories.gather(
-                    codes.replace(-1, None))
-        if non_string_cats:
-            orig_columns = ([df.index.name] if include_index else []) \
-                + list(df.columns)
-            return pl.from_pandas(
-                df.drop(columns=non_string_cats),
-                schema_overrides=schema_overrides,
-                include_index=include_index)\
-                .with_columns(list(non_string_cats.values()))\
-                .select(orig_columns)
-        return pl.from_pandas(df, schema_overrides=schema_overrides,
-                              include_index=include_index)
+                columns.append(pl.from_pandas(pd.Series(array, name=name)))
+        return pl.DataFrame(columns)
 
     @staticmethod
     def _get_h5ad_num_cells(h5ad_file: h5py.File) -> int:
@@ -5060,6 +5072,64 @@ class SingleCell:
         return f'{column_name} {column!r}' \
             if isinstance(column, str) else column_name
 
+    @staticmethod
+    def _to_pandas(df: pl.DataFrame,
+                   index: 'pd.Index | None' = None) -> 'pd.DataFrame':
+        """
+        Convert a polars DataFrame to a pandas DataFrame, using `ArrowStringArray`
+        for string columns on pandas >= 2, direct code views for null-free
+        `Enum` columns, and plain NumPy arrays for null-free numeric/Boolean
+        columns.
+
+        Args:
+            df: the polars DataFrame to convert
+            index: an optional pandas Index to assign to the resulting
+                   DataFrame; if `None`, use `df`'s first column as the index
+
+        Returns:
+            The converted pandas DataFrame.
+        """
+        import pandas as pd
+        use_arrow_string = int(pd.__version__.split('.')[0]) >= 2
+        type_mapping = {
+            pa.int8(): pd.Int8Dtype(), pa.int16(): pd.Int16Dtype(),
+            pa.int32(): pd.Int32Dtype(), pa.int64(): pd.Int64Dtype(),
+            pa.uint8(): pd.UInt8Dtype(), pa.uint16(): pd.UInt16Dtype(),
+            pa.uint32(): pd.UInt32Dtype(), pa.uint64(): pd.UInt64Dtype(),
+            pa.bool_(): pd.BooleanDtype()}
+        columns = {}
+        for column in df.columns:
+            series = df[column]
+            dtype = series.dtype
+            if dtype == pl.Enum and series.null_count() == 0:
+                categories = dtype.categories.to_list()
+                physical = series.to_physical().to_numpy()
+                code_dtype = \
+                    np.int8 if len(categories) <= 128 else \
+                    np.int16 if len(categories) <= 32_768 else np.int32
+                codes = physical.view(code_dtype) \
+                    if physical.dtype.itemsize == \
+                    np.dtype(code_dtype).itemsize else \
+                    physical.astype(code_dtype)
+                columns[column] = pd.Categorical.from_codes(
+                    codes, categories=categories, ordered=True)
+            elif dtype == pl.String and use_arrow_string:
+                columns[column] = pd.arrays.ArrowStringArray(
+                    series.to_arrow())
+            elif series.null_count() == 0 and \
+                    dtype not in (pl.String, pl.Enum, pl.Categorical):
+                columns[column] = series.to_numpy()
+            else:
+                columns[column] = series.to_pandas(
+                    types_mapper=type_mapping.get)
+        if index is None:
+            index = pd.Index(columns.pop(df.columns[0]), name=df.columns[0])
+        if not columns:
+            return pd.DataFrame(index=index)
+        result = pd.DataFrame(columns, copy=False)
+        result.index = index
+        return result
+
     def to_scanpy(self, *, QC_column: str | None = 'passed_QC') -> 'AnnData':
         """
         Converts this SingleCell dataset to an AnnData object, the
@@ -5090,10 +5160,9 @@ class SingleCell:
             `sc.copy().to_scanpy()`.
         """
         with ignore_sigint():
-            from anndata import AnnData
+            import anndata as ad
             from importlib.metadata import version
             from packaging.version import Version
-            import pandas as pd
 
         valid_dtypes = \
             NUMERIC_DTYPES + (pl.String, pl.Enum, pl.Categorical, pl.Boolean)
@@ -5118,29 +5187,14 @@ class SingleCell:
                         f'subset=True in qc(), or set QC_column=None to '
                         f'include them in the AnnData object')
                     raise ValueError(error_message)
-        type_mapping = {
-            pa.int8(): pd.Int8Dtype(), pa.int16(): pd.Int16Dtype(),
-            pa.int32(): pd.Int32Dtype(), pa.int64(): pd.Int64Dtype(),
-            pa.uint8(): pd.UInt8Dtype(), pa.uint16(): pd.UInt16Dtype(),
-            pa.uint32(): pd.UInt32Dtype(), pa.uint64(): pd.UInt64Dtype(),
-            pa.string(): pd.StringDtype(storage='pyarrow')
-                         if int(pd.__version__.split('.')[0]) >= 2 else object,
-            pa.bool_(): pd.BooleanDtype()}
-        to_pandas = lambda df: df\
-            .to_pandas(split_blocks=True, types_mapper=type_mapping.get)\
-            .set_index(df.columns[0])
-        obs = to_pandas(self._obs)
-        var = to_pandas(self._var)
+        obs = SingleCell._to_pandas(self._obs)
+        var = SingleCell._to_pandas(self._var)
         obsm = {
-            key: value.to_pandas(
-                     split_blocks=True, types_mapper=type_mapping.get)
-                 .set_axis(obs.index)
+            key: SingleCell._to_pandas(value, obs.index)
                  if isinstance(value, pl.DataFrame) else value
             for key, value in self._obsm.items()}
         varm = {
-            key: value.to_pandas(
-                     split_blocks=True, types_mapper=type_mapping.get)
-                 .set_axis(var.index)
+            key: SingleCell._to_pandas(value, var.index)
                  if isinstance(value, pl.DataFrame) else value
             for key, value in self._varm.items()}
         if self._X is None:
@@ -5150,10 +5204,11 @@ class SingleCell:
                 else sparse.csc_matrix(self._X)
         else:
             X = self._X
-        return AnnData(
-            X=X, obs=obs, var=var, obsm=obsm, varm=varm,
-            obsp=dict(self._obsp), varp=dict(self._varp),
-            uns=Uns._copy_uns(self._uns))
+        with ad.settings.override(check_uniqueness=False):
+            return ad.AnnData(
+                X=X, obs=obs, var=var, obsm=obsm, varm=varm,
+                obsp=dict(self._obsp), varp=dict(self._varp),
+                uns=Uns._copy_uns(self._uns))
 
     @staticmethod
     def _from_seurat(seurat_object_name: str,
