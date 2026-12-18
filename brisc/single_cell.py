@@ -40,12 +40,10 @@ import_cython({
     'umap': ('umap', 'umap_curve_fit'),
     'harmonize': ('harmony', 'normalize_rows'),
     'hdf5': 'read_all_datasets',
-    'hvg': ('clipped_sum_csc', 'clipped_sum_csr', 'gene_mean_and_variance_csc',
-            'gene_mean_and_variance_csr'),
+    'hvg': ('group_cells_by_batch', 'hvg', 'rank_hvgs'),
     'kmeans': 'kmeans',
     'knn': ('knn', 'label_transfer', 'sort_clusters', 'invert_permutation'),
     'leiden': 'leiden',
-    'loess': 'loess',
     'normalize': ('normalize_csc', 'normalize_csr'),
     'pca': 'irlba',
     'pseudobulk_and_markers': (
@@ -11768,9 +11766,20 @@ class SingleCell:
                 f"not {flavor!r}")
             raise ValueError(error_message)
 
-        # Check that `span` is a positive number
+        # Check that `span` is a positive number and every dataset has at least
+        # 3 genes with a >= 3-gene LOESS window
         check_type(span, 'span', (int, float), 'a positive number')
         check_bounds(span, 'span', 0, left_open=True)
+        if any(dataset._X.shape[1] < 3 for dataset in datasets):
+            error_message = (
+                f'there are fewer than 3 genes{suffix}, so highly variable '
+                f'genes cannot be calculated')
+            raise ValueError(error_message)
+        if any(dataset._X.shape[1] * span < 3 for dataset in datasets):
+            error_message = (
+                f'span ({span}) is too small for the number of genes{suffix}; '
+                f'increase span')
+            raise ValueError(error_message)
 
         # Check that `verbose` is Boolean
         check_type(verbose, 'verbose', bool, 'Boolean')
@@ -11797,306 +11806,143 @@ class SingleCell:
             (pl.String, pl.Enum, pl.Categorical, 'integer'),
             QC_columns=QC_columns, allow_null=True)
 
-        # Check that there are at least 3 cells in each dataset or batch (since
-        # LOESS seems to need at least three observations to converge)
-        if any((len(dataset._obs) if dataset_QC_column is None
-                else dataset_QC_column.sum()) < 3
-               for dataset, dataset_QC_column in zip(datasets, QC_columns)):
+        # Check that there are at least 3 cells passing QC in each dataset
+        num_valid_cells_list = [
+            len(dataset._obs) if qc is None else int(qc.sum())
+            for dataset, qc in zip(datasets, QC_columns)]
+        if any(num_valid < 3 for num_valid in num_valid_cells_list):
             error_message = (
                 f'there are fewer than 3 cells{suffix}, so highly variable '
                 f'genes cannot be calculated')
             raise ValueError(error_message)
-        if batch_column is not None and any(
-               (dataset_batch_column if dataset_QC_column is None else
-                dataset_batch_column.filter(dataset_QC_column))
-               .value_counts(name='_SingleCell_count')
-               ['_SingleCell_count'].min() < 3
-               for dataset_batch_column, dataset_QC_column
-               in zip(batch_columns, QC_columns)
-               if dataset_batch_column is not None):
-            error_message = (
-                f'there are fewer than 3 cells in at least one batch{suffix}, '
-                f'so highly variable genes cannot be calculated')
-            raise ValueError(error_message)
 
         # Get the universe of genes we'll be considering: those present in all
-        # datasets, and not matching `exclude` (if specified). If there are
-        # multiple datasets, also get the indices of these genes in each
-        # dataset (with `null` for genes not present in that particular
-        # dataset). Raise an error if no genes are found in all datasets.
+        # datasets, and not matching `exclude` (if specified).
+        pattern = None if exclude is None else '(?i)' + '|'.join(exclude)
+        gene_frames = [
+            dataset.var[:, 0].to_frame('gene').with_columns(
+                _SingleCell_index=pl.int_range(pl.len(), dtype=pl.UInt32))
+            .pipe(lambda df: df.filter(
+                ~pl.col.gene.cast(pl.String).str.contains(pattern))
+                if pattern is not None else df)
+            for dataset in datasets]
         if others:
-            # The use of `align_frames` here is a bit wasteful memory-wise,
-            # because it creates an identical `'gene'` column for every
-            # DataFrame in `genes_and_indices`. Fortunately, it's only one
-            # small string column per dataset. Make sure to number each gene
-            # by its column in X before applying `exclude`.
-            genes_and_indices = pl.align_frames(
-                (dataset.var[:, 0]
-                 .to_frame('gene')
-                 .with_columns(_SingleCell_index=pl.int_range(pl.len(),
-                                                              dtype=pl.UInt32))
-                 .pipe(lambda df: df.filter(
-                     ~pl.col.gene.cast(pl.String).str.contains(
-                         '(?i)' + '|'.join(exclude)))  # case-insensitive
-                     if exclude is not None else df)
-                 for dataset in datasets), on='gene', how='inner')
-            genes_in_all_datasets = genes_and_indices[0]['gene']
-            num_genes_in_all_datasets = len(genes_in_all_datasets)
-            if num_genes_in_all_datasets == 0:
-                error_message = 'no genes are present in every dataset'
-                if exclude is not None:
-                    error_message += (
-                        f', after applying the '
-                        f'{plural("filter", len(exclude))} specified via the '
-                        f'exclude argument')
-                raise ValueError(error_message)
-            if verbose:
-                print(f'{num_genes_in_all_datasets:,} '
-                      f'{plural("gene", num_genes_in_all_datasets)} are '
-                      f'present in every dataset.')
-            dataset_gene_indices = [df['_SingleCell_index']
-                                    for df in genes_and_indices]
-            del genes_and_indices
-        else:
-            genes_and_indices = self.var_names\
-                .rename('gene')\
-                .to_frame()\
-                .with_columns(_SingleCell_index=pl.int_range(pl.len(),
-                                                             dtype=pl.UInt32))\
-                .pipe(lambda df: df.filter(
-                    ~pl.col.gene.cast(pl.String).str.contains(
-                        '(?i)' + '|'.join(exclude)))  # case-insensitive
-                    if exclude is not None else df)
-            genes_in_all_datasets = genes_and_indices['gene']
-            if len(genes_in_all_datasets) == 0:
-                error_message = (
-                    f'no genes remain after applying the '
+            gene_frames = pl.align_frames(gene_frames, on='gene', how='inner')
+        common_genes = gene_frames[0]['gene']
+        num_common_genes = len(common_genes)
+        if num_common_genes == 0:
+            error_message = (
+                'no genes are present in every dataset' if others else
+                'no genes remain')
+            if exclude is not None:
+                error_message += (
+                    f'{", " if others else " "}after applying the '
                     f'{plural("filter", len(exclude))} specified via the '
                     f'exclude argument')
-                raise ValueError(error_message)
-            # Without `exclude`, every column is kept in order, so no
-            # re-indexing is needed
-            single_dataset_gene_indices = \
-                genes_and_indices['_SingleCell_index'] \
-                if exclude is not None else None
-            del genes_and_indices
+            raise ValueError(error_message)
+        if others and verbose:
+            print(f'{num_common_genes:,} {plural("gene", num_common_genes)} '
+                  f'are present in every dataset.')
+        dataset_gene_indices = [
+            df['_SingleCell_index'].to_numpy()
+            if others or exclude is not None else None
+            for df in gene_frames]
+        del gene_frames
 
-        # Get the batches to calculate variance across (datasets + batches
-        # within each dataset). For CSR matrices with `batch_column`,
-        # pre-compute per-batch cell indices in a single pass via polars
-        # `partition_by`. For CSR, `cell_mask` is always `None` or an int64
-        # array of cell indices; for CSC, `cell_mask` is always `None` or a
-        # Boolean array.
-        if others:
-            if batch_column is None:
-                batches = [(dataset._X,
-                            None if dataset_QC_column is None else
-                            np.flatnonzero(dataset_QC_column.to_numpy())
-                            if isinstance(dataset._X, csr_array)
-                            else dataset_QC_column.to_numpy(),
-                            gene_indices)
-                           for dataset, dataset_QC_column, gene_indices
-                           in zip(datasets, QC_columns, dataset_gene_indices)]
-            else:
-                batches = []
-                for dataset, dataset_QC_column, dataset_batch_column, \
-                        gene_indices in zip(datasets, QC_columns,
-                                            batch_columns,
-                                            dataset_gene_indices):
-                    if dataset_batch_column is None:
-                        batches.append((
-                            dataset._X,
-                            None if dataset_QC_column is None else
-                            np.flatnonzero(dataset_QC_column.to_numpy())
-                            if isinstance(dataset._X, csr_array)
-                            else dataset_QC_column.to_numpy(),
-                            gene_indices))
-                    elif isinstance(dataset._X, csr_array):
-                        for partition in (
-                                dataset_batch_column
-                                .to_frame('_SingleCell_batch')
-                                .with_columns(
-                                    _SingleCell_idx=pl.int_range(pl.len()))
-                                .pipe(lambda df: df.filter(dataset_QC_column)
-                                      if dataset_QC_column is not None else df)
-                                .partition_by('_SingleCell_batch')):
-                            batches.append((
-                                dataset._X,
-                                partition['_SingleCell_idx'].to_numpy(),
-                                gene_indices))
-                    else:
-                        batch_values = (
-                            dataset_batch_column if dataset_QC_column is None
-                            else dataset_batch_column.filter(dataset_QC_column)
-                        ).unique(maintain_order=True)
-                        for batch in batch_values:
-                            batches.append((
-                                dataset._X,
-                                (dataset_batch_column.eq_missing(batch)
-                                 if dataset_QC_column is None else
-                                 dataset_batch_column.eq_missing(batch) &
-                                 dataset_QC_column).to_numpy(),
-                                gene_indices))
-        else:
-            X = self._X
-            batch_column = batch_columns[0]
-            if batch_column is None:
-                if QC_column is not None and QC_columns[0] is not None:
-                    if isinstance(X, csr_array):
-                        batches = (X, np.flatnonzero(
-                            QC_columns[0].to_numpy()),
-                            single_dataset_gene_indices),
-                    else:
-                        batches = (X, QC_columns[0].to_numpy(),
-                                   single_dataset_gene_indices),
-                else:
-                    batches = (X, None, single_dataset_gene_indices),
-            elif isinstance(X, csr_array):
-                df = batch_column\
-                    .to_frame('_SingleCell_batch')\
-                    .with_columns(_SingleCell_idx=pl.int_range(pl.len()))
-                if QC_column is not None and QC_columns[0] is not None:
-                    df = df.filter(QC_columns[0])
-                batches = [
-                    (X, partition['_SingleCell_idx'].to_numpy(),
-                     single_dataset_gene_indices)
-                    for partition in df.partition_by(
-                        '_SingleCell_batch')]
-            else:
-                if QC_column is not None and QC_columns[0] is not None:
-                    batches = ((X, (batch_column.eq_missing(batch) &
-                                    QC_columns[0]).to_numpy(),
-                                single_dataset_gene_indices)
-                               for batch in batch_column.filter(QC_columns[0])
-                               .unique(maintain_order=True))
-                else:
-                    batches = ((X, batch_column.eq_missing(batch).to_numpy(),
-                                single_dataset_gene_indices)
-                               for batch in batch_column.unique(
-                                    maintain_order=True))
+        # Compute per-batch normalized gene variances and detected cell counts
+        # across all datasets and batches
+        norm_var_blocks = []
+        total_nonzero_count = np.zeros(num_common_genes, dtype=np.uint64)
+        any_variable = np.zeros(num_common_genes, dtype=bool)
 
-        # Get the variance of each gene in each batch across cells passing QC.
-        # Keep track of the total number of cells each gene was detected in
-        # across all batches, for the `min_cells` filter.
-        norm_gene_vars = []
-        total_nonzero_count = np.zeros(len(genes_in_all_datasets),
-                                       dtype=np.uint64)
-        any_variable = np.zeros(len(genes_in_all_datasets), dtype=bool)
-        # For CSR, allocate the per-thread sums once and reuse them across
-        # batches, rather than reallocating them for every batch
-        if any(isinstance(dataset._X, csr_array) for dataset in datasets):
-            thread_sums = np.empty((num_threads, max(
-                dataset._X.shape[1] for dataset in datasets), 3),
-                dtype=np.uint64)
-        with threadpool_limits(
-                1, user_api=None if num_threads == 1 else 'blas'):
-            for X, cell_mask, gene_indices in batches:
-                num_dataset_genes = X.shape[1]
-                mean = np.empty(num_dataset_genes, dtype=np.float32)
-                var = np.empty(num_dataset_genes, dtype=np.float32)
-                nonzero_count = np.empty(num_dataset_genes, dtype=np.uint32)
-                is_csr = isinstance(X, csr_array)
+        for dataset, QC_column, batches, num_valid_cells, gene_indices in zip(
+                datasets, QC_columns, batch_columns, num_valid_cells_list,
+                dataset_gene_indices):
+            X = dataset._X
+            is_csr = isinstance(X, csr_array)
+            num_cells, num_dataset_genes = X.shape
+            data = unsigned_view(X.data)
+            if data.dtype == np.uint8:
+                data = data.astype(np.uint16)
+
+            QC_mask = None if QC_column is None else \
+                np.ascontiguousarray(QC_column.to_numpy()).view(np.uint8)
+
+            max_chunk_batches = max(1, 2 * 1024 ** 3 // (
+                num_dataset_genes * 36)) if is_csr else 2048
+            batch_num_cells = np.array([num_valid_cells], dtype=np.uint32)
+            segment_offsets = segment_batch = cell_map = None
+            if batches is not None and \
+                    (null_count := batches.null_count()) < num_cells:
+                if batches.dtype.is_integer():
+                    raw_codes = batches if (
+                        batches.dtype.is_unsigned_integer() or
+                        batches.min() >= 0) else None
+                else:
+                    raw_codes = (batches.cast(pl.Categorical) if
+                                 batches.dtype == pl.String else
+                                 batches).to_physical()
+                if raw_codes is not None and \
+                        (max_code := int(raw_codes.max())) < 8192:
+                    num_codes = max_code + 1 + (null_count > 0)
+                    if null_count or raw_codes.dtype not in (
+                            pl.UInt8, pl.UInt16, pl.UInt32):
+                        raw_codes = raw_codes.cast(pl.UInt32)
+                    if null_count:
+                        raw_codes = raw_codes.fill_null(max_code + 1)
+                else:
+                    unique_batches = batches.unique(
+                        maintain_order=True).to_frame('batch')
+                    num_codes = len(unique_batches)
+                    raw_codes = batches.to_frame('batch').join(
+                        unique_batches.with_columns(
+                            id=pl.int_range(num_codes, dtype=pl.UInt32)),
+                        on='batch', how='left', nulls_equal=True,
+                        maintain_order='left')['id']
+
+                batch_num_cells = np.empty(num_codes, dtype=np.uint32)
+                cell_map = np.empty(
+                    num_valid_cells if is_csr else num_cells, dtype=np.uint32)
                 if is_csr:
-                    # For CSR, `cell_mask` is either `None` (all cells) or a
-                    # pre-computed int64 array of cell indices
-                    if cell_mask is None:
-                        cell_indices = np.array([], dtype=np.int64)
-                        num_cells = X.shape[0]
-                    else:
-                        cell_indices = cell_mask
-                        num_cells = len(cell_indices)
-                    counts_sum = np.empty(num_dataset_genes, dtype=np.uint64)
-                    squared_counts_sum = np.empty(num_dataset_genes,
-                                                  dtype=np.uint64)
-                    gene_mean_and_variance_csr(
-                        data=unsigned_view(X.data), indices=X.indices,
-                        indptr=X.indptr, cell_indices=cell_indices,
-                        num_cells=num_cells,
-                        num_dataset_genes=num_dataset_genes,
-                        thread_sums=thread_sums, counts_sum=counts_sum,
-                        squared_counts_sum=squared_counts_sum, mean=mean,
-                        var=var, nonzero_count=nonzero_count,
-                        num_threads=num_threads)
-                else:
-                    if cell_mask is None:
-                        cell_mask = np.array([], dtype=bool)
-                        num_cells = X.shape[0]
-                    else:
-                        # The cast to int is necessary for floating-point
-                        # identical results: in NumPy ≥ 2.0, a Python int is a
-                        # "weak" scalar (int * float32 array -> float32) but a
-                        # NumPy integer is "strong" (np.int64 * float32 array
-                        # -> float64 since
-                        # `np.promote_types(int64, float32) == float64`).
-                        num_cells = int(cell_mask.sum())
-                    gene_mean_and_variance_csc(
-                        data=unsigned_view(X.data), indices=X.indices,
-                        indptr=X.indptr, cell_mask=cell_mask,
-                        num_cells=num_cells,
-                        num_dataset_genes=num_dataset_genes, mean=mean,
-                        var=var, nonzero_count=nonzero_count,
-                        num_threads=num_threads)
-
-                not_constant = var > 0
-                y = np.log10(var[not_constant]).astype(np.float64)
-                x = np.log10(mean[not_constant]).astype(np.float64)
-                try:
-                    fitted_values = loess(x, y, span=span)
-                except ValueError as e:
-                    error_message = (
-                        f'LOESS model fitting failed; this typically happens '
-                        f'when there are very few cells (under ~1000), or '
-                        f'when batch_column is specified and certain batches '
-                        f'have very few cells')
-                    if batch_column is not None:
-                        error_message += \
-                            ': consider not specifying batch_column'
-                    raise ValueError(error_message) from e
-
-                estimated_variance = np.zeros(num_dataset_genes,
-                                              dtype=np.float32)
-                estimated_variance[not_constant] = fitted_values
-                estimated_stddev = np.sqrt(10 ** estimated_variance)
-                clip_val = mean + estimated_stddev * np.sqrt(num_cells,
-                                                             dtype=np.float32)
-                batch_counts_sum = np.empty(num_dataset_genes,
-                                            dtype=np.float32)
-                squared_batch_counts_sum = np.empty(num_dataset_genes,
-                                                    dtype=np.float32)
+                    max_segments = max(
+                        num_codes, min(num_codes * 16, 2 * max_chunk_batches))
+                    segment_offsets = np.empty(
+                        max_segments + 1, dtype=np.uint32)
+                    segment_batch = np.empty(max_segments, dtype=np.uint32)
+                num_batches, num_segments = group_cells_by_batch(
+                    codes=np.ascontiguousarray(raw_codes.to_numpy()),
+                    QC_mask=QC_mask, indptr=X.indptr, cell_map=cell_map,
+                    batch_num_cells=batch_num_cells,
+                    segment_offsets=segment_offsets,
+                    segment_batch=segment_batch,
+                    max_chunk_batches=max_chunk_batches,
+                    num_threads=num_threads)
+                batch_num_cells = batch_num_cells[:num_batches]
                 if is_csr:
-                    clipped_sum_csr(
-                        data=unsigned_view(X.data), indices=X.indices,
-                        indptr=X.indptr, num_cells=num_cells,
-                        num_dataset_genes=num_dataset_genes,
-                        cell_indices=cell_indices, clip_val=clip_val,
-                        thread_sums=thread_sums, counts_sum=counts_sum,
-                        squared_counts_sum=squared_counts_sum,
-                        batch_counts_sum=batch_counts_sum,
-                        squared_batch_counts_sum=squared_batch_counts_sum,
-                        num_threads=num_threads)
-                else:
-                    clipped_sum_csc(
-                        data=unsigned_view(X.data), indices=X.indices,
-                        indptr=X.indptr, cell_mask=cell_mask,
-                        clip_val=clip_val, batch_counts_sum=batch_counts_sum,
-                        squared_batch_counts_sum=squared_batch_counts_sum,
-                        num_threads=num_threads)
-                norm_gene_var = pl.Series(
-                    (1 / ((num_cells - 1) * np.square(estimated_stddev))) *
-                    ((num_cells * np.square(mean)) + squared_batch_counts_sum -
-                     2 * batch_counts_sum * mean))
+                    segment_offsets = segment_offsets[:num_segments + 1]
+                    segment_batch = segment_batch[:num_segments]
 
-                # `norm_gene_var` and `nonzero_count` are with respect to the
-                # genes in `dataset.var_names`; if needed, map them to the
-                # genes in `genes_in_all_datasets`
-                if gene_indices is not None:
-                    norm_gene_var = norm_gene_var[gene_indices]
-                    gene_indices_np = gene_indices.to_numpy()
-                    nonzero_count = nonzero_count[gene_indices_np]
-                    not_constant = not_constant[gene_indices_np]
-                norm_gene_vars.append(norm_gene_var)
-                total_nonzero_count += nonzero_count
-                any_variable |= not_constant
+            norm_vars = np.empty((len(batch_num_cells), num_dataset_genes),
+                                 dtype=np.float32)
+            nonzero_count = total_nonzero_count if gene_indices is None else \
+                np.zeros(num_dataset_genes, dtype=np.uint64)
+            dataset_any_var = any_variable if gene_indices is None else \
+                np.zeros(num_dataset_genes, dtype=bool)
+
+            hvg(data=data, indices=X.indices, indptr=X.indptr, QC_mask=QC_mask,
+                batch_num_cells=batch_num_cells,
+                segment_offsets=segment_offsets, segment_batch=segment_batch,
+                cell_map=cell_map, is_csr=is_csr,
+                max_chunk_batches=max_chunk_batches, span=span,
+                norm_gene_vars=norm_vars, nonzero_count=nonzero_count,
+                any_variable=dataset_any_var.view(np.uint8),
+                num_threads=num_threads)
+
+            if gene_indices is not None:
+                norm_vars = norm_vars[:, gene_indices]
+                total_nonzero_count += nonzero_count[gene_indices]
+                any_variable |= dataset_any_var[gene_indices]
+            norm_var_blocks.append(norm_vars)
 
         passing = total_nonzero_count >= min_cells
         if (passing & ~any_variable).any() and \
@@ -12108,37 +11954,30 @@ class SingleCell:
                 'filter out constant genes')
             raise ValueError(error_message)
 
-        rank = pl.exclude('gene').rank('min', descending=True)
-        final_rank = pl.struct(
-            ('median_rank', 'nbatches') if flavor == 'seurat_v3' else
-            ('nbatches', 'median_rank')).rank('ordinal', descending=True)
-
-        # Note: the expression for `median_rank` can be replaced by
-        # `pl.median_horizontal(pl.exclude('gene'))` once polars implements it
-        hvgs = pl.DataFrame([genes_in_all_datasets] + norm_gene_vars)\
-            .filter(pl.Series(total_nonzero_count >= min_cells))\
-            .lazy()\
-            .with_columns(pl.when(rank <= num_genes).then(rank))\
-            .with_columns(nbatches=pl.sum_horizontal(pl.exclude('gene')
-                                                     .is_not_null()),
-                          median_rank=-pl.concat_list(pl.exclude('gene'))
-                                      .explode(empty_as_null=False)
-                                      .median().over(pl.int_range(
-                                          pl.len(), dtype=pl.UInt32)))\
-            .select('gene', (final_rank <= num_genes).alias(hvg_column),
-                    pl.when(final_rank <= num_genes).then(final_rank)
-                    .alias(rank_column))\
-            .collect()
+        hvg_rank = np.zeros(num_common_genes, dtype=np.uint32)
+        passing_indices = np.flatnonzero(passing).astype(np.uint32)
+        if len(passing_indices) > 0:
+            rank_hvgs(
+                norm_gene_vars=np.ascontiguousarray(
+                    norm_var_blocks[0] if len(norm_var_blocks) == 1 else
+                    np.vstack(norm_var_blocks)),
+                passing_indices=passing_indices, num_genes=num_genes,
+                is_seurat_v3_paper=flavor == 'seurat_v3_paper',
+                hvg_rank=hvg_rank, num_threads=num_threads)
+        hvgs = pl.DataFrame({
+            'gene': common_genes,
+            hvg_column: hvg_rank != 0,
+            rank_column: pl.Series(hvg_rank).replace(0, None)})
 
         # Return a new SingleCell dataset (or a tuple of datasets, if others
         # is non-empty) containing the highly variable genes
         for dataset_index, dataset in enumerate(datasets):
+            gene_col = dataset.var_names.name
             new_var = dataset._var\
                 .pipe(lambda df: df.drop(hvg_column, rank_column, strict=False)
                       if overwrite else df)\
-                .join(hvgs.rename({'gene': dataset.var_names.name}),
-                      on=dataset.var_names.name, how='left',
-                      maintain_order='left')\
+                .join(hvgs.rename({'gene': gene_col}), on=gene_col,
+                      how='left', maintain_order='left')\
                 .with_columns(pl.col(hvg_column).fill_null(False))
             datasets[dataset_index] = \
                 SingleCell(X=dataset._X, obs=dataset._obs, var=new_var,
