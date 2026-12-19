@@ -124,6 +124,16 @@ cdef inline void accumulate_W_chunk(
           num_PCs)
 
 
+cdef inline unsigned get_chunk_num_cells(
+        const unsigned num_remaining_cells,
+        const unsigned chunk_size) noexcept nogil:
+    # Get the size of the next chunk when splitting `num_remaining_cells` cells
+    # into as few chunks of at most `chunk_size` cells as possible, all of
+    # about the same size
+    return num_remaining_cells / (
+        (num_remaining_cells + chunk_size - 1) / chunk_size)
+
+
 cdef inline void reduce_shared_T(
         const float[:, :, ::1] shared_T,
         const unsigned[:, ::1] block_batch_segment_offsets,
@@ -131,16 +141,16 @@ cdef inline void reduce_shared_T(
         float[:, :, ::1] W,
         unsigned block_index,
         unsigned thread_index,
-        unsigned num_work_threads) noexcept nogil:
+        unsigned num_threads) noexcept nogil:
     cdef unsigned pair_index, batch_label, j, k, segment_index, \
         segment_start, segment_end, shared_slot, \
         num_batches = W.shape[0], num_clusters = W.shape[1], \
         num_PCs = W.shape[2], \
         num_batch_clusters = num_batches * num_clusters, \
         first_item = <unsigned long long> num_batch_clusters * \
-            thread_index / num_work_threads, \
+            thread_index / num_threads, \
         last_item = <unsigned long long> num_batch_clusters * \
-            (thread_index + 1) / num_work_threads
+            (thread_index + 1) / num_threads
     for pair_index in range(first_item, last_item):
         batch_label = pair_index / num_clusters
         j = pair_index % num_clusters
@@ -239,10 +249,14 @@ def harmony(const float[:, ::1] PCs,
     #
     # Cells are randomly assigned to blocks via a deterministic parallel
     # Feistel bijection and counting-sorted into `(block, batch)` order so each
-    # 256-cell chunk belongs to a single batch and streams sequentially through
-    # a block-striped, NUMA-local copy `ordered_Z`. Each block is partitioned
-    # into a fixed number of groups (`<= 384`), independent of `num_threads`,
-    # for bit-exact determinism across thread counts.
+    # chunk of up to 256 cells belongs to a single batch and streams
+    # sequentially through a block-striped, NUMA-local copy `ordered_Z`. Each
+    # block is partitioned into one group per 256 cells, but at most 1024
+    # groups, independent of `num_threads`, for bit-exact determinism across
+    # thread counts. Capping the number of groups lets each group of a large
+    # block span several chunks, which reuse its partial sums of `Y` while
+    # they're in cache. Each group's segments are split into equal-sized
+    # chunks, which is faster than full chunks plus a small remainder.
 
     cdef unsigned long long num_cells = Z.shape[0], state = srand(seed), \
         epoch, base_epoch = 0, cell_index, num_keys, block_key_offset
@@ -250,7 +264,7 @@ def harmony(const float[:, ::1] PCs,
         chunk_num_cells, thread_index, iteration, clustering_iteration, \
         batch_label, row_start, segment_row_end, \
         num_PCs = Z.shape[1], num_clusters = Y.shape[0], \
-        chunk_size = 256, max_groups = 384, \
+        chunk_size = 256, max_groups = 1024, \
         block_size = <unsigned> ceil(num_cells * block_proportion), \
         num_blocks = (num_cells + block_size - 1) / block_size, \
         num_block_groups = min(
@@ -260,7 +274,7 @@ def harmony(const float[:, ::1] PCs,
         first_item, last_item, first_batch, last_batch, first_group, \
         last_group, num_barrier_rounds, group_start, block_cell_start, \
         block_num_cells, group_cell_end, block_segment_start, \
-        num_shared_slots, shared_slot, num_work_threads
+        num_shared_slots, shared_slot
     cdef float base, kmeans_error = 0, entropy_term = 0, group_kmeans_error, \
         group_entropy_term, max_distance, norm, inv_norm, log_norm, value, \
         Rij, diversity_penalty = 0, prev_objective, total, Pr_bi, Eij, \
@@ -277,7 +291,6 @@ def harmony(const float[:, ::1] PCs,
     cdef str metrics
 
     num_threads = min(num_threads, num_cells)
-    num_work_threads = min(num_threads, max_groups)
     num_keys = <unsigned long long> num_blocks * num_batches
     while (1ULL << (2 * half_bits)) < num_cells:
         half_bits += 1
@@ -320,11 +333,11 @@ def harmony(const float[:, ::1] PCs,
     group_Y_buffer.resize(
         <unsigned long long> num_block_groups * num_clusters * num_PCs)
     distances_buffer.resize(
-        <unsigned long long> num_work_threads * chunk_size * num_clusters)
+        <unsigned long long> num_threads * chunk_size * num_clusters)
     R_chunk_buffer.resize(
-        <unsigned long long> num_work_threads * chunk_size * num_clusters)
+        <unsigned long long> num_threads * chunk_size * num_clusters)
     PCs_chunk_buffer.resize(
-        <unsigned long long> num_work_threads * chunk_size * num_PCs)
+        <unsigned long long> num_threads * chunk_size * num_PCs)
     kmeans_errors_buffer.resize(num_block_groups)
     entropy_terms_buffer.resize(num_block_groups)
 
@@ -368,11 +381,11 @@ def harmony(const float[:, ::1] PCs,
         W = <float[:num_batches, :num_clusters, :num_PCs]> W_buffer.data(), \
         group_Y = <float[:num_block_groups, :num_clusters, :num_PCs]> \
             group_Y_buffer.data(), \
-        distances = <float[:num_work_threads, :chunk_size, :num_clusters]> \
+        distances = <float[:num_threads, :chunk_size, :num_clusters]> \
             distances_buffer.data(), \
-        R_chunk = <float[:num_work_threads, :chunk_size, :num_clusters]> \
+        R_chunk = <float[:num_threads, :chunk_size, :num_clusters]> \
             R_chunk_buffer.data(), \
-        PCs_chunk = <float[:num_work_threads, :chunk_size, :num_PCs]> \
+        PCs_chunk = <float[:num_threads, :chunk_size, :num_PCs]> \
             PCs_chunk_buffer.data()
 
     # 1. Normalize Y, assign random blocks via Feistel bijection, counting-sort
@@ -507,10 +520,10 @@ def harmony(const float[:, ::1] PCs,
     total_segments = segment_index
 
     num_barrier_rounds = 0
-    while (1U << num_barrier_rounds) < num_work_threads:
+    while (1U << num_barrier_rounds) < num_threads:
         num_barrier_rounds += 1
     barrier_flags.assign(
-        num_barrier_rounds * num_work_threads * THREAD_STRIDE, 0)
+        num_barrier_rounds * num_threads * THREAD_STRIDE, 0)
 
     segment_observed_buffer.resize(
         <unsigned long long> total_segments * num_clusters)
@@ -537,13 +550,13 @@ def harmony(const float[:, ::1] PCs,
     # the initial `block_observed`, `O`, `E`, and objective; then run up to
     # `max_iterations` Harmony iterations inside the same `nogil` block.
     with nogil:
-        with parallel(num_threads=num_work_threads):
+        with parallel(num_threads=num_threads):
             thread_index = threadid()
             epoch = base_epoch
             first_group = <unsigned long long> num_block_groups * \
-                thread_index / num_work_threads
+                thread_index / num_threads
             last_group = <unsigned long long> num_block_groups * \
-                (thread_index + 1) / num_work_threads
+                (thread_index + 1) / num_threads
             for group_index in range(first_group, last_group):
                 memset(&group_Y[group_index, 0, 0], 0,
                        <unsigned long long> num_clusters * num_PCs *
@@ -565,8 +578,8 @@ def harmony(const float[:, ::1] PCs,
                         segment_row_end = \
                             segment_row_offsets[segment_index + 1]
                         while row_start < segment_row_end:
-                            chunk_num_cells = \
-                                min(chunk_size, segment_row_end - row_start)
+                            chunk_num_cells = get_chunk_num_cells(
+                                segment_row_end - row_start, chunk_size)
                             for i in range(chunk_num_cells):
                                 memcpy(&ordered_Z[row_start + i, 0],
                                        &Z[ordered_cells[row_start + i], 0],
@@ -610,12 +623,12 @@ def harmony(const float[:, ::1] PCs,
                             row_start = row_start + chunk_num_cells
                     kmeans_errors[group_index] += group_kmeans_error
                     entropy_terms[group_index] += group_entropy_term
-            barrier(barrier_flags, num_work_threads, thread_index, epoch)
+            barrier(barrier_flags, num_threads, thread_index, epoch)
 
             first_batch = <unsigned long long> num_batches * thread_index / \
-                num_work_threads
+                num_threads
             last_batch = <unsigned long long> num_batches * \
-                (thread_index + 1) / num_work_threads
+                (thread_index + 1) / num_threads
             for i in range(first_batch, last_batch):
                 memset(&O[i, 0], 0, num_clusters * sizeof(float))
             for block_index in range(num_blocks):
@@ -650,15 +663,15 @@ def harmony(const float[:, ::1] PCs,
                            <unsigned long long> num_batches * num_clusters *
                            num_PCs * sizeof(float))
 
-                with parallel(num_threads=num_work_threads):
+                with parallel(num_threads=num_threads):
                     thread_index = threadid()
                     epoch = base_epoch
 
                     # Reduce `group_Y` into row-normalized `Y`
                     first_item = <unsigned long long> num_clusters * \
-                        thread_index / num_work_threads
+                        thread_index / num_threads
                     last_item = <unsigned long long> num_clusters * \
-                        (thread_index + 1) / num_work_threads
+                        (thread_index + 1) / num_threads
                     for j in range(first_item, last_item):
                         norm = 0
                         for k in range(num_PCs):
@@ -672,13 +685,13 @@ def harmony(const float[:, ::1] PCs,
                             Y[j, k] *= norm
 
                     first_batch = <unsigned long long> num_batches * \
-                        thread_index / num_work_threads
+                        thread_index / num_threads
                     last_batch = <unsigned long long> num_batches * \
-                        (thread_index + 1) / num_work_threads
+                        (thread_index + 1) / num_threads
                     first_group = <unsigned long long> num_block_groups * \
-                        thread_index / num_work_threads
+                        thread_index / num_threads
                     last_group = <unsigned long long> num_block_groups * \
-                        (thread_index + 1) / num_work_threads
+                        (thread_index + 1) / num_threads
 
                     for block_index in range(num_blocks):
                         # Remove this block's previous counts from `O`, then
@@ -687,7 +700,7 @@ def harmony(const float[:, ::1] PCs,
                         for i in range(first_batch, last_batch):
                             for j in range(num_clusters):
                                 O[i, j] -= block_observed[block_index, i, j]
-                        barrier(barrier_flags, num_work_threads, thread_index,
+                        barrier(barrier_flags, num_threads, thread_index,
                                 epoch)
 
                         if block_index == 0:
@@ -708,7 +721,7 @@ def harmony(const float[:, ::1] PCs,
                             for i in range(num_batches):
                                 for j in range(num_clusters):
                                     column_sum[j] += O[i, j]
-                        barrier(barrier_flags, num_work_threads, thread_index,
+                        barrier(barrier_flags, num_threads, thread_index,
                                 epoch)
 
                         for i in range(first_batch, last_batch):
@@ -722,7 +735,7 @@ def harmony(const float[:, ::1] PCs,
                                     exp(log_ratio)
                                 if compute_objective:
                                     log_ratios[i, j] = log_ratio
-                        barrier(barrier_flags, num_work_threads, thread_index,
+                        barrier(barrier_flags, num_threads, thread_index,
                                 epoch)
 
                         group_start = block_index * num_block_groups
@@ -748,9 +761,9 @@ def harmony(const float[:, ::1] PCs,
                                 segment_row_end = \
                                     segment_row_offsets[segment_index + 1]
                                 while row_start < segment_row_end:
-                                    chunk_num_cells = min(
-                                        chunk_size,
-                                        segment_row_end - row_start)
+                                    chunk_num_cells = get_chunk_num_cells(
+                                        segment_row_end - row_start,
+                                        chunk_size)
                                     sgemm(b'T', b'N', num_clusters,
                                           chunk_num_cells, num_PCs,
                                           two_over_sigma, &Y[0, 0], num_PCs,
@@ -822,7 +835,7 @@ def harmony(const float[:, ::1] PCs,
                                     group_kmeans_error
                                 entropy_terms[group_index] += \
                                     group_entropy_term
-                        barrier(barrier_flags, num_work_threads, thread_index,
+                        barrier(barrier_flags, num_threads, thread_index,
                                 epoch)
 
                         reduce_block_observed(
@@ -833,7 +846,7 @@ def harmony(const float[:, ::1] PCs,
                             reduce_shared_T(
                                 shared_T, block_batch_segment_offsets,
                                 segment_shared_slot, W, block_index,
-                                thread_index, num_work_threads)
+                                thread_index, num_threads)
                 base_epoch += 4 * num_blocks
 
                 if compute_objective:
@@ -879,13 +892,13 @@ def harmony(const float[:, ::1] PCs,
                 memset(&W[0, 0, 0], 0,
                        <unsigned long long> num_batches * num_clusters *
                        num_PCs * sizeof(float))
-                with parallel(num_threads=num_work_threads):
+                with parallel(num_threads=num_threads):
                     thread_index = threadid()
                     epoch = base_epoch
                     first_group = <unsigned long long> num_block_groups * \
-                        thread_index / num_work_threads
+                        thread_index / num_threads
                     last_group = <unsigned long long> num_block_groups * \
-                        (thread_index + 1) / num_work_threads
+                        (thread_index + 1) / num_threads
                     for block_index in range(num_blocks):
                         group_start = block_index * num_block_groups
                         for group_index in range(first_group, last_group):
@@ -903,9 +916,9 @@ def harmony(const float[:, ::1] PCs,
                                 segment_row_end = \
                                     segment_row_offsets[segment_index + 1]
                                 while row_start < segment_row_end:
-                                    chunk_num_cells = min(
-                                        chunk_size,
-                                        segment_row_end - row_start)
+                                    chunk_num_cells = get_chunk_num_cells(
+                                        segment_row_end - row_start,
+                                        chunk_size)
                                     sgemm(b'T', b'N', num_clusters,
                                           chunk_num_cells, num_PCs,
                                           two_over_sigma, &Y[0, 0], num_PCs,
@@ -938,21 +951,21 @@ def harmony(const float[:, ::1] PCs,
                                         row_start >
                                         segment_row_offsets[segment_index])
                                     row_start = row_start + chunk_num_cells
-                        barrier(barrier_flags, num_work_threads, thread_index,
+                        barrier(barrier_flags, num_threads, thread_index,
                                 epoch)
                         reduce_shared_T(
                             shared_T, block_batch_segment_offsets,
                             segment_shared_slot, W, block_index, thread_index,
-                            num_work_threads)
+                            num_threads)
                         if block_index + 1 < num_blocks:
-                            barrier(barrier_flags, num_work_threads,
+                            barrier(barrier_flags, num_threads,
                                     thread_index, epoch)
                 base_epoch += 2 * num_blocks - 1
 
             # Solve the ridge regression for each cluster's intercept and
             # batch-specific correction weights `W`
             for k in prange(num_clusters,
-                            num_threads=min(num_work_threads, num_clusters)):
+                            num_threads=min(num_threads, num_clusters)):
                 for j in range(num_PCs):
                     intercepts[k, j] = 0
                 norm = 0
@@ -981,13 +994,13 @@ def harmony(const float[:, ::1] PCs,
             # Correct `Z` in L2-resident chunks; if another Harmony iteration
             # follows (`cold_start`), immediately normalize into `ordered_Z`
             # and recompute `segment_observed` and `group_Y` barrier-free.
-            with parallel(num_threads=num_work_threads):
+            with parallel(num_threads=num_threads):
                 thread_index = threadid()
                 epoch = base_epoch
                 first_group = <unsigned long long> num_block_groups * \
-                    thread_index / num_work_threads
+                    thread_index / num_threads
                 last_group = <unsigned long long> num_block_groups * \
-                    (thread_index + 1) / num_work_threads
+                    (thread_index + 1) / num_threads
                 if cold_start:
                     for group_index in range(first_group, last_group):
                         memset(&group_Y[group_index, 0, 0], 0,
@@ -1012,8 +1025,8 @@ def harmony(const float[:, ::1] PCs,
                             segment_row_end = \
                                 segment_row_offsets[segment_index + 1]
                             while row_start < segment_row_end:
-                                chunk_num_cells = min(
-                                    chunk_size, segment_row_end - row_start)
+                                chunk_num_cells = get_chunk_num_cells(
+                                    segment_row_end - row_start, chunk_size)
                                 sgemm(b'T', b'N', num_clusters,
                                       chunk_num_cells, num_PCs, two_over_sigma,
                                       &Y[0, 0], num_PCs,
@@ -1098,12 +1111,12 @@ def harmony(const float[:, ::1] PCs,
                                             num_PCs * sizeof(float))
                                 row_start = row_start + chunk_num_cells
                 if cold_start:
-                    barrier(barrier_flags, num_work_threads, thread_index,
+                    barrier(barrier_flags, num_threads, thread_index,
                             epoch)
                     first_batch = <unsigned long long> num_batches * \
-                        thread_index / num_work_threads
+                        thread_index / num_threads
                     last_batch = <unsigned long long> num_batches * \
-                        (thread_index + 1) / num_work_threads
+                        (thread_index + 1) / num_threads
                     for i in range(first_batch, last_batch):
                         memset(&O[i, 0], 0, num_clusters * sizeof(float))
                     for block_index in range(num_blocks):
