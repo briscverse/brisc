@@ -556,7 +556,7 @@ def check_unique_names(series: pl.Series,
                        series_name: str,
                        num_threads: int,
                        *,
-                       suffix: str = '') -> None:
+                       suffix: str = ' after concatenation') -> None:
     """
     Verify that `series` has no duplicate values, raising `ValueError` with the
     exact duplicate count if it does. For large series with multiple threads,
@@ -593,8 +593,8 @@ def check_unique_names(series: pl.Series,
         if series.n_chunks() > 1 else series.n_unique()
     if num_unique < length:
         error_message = (
-            f'{series_name} contains {length - num_unique:,} duplicates after '
-            f'concatenation{suffix}')
+            f'{series_name} contains {length - num_unique:,} duplicates'
+            f'{suffix}')
         raise ValueError(error_message)
 
 

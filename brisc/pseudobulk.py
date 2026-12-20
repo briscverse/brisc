@@ -1618,7 +1618,7 @@ class Pseudobulk:
             obs[cell_type] = pl.concat(cell_type_obs)
             check_unique_names(
                 obs[cell_type][:, 0], 'obs_names', num_threads,
-                suffix=f' for cell type {cell_type!r}')
+                suffix=f' after concatenation for cell type {cell_type!r}')
             arrays = [dataset._X[cell_type] for dataset in datasets]
             output_dtype = np.result_type(*(array.dtype for array in arrays))
             cell_type_threads = process_num_threads(
@@ -1903,7 +1903,7 @@ class Pseudobulk:
             var[cell_type] = pl.concat(cell_type_var)
             check_unique_names(
                 var[cell_type][:, 0], 'var_names', num_threads,
-                suffix=f' for cell type {cell_type!r}')
+                suffix=f' after concatenation for cell type {cell_type!r}')
             arrays = [dataset._X[cell_type] for dataset in datasets]
             output_dtype = np.result_type(*(array.dtype for array in arrays))
             cell_type_threads = process_num_threads(

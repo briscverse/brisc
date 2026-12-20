@@ -55,9 +55,7 @@ import_cython({
         'groupby_getnnz_csr', 'groupby_getnnz_csr_for_gene_subset',
         'groupby_getnnz_and_total_csr_for_gene_subset', 'groupby_sum_csr',
         'groupby_sum_csc', 'pareto_front'),
-    'qc': ('malat1_mask_csr', 'malat1_mask_csr_check', 'malat1_mask_csr_scan',
-           'mito_mask_csr', 'mito_mask_csc', 'qc_metrics_csr',
-           'qc_metrics_csc'),
+    'qc': ('qc_csr', 'qc_csc', 'qc_metrics_csr'),
     'snn': 'snn'})
 
 
@@ -9919,11 +9917,6 @@ class SingleCell:
             error_message = \
                 'X is None, so calculating QC metrics is not possible'
             raise ValueError(error_message)
-        if not X.has_canonical_format and X.has_sorted_indices:
-            error_message = (
-                'X contains duplicate entries; sum them with '
-                'sc.X.sum_duplicates() first')
-            raise ValueError(error_message)
 
         # If `allow_float=False`, raise an error if `X` is floating-point
         if not allow_float and np.issubdtype(X.dtype, np.floating):
@@ -9936,18 +9929,12 @@ class SingleCell:
             raise TypeError(error_message)
 
         # Check that `obs_names` and `var_names` are unique
-        num_unique = self.obs_names.n_unique()
-        if num_unique < len(self._obs):
-            error_message = (
-                f'obs_names contains {len(self._obs) - num_unique:,} '
-                f'duplicates; deduplicate with make_obs_names_unique()')
-            raise ValueError(error_message)
-        num_unique = self.var_names.n_unique()
-        if num_unique < len(self._var):
-            error_message = (
-                f'var_names contains {len(self._var) - num_unique:,} '
-                f'duplicates; deduplicate with make_var_names_unique()')
-            raise ValueError(error_message)
+        check_unique_names(
+            self.obs_names, 'obs_names', num_threads,
+            suffix='; deduplicate with make_obs_names_unique()')
+        check_unique_names(
+            self.var_names, 'var_names', num_threads,
+            suffix='; deduplicate with make_var_names_unique()')
 
         # Compute total counts per cell
         num_cells = X.shape[0]
@@ -9958,18 +9945,36 @@ class SingleCell:
         if var_names.dtype != pl.String:
             var_names = var_names.cast(pl.String)
         mt_genes = var_names.str.to_uppercase().str.starts_with('MT-')
+        mt_genes_array = mt_genes.to_numpy().view(np.uint8)
+        check_sorted = (
+            X._has_sorted_indices is None or
+            (X._has_sorted_indices and X._has_canonical_format is None))
         if isinstance(X, csr_array):
-            qc_metrics_csr(data=unsigned_view(X.data), indices=X.indices,
-                           indptr=X.indptr, mt_genes=mt_genes.to_numpy(),
-                           num_counts=num_counts, num_genes_per_cell=num_genes,
-                           mito_fraction=mito_fraction,
-                           num_threads=num_threads)
+            has_canonical_format, has_sorted_indices = qc_metrics_csr(
+                data=unsigned_view(X.data), indices=X.indices, indptr=X.indptr,
+                mt_genes=mt_genes_array,
+                is_sorted=bool(X._has_sorted_indices),
+                check_sorted=check_sorted, num_counts=num_counts,
+                num_genes_per_cell=num_genes, mito_fraction=mito_fraction,
+                num_threads=num_threads)
         else:
-            qc_metrics_csc(data=unsigned_view(X.data), indices=X.indices,
-                           indptr=X.indptr, mt_genes=mt_genes.to_numpy(),
-                           num_counts=num_counts, num_genes_per_cell=num_genes,
-                           mito_fraction=mito_fraction,
-                           num_threads=num_threads)
+            _, _, _, _, _, _, has_canonical_format, has_sorted_indices = \
+                qc_csc(
+                    data=unsigned_view(X.data), indices=X.indices,
+                    indptr=X.indptr, custom_filter=None,
+                    mt_genes=mt_genes_array, max_mito_fraction=0, min_genes=0,
+                    min_counts=0, MALAT1_index=0, do_MALAT1=False,
+                    check_sorted=check_sorted, mask=None,
+                    num_counts=num_counts, num_genes_per_cell=num_genes,
+                    mito_fraction=mito_fraction, num_threads=num_threads)
+        if check_sorted:
+            X._has_canonical_format = has_canonical_format
+            X._has_sorted_indices = has_sorted_indices
+        if not X.has_canonical_format and X.has_sorted_indices:
+            error_message = (
+                'X contains duplicate entries; sum them with '
+                'sc.X.sum_duplicates() first')
+            raise ValueError(error_message)
 
         return self.with_columns_obs(
             pl.Series(num_counts_column, num_counts),
@@ -10220,24 +10225,240 @@ class SingleCell:
             raise TypeError(error_message)
 
         # Check that `obs_names` and `var_names` are unique
-        num_unique = self.obs_names.n_unique()
-        if num_unique < len(self._obs):
-            error_message = (
-                f'obs_names contains {len(self._obs) - num_unique:,} '
-                f'duplicates; deduplicate with make_obs_names_unique()')
-            raise ValueError(error_message)
-        num_unique = self.var_names.n_unique()
-        if num_unique < len(self._var):
-            error_message = (
-                f'var_names contains {len(self._var) - num_unique:,} '
-                f'duplicates; deduplicate with make_var_names_unique()')
-            raise ValueError(error_message)
+        check_unique_names(
+            self.obs_names, 'obs_names', num_threads,
+            suffix='; deduplicate with make_obs_names_unique()')
+        check_unique_names(
+            self.var_names, 'var_names', num_threads,
+            suffix='; deduplicate with make_var_names_unique()')
 
-        # Apply the custom filter, if specified
+        # Run custom, mitochondrial, gene count, total count, and MALAT1
+        # filters in a single fused Cython pass
         if verbose:
             print(f'Starting with {len(self):,} {plural("cell", len(self))}.')
         mask = None
-        if custom_filter is not None:
+        num_cells = len(self)
+        if (max_mito_fraction is not None or min_genes is not None or
+                min_counts is not None or nonzero_MALAT1):
+            if max_mito_fraction is not None:
+                var_names = self.var_names
+                if var_names.dtype != pl.String:
+                    var_names = var_names.cast(pl.String)
+                mt_genes = var_names.str.to_uppercase().str.starts_with('MT-')
+                if not mt_genes.any():
+                    if custom_filter is not None and not custom_filter.any():
+                        error_message = \
+                            'no cells pass QC after applying the custom filter'
+                        raise ValueError(error_message)
+                    error_message = (
+                        'no genes are mitochondrial (start with "MT-", '
+                        'case-insensitively); this may happen if your '
+                        'var_names are Ensembl IDs (ENSG) rather than gene '
+                        'symbols (in which case you should set the gene '
+                        'symbols as the var_names with set_var_names()), or '
+                        'if mitochondrial genes have already been filtered '
+                        'out (in which case you can set max_mito_fraction to '
+                        'None)')
+                    raise ValueError(error_message)
+
+            if nonzero_MALAT1:
+                MALAT1_index = self._var\
+                    .select(pl.arg_where(pl.col(self.var_names.name)
+                                         .cast(pl.String)
+                                         .is_in(('MALAT1', 'Malat1'))))
+                if len(MALAT1_index) == 0:
+                    if custom_filter is not None and not custom_filter.any():
+                        error_message = \
+                            'no cells pass QC after applying the custom filter'
+                        raise ValueError(error_message)
+                    error_message = (
+                        "neither 'MALAT1' nor 'Malat1' was found in "
+                        "var_names; this may happen if your var_names are "
+                        "Ensembl IDs (ENSG) rather than gene symbols (in "
+                        "which case you should set the gene symbols as the "
+                        "var_names with set_var_names()). Alternatively, set "
+                        "nonzero_MALAT1=False to disable filtering on MALAT1 "
+                        "expression.")
+                    raise ValueError(error_message)
+                if len(MALAT1_index) == 2:
+                    if custom_filter is not None and not custom_filter.any():
+                        error_message = \
+                            'no cells pass QC after applying the custom filter'
+                        raise ValueError(error_message)
+                    error_message = (
+                        "both 'MALAT1' and 'Malat1' were found in var_names; "
+                        "if this is intentional, rename one of them before "
+                        "running qc(), or set nonzero_MALAT1=False to disable "
+                        "filtering on MALAT1 expression")
+                    raise ValueError(error_message)
+                MALAT1_index = MALAT1_index.item()
+            else:
+                MALAT1_index = -1
+
+            mt_genes_array = mt_genes.to_numpy().view(np.uint8) \
+                if max_mito_fraction is not None else None
+            custom_filter_array = custom_filter.to_numpy().view(np.uint8) \
+                if custom_filter is not None else None
+            mask_array = np.empty(X.shape[0], dtype=bool)
+            check_sorted = (
+                X._has_sorted_indices is None or
+                (X._has_sorted_indices and X._has_canonical_format is None))
+            min_genes_value = min(min_genes, 2**64 - 1) \
+                if min_genes is not None else 0
+            min_counts_value = min(min_counts, 2**64 - 1) \
+                if min_counts is not None else 0
+            max_mito_value = 0 if max_mito_fraction is None \
+                else max_mito_fraction
+
+            if isinstance(X, csr_array):
+                failed_custom, failed_mito, failed_genes, failed_counts, \
+                    failed_MALAT1, num_passed, has_canonical_format, \
+                    has_sorted_indices = qc_csr(
+                    data=unsigned_view(X.data), indices=X.indices,
+                    indptr=X.indptr, custom_filter=custom_filter_array,
+                    mt_genes=mt_genes_array, max_mito_fraction=max_mito_value,
+                    min_genes=min_genes_value, min_counts=min_counts_value,
+                    MALAT1_index=MALAT1_index,
+                    is_sorted=bool(X._has_sorted_indices),
+                    check_sorted=check_sorted, exact_counts=verbose,
+                    mask=mask_array, num_threads=num_threads)
+                if (num_passed == 0 and not verbose and
+                        ((max_mito_fraction is not None and
+                          (min_genes or nonzero_MALAT1)) or
+                         (min_counts and nonzero_MALAT1)) and
+                        failed_custom < num_cells):
+                    # Short-circuited min_genes/MALAT1 before mito/min_counts;
+                    # recompute exact per-step counts to report the first
+                    # failing step
+                    failed_custom, failed_mito, failed_genes, failed_counts, \
+                        failed_MALAT1, num_passed, _, _ = qc_csr(
+                        data=unsigned_view(X.data), indices=X.indices,
+                        indptr=X.indptr, custom_filter=custom_filter_array,
+                        mt_genes=mt_genes_array,
+                        max_mito_fraction=max_mito_value,
+                        min_genes=min_genes_value, min_counts=min_counts_value,
+                        MALAT1_index=MALAT1_index,
+                        is_sorted=bool(has_sorted_indices if check_sorted
+                                       else X._has_sorted_indices),
+                        check_sorted=False, exact_counts=True, mask=mask_array,
+                        num_threads=num_threads)
+            else:
+                failed_custom, failed_mito, failed_genes, failed_counts, \
+                    failed_MALAT1, num_passed, has_canonical_format, \
+                    has_sorted_indices = qc_csc(
+                    data=unsigned_view(X.data), indices=X.indices,
+                    indptr=X.indptr, custom_filter=custom_filter_array,
+                    mt_genes=mt_genes_array, max_mito_fraction=max_mito_value,
+                    min_genes=min_genes_value, min_counts=min_counts_value,
+                    MALAT1_index=MALAT1_index if nonzero_MALAT1 else 0,
+                    do_MALAT1=nonzero_MALAT1, check_sorted=check_sorted,
+                    mask=mask_array, num_counts=None, num_genes_per_cell=None,
+                    mito_fraction=None, num_threads=num_threads)
+
+            if check_sorted:
+                X._has_canonical_format = has_canonical_format
+                X._has_sorted_indices = has_sorted_indices
+
+            if verbose or num_passed == 0:
+                if custom_filter is not None:
+                    if verbose:
+                        print('Applying the custom filter...')
+                    num_cells -= failed_custom
+                    if num_cells == 0:
+                        error_message = \
+                            'no cells pass QC after applying the custom filter'
+                        raise ValueError(error_message)
+                    if verbose:
+                        passed = 'cell passes' if num_cells == 1 \
+                            else 'cells pass'
+                        print(f'{num_cells:,} {passed} QC after applying the '
+                              f'custom filter.')
+
+                if max_mito_fraction is not None:
+                    if verbose:
+                        print(f'Filtering to cells with '
+                              f'≤{100 * max_mito_fraction}% mitochondrial '
+                              f'counts...')
+                    num_cells -= failed_mito
+                    if num_cells == 0:
+                        error_message = (
+                            f'no cells pass QC after filtering to cells with '
+                            f'≤{100 * max_mito_fraction}% mitochondrial '
+                            f'counts')
+                        raise ValueError(error_message)
+                    if verbose:
+                        passed = 'cell passes' if num_cells == 1 \
+                            else 'cells pass'
+                        print(f'{num_cells:,} {passed} QC after filtering to '
+                              f'cells with ≤{100 * max_mito_fraction}% '
+                              f'mitochondrial counts.')
+
+                if min_genes is not None:
+                    if verbose:
+                        print(f'Filtering to cells with ≥{min_genes:,} '
+                              f'{plural("gene", min_genes)} detected (with '
+                              f'non-zero count)...')
+                    num_cells -= failed_genes
+                    if num_cells == 0:
+                        error_message = (
+                            f'no cells pass QC after filtering to cells with '
+                            f'≥{min_genes:,} {plural("gene", min_genes)} '
+                            f'detected')
+                        raise ValueError(error_message)
+                    if verbose:
+                        passed = 'cell passes' if num_cells == 1 \
+                            else 'cells pass'
+                        print(f'{num_cells:,} {passed} QC after filtering to '
+                              f'cells with ≥{min_genes:,} '
+                              f'{plural("gene", min_genes)} detected.')
+
+                if min_counts is not None:
+                    if verbose:
+                        print(f'Filtering to cells with ≥{min_counts:,} '
+                              f'{plural("count", min_counts)} total counts '
+                              f'across all genes...')
+                    num_cells -= failed_counts
+                    if num_cells == 0:
+                        error_message = (
+                            f'no cells pass QC after filtering to cells with '
+                            f'≥{min_counts:,} {plural("count", min_counts)} '
+                            f'total counts across all genes')
+                        raise ValueError(error_message)
+                    if verbose:
+                        passed = 'cell passes' if num_cells == 1 \
+                            else 'cells pass'
+                        print(f'{num_cells:,} {passed} QC after filtering to '
+                              f'cells with ≥{min_counts:,} '
+                              f'{plural("count", min_counts)} total counts '
+                              f'across all genes.')
+
+                if nonzero_MALAT1:
+                    if verbose:
+                        print('Filtering to cells with non-zero MALAT1 '
+                              'expression...')
+                        if (isinstance(X, csr_array) and
+                                not X._has_sorted_indices):
+                            print('Warning: X does not have sorted indices, '
+                                  'so some operations may be slower. You may '
+                                  'want to sort indices with '
+                                  '`sc.X.sort_indices()` (an in-place '
+                                  'operation) as the first step after '
+                                  'loading, though be aware that this may '
+                                  'take a while.')
+                    num_cells -= failed_MALAT1
+                    if num_cells == 0:
+                        error_message = (
+                            'no cells pass QC after filtering to cells with '
+                            'non-zero MALAT1 expression')
+                        raise ValueError(error_message)
+                    if verbose:
+                        passed = 'cell passes' if num_cells == 1 \
+                            else 'cells pass'
+                        print(f'{num_cells:,} {passed} QC after filtering to '
+                              f'cells with non-zero MALAT1 expression.')
+
+            mask = pl.Series(mask_array)
+        elif custom_filter is not None:
             if verbose:
                 print('Applying the custom filter...')
             mask = custom_filter
@@ -10251,196 +10472,8 @@ class SingleCell:
                       f'{"cell passes" if num_cells == 1 else "cells pass"} '
                       f'QC after applying the custom filter.')
 
-        # Filter to cells with ≤ `100 * max_mito_fraction`% mitochondrial
-        # counts, if `max_mito_fraction` was specified
-        if max_mito_fraction is not None:
-            if verbose:
-                print(f'Filtering to cells with ≤{100 * max_mito_fraction}% '
-                      f'mitochondrial counts...')
-            var_names = self.var_names
-            if var_names.dtype != pl.String:
-                var_names = var_names.cast(pl.String)
-            mt_genes = var_names.str.to_uppercase().str.starts_with('MT-')
-            if not mt_genes.any():
-                error_message = (
-                    'no genes are mitochondrial (start with "MT-", '
-                    'case-insensitively); this may happen if your var_names '
-                    'are Ensembl IDs (ENSG) rather than gene symbols (in '
-                    'which case you should set the gene symbols as the '
-                    'var_names with set_var_names()), or if mitochondrial '
-                    'genes have already been filtered out (in which case you '
-                    'can set max_mito_fraction to None)')
-                raise ValueError(error_message)
-            mito_mask = np.empty(X.shape[0], dtype=bool)
-            if isinstance(X, csr_array):
-                mito_mask_csr(data=unsigned_view(X.data), indices=X.indices,
-                              indptr=X.indptr, mt_genes=mt_genes.to_numpy(),
-                              max_mito_fraction=max_mito_fraction,
-                              mito_mask=mito_mask, num_threads=num_threads)
-            else:
-                mito_mask_csc(data=unsigned_view(X.data), indices=X.indices,
-                              indptr=X.indptr, mt_genes=mt_genes.to_numpy(),
-                              max_mito_fraction=max_mito_fraction,
-                              mito_mask=mito_mask, num_threads=num_threads)
-            mito_mask = pl.Series(mito_mask)
-            if mask is None:
-                mask = mito_mask
-            else:
-                mask &= mito_mask
-            num_cells = mask.sum()
-            if num_cells == 0:
-                error_message = (
-                    f'no cells pass QC after filtering to cells with '
-                    f'≤{100 * max_mito_fraction}% mitochondrial counts')
-                raise ValueError(error_message)
-            if verbose:
-                print(f'{num_cells:,} '
-                      f'{"cell passes" if num_cells == 1 else "cells pass"} '
-                      f'QC after filtering to cells with '
-                      f'≤{100 * max_mito_fraction}% mitochondrial counts.')
-
-        # Filter to cells with ≥ `min_genes` genes detected, if specified
-        if min_genes is not None:
-            if verbose:
-                print(f'Filtering to cells with ≥{min_genes:,} '
-                      f'{plural("gene", min_genes)} detected (with non-zero '
-                      f'count)...')
-            gene_mask = pl.Series(getnnz_at_least_threshold(
-                X, threshold=min_genes, axis=1, num_threads=num_threads))
-            if mask is None:
-                mask = gene_mask
-            else:
-                mask &= gene_mask
-            num_cells = mask.sum()
-            if num_cells == 0:
-                error_message = (
-                    f'no cells pass QC after filtering to cells with '
-                    f'≥{min_genes:,} {plural("gene", min_genes)} detected')
-                raise ValueError(error_message)
-            if verbose:
-                print(f'{num_cells:,} '
-                      f'{"cell passes" if num_cells == 1 else "cells pass"} '
-                      f'QC after filtering to cells with ≥{min_genes:,} '
-                      f'{plural("gene", min_genes)} detected.')
-
-        # Filter to cells with ≥ `min_counts` total counts across all genes, if
-        # specified
-        if min_counts is not None:
-            if verbose:
-                print(f'Filtering to cells with ≥{min_counts:,} '
-                      f'{plural("count", min_counts)} total counts across all '
-                      f'genes...')
-            count_mask = pl.Series(get_count_at_least_threshold(
-                X, threshold=min_counts, axis=1, num_threads=num_threads))
-            if mask is None:
-                mask = count_mask
-            else:
-                mask &= count_mask
-            num_cells = mask.sum()
-            if num_cells == 0:
-                error_message = (
-                    f'no cells pass QC after filtering to cells with '
-                    f'≥{min_counts:,} {plural("count", min_counts)} total '
-                    f'counts across all genes')
-                raise ValueError(error_message)
-            if verbose:
-                print(f'{num_cells:,} '
-                      f'{"cell passes" if num_cells == 1 else "cells pass"} '
-                      f'QC after filtering to cells with ≥{min_counts:,} '
-                      f'{plural("count", min_counts)} total counts across all '
-                      f'genes.')
-
-        # Filter to cells with non-zero MALAT1 expression, if
-        # `nonzero_MALAT1=True`
-        if nonzero_MALAT1:
-            if verbose:
-                print(f'Filtering to cells with non-zero MALAT1 expression...')
-            MALAT1_index = self._var\
-                .select(pl.arg_where(pl.col(self.var_names.name)
-                                     .cast(pl.String)
-                                     .is_in(('MALAT1', 'Malat1'))))
-            if len(MALAT1_index) == 0:
-                error_message = (
-                    f"neither 'MALAT1' nor 'Malat1' was found in var_names; "
-                    f"this may happen if your var_names are Ensembl IDs "
-                    f"(ENSG) rather than gene symbols (in which case you "
-                    f"should set the gene symbols as the var_names with "
-                    f"set_var_names()). Alternatively, set "
-                    f"nonzero_MALAT1=False to disable filtering on MALAT1 "
-                    f"expression.")
-                raise ValueError(error_message)
-            if len(MALAT1_index) == 2:
-                error_message = (
-                    "both 'MALAT1' and 'Malat1' were found in var_names; if "
-                    "this is intentional, rename one of them before running "
-                    "qc(), or set nonzero_MALAT1=False to disable filtering "
-                    "on MALAT1 expression")
-                raise ValueError(error_message)
-            MALAT1_index = MALAT1_index.item()
-            if isinstance(X, csr_array):
-                MALAT1_mask = np.empty(X.shape[0], dtype=bool)
-                if X._has_sorted_indices:
-                    # Known sorted: binary search (works for sorted indices,
-                    # whether canonical or not)
-                    malat1_mask_csr(indices=X.indices, indptr=X.indptr,
-                                    MALAT1_index=MALAT1_index,
-                                    MALAT1_mask=MALAT1_mask,
-                                    num_threads=num_threads)
-                elif X._has_sorted_indices is False:
-                    # Known unsorted: linear scan with short-circuiting
-                    if verbose:
-                        print('Warning: X does not have sorted indices, so '
-                              'some operations may be slower. You may want to '
-                              'sort indices with `sc.X.sort_indices()` (an '
-                              'in-place operation) as the first step after '
-                              'loading, though be aware that this may take a '
-                              'while.')
-                    malat1_mask_csr_scan(indices=X.indices, indptr=X.indptr,
-                                         MALAT1_index=MALAT1_index,
-                                         MALAT1_mask=MALAT1_mask,
-                                         num_threads=num_threads)
-                else:
-                    # Unknown sortedness: linear scan without short-circuiting
-                    # checking canonicalness/sortedness along the way
-                    has_canonical_format, has_sorted_indices = \
-                        malat1_mask_csr_check(
-                            indices=X.indices, indptr=X.indptr,
-                            MALAT1_index=MALAT1_index, MALAT1_mask=MALAT1_mask,
-                            num_threads=num_threads)
-                    X._has_canonical_format = has_canonical_format
-                    X._has_sorted_indices = has_sorted_indices
-                    if verbose and not has_sorted_indices:
-                        print('Warning: X does not have sorted indices, so '
-                              'some operations may be slower. You may want '
-                              'to sort indices with `sc.X.sort_indices()` '
-                              '(an in-place operation) as the first step '
-                              'after loading, though be aware that this may '
-                              'take a while.')
-            else:
-                start = X.indptr[MALAT1_index]
-                end = X.indptr[MALAT1_index + 1]
-                MALAT1_mask = np.zeros(X.shape[0], dtype=bool)
-                MALAT1_mask[X.indices[start:end]] = True
-            MALAT1_mask = pl.Series(MALAT1_mask)
-            if mask is None:
-                mask = MALAT1_mask
-            else:
-                mask &= MALAT1_mask
-            num_cells = mask.sum()
-            if num_cells == 0:
-                error_message = (
-                    'no cells pass QC after filtering to cells with non-zero '
-                    'MALAT1 expression')
-                raise ValueError(error_message)
-            if verbose:
-                print(
-                    f'{num_cells:,} '
-                    f'{"cell passes" if num_cells == 1 else "cells pass"} QC '
-                    f'after filtering to cells with non-zero MALAT1 '
-                    f'expression.')
-
-        # Check for duplicate entries in `X` (free when `nonzero_MALAT1=True`
-        # on CSR, since `malat1_mask_csr_check()` already computed both flags)
+        # Check for duplicate entries in `X` (free when any matrix QC filter
+        # ran, since `qc_csr()` / `qc_csc()` already computed both flags)
         if not X.has_canonical_format and X.has_sorted_indices:
             error_message = (
                 'X contains duplicate entries; sum them with '
@@ -11814,13 +11847,9 @@ class SingleCell:
 
         # Check that `var_names` are unique for every dataset
         for dataset in datasets:
-            num_unique = dataset.var_names.n_unique()
-            if num_unique < len(dataset._var):
-                error_message = (
-                    f'var_names contains {len(dataset._var) - num_unique:,} '
-                    f'duplicates{suffix}; deduplicate with '
-                    f'make_var_names_unique()')
-                raise ValueError(error_message)
+            check_unique_names(
+                dataset.var_names, 'var_names', num_threads,
+                suffix=f'{suffix}; deduplicate with make_var_names_unique()')
 
         # Get `QC_column` and `batch_column` from every dataset, if not `None`
         QC_columns = SingleCell._get_QC_columns(datasets, QC_column)
