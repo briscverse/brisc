@@ -7,7 +7,6 @@ import shutil
 from collections.abc import Iterable
 from itertools import islice
 from pathlib import Path
-from scipy.special import stdtrit
 from textwrap import fill
 from typing import Any, Callable, ItemsView, KeysView, Literal, Mapping, \
     NoReturn, Sequence, ValuesView
@@ -21,7 +20,7 @@ from .utils import array_equal, bonferroni, cast_to_Enum, check_bounds, \
     to_tuple_checked, unsigned_view, FLOAT_DTYPES, INTEGER_DTYPES, \
     NUMERIC_DTYPES, X_DTYPES
 from .validated_dict import Obs, Var, X_
-import_cython({'cyutils': 'has_all_zero_columns',
+import_cython({'cyutils': ('has_all_zero_columns', 'stdtrit'),
                'norm_factors': 'calc_norm_factors',
                'rblas': 'patch_r_dnrm2'})
 
@@ -6259,8 +6258,11 @@ class Pseudobulk:
             SE = to_py(f'{prefix}.eBayes.result$s2.post').sqrt() * \
                  to_py(f'{prefix}.eBayes.result$stdev.unscaled['
                           f',{prefix}.coef, drop=FALSE]', index=False)
-            margin_error = \
-                SE * stdtrit(to_py(f'{prefix}.eBayes.result$df.total'), 0.975)
+            df_total = np.ascontiguousarray(
+                to_py(f'{prefix}.eBayes.result$df.total'), dtype=np.float64)
+            t_critical = np.empty(len(df_total), dtype=np.float64)
+            stdtrit(df_total, 0.975, t_critical)
+            margin_error = SE * t_critical
             LCI = logFC - margin_error
             UCI = logFC + margin_error
             AveExpr = to_py(f'{prefix}.eBayes.result$Amean', index=False)

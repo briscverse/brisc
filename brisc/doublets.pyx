@@ -2,8 +2,9 @@
 
 from cython.parallel cimport parallel, prange, threadid
 from libc.float cimport FLT_MAX
-from .cyutils cimport abs, exp, get_thread_offset, log, log1p, max_heap_pop, \
-    max_heap_replace_top, nth_element, rand, randint, sort, sqrt, srand
+from .cyutils cimport abs, betacf, exp, get_thread_offset, log, log1p, \
+    max_heap_pop, max_heap_replace_top, nth_element, rand, randint, sort, \
+    sqrt, srand
 from .types cimport signed_integer, signed_integer2, unsigned_numeric
 
 
@@ -105,48 +106,6 @@ cdef inline double gammaln(double x) noexcept nogil:
         q = (x - 0.5) * log(x) - x + log_sqrt_2_pi
         p = 1.0 / (x * x)
         return q + polevl(p, &gamma_A[0], 5) / x
-
-
-cdef inline double betacf(const double a,
-                          const double b,
-                          const double x) noexcept nogil:
-    # Modified Lentz's method for the continued fraction of the regularized
-    # incomplete beta function I_x(a, b) (DLMF 8.17.22). Caller guarantees
-    # 0 < x < 1 and x < (a + 1) / (a + b + 2).
-    cdef double qab = a + b, qap = a + 1.0, qam = a - 1.0
-    cdef double c = 1.0, d = 1.0 - qab * x / qap, h, aa, delta, m2
-    cdef int m
-
-    if abs(d) < 1e-30:
-        d = 1e-30
-    d = 1.0 / d
-    h = d
-    for m in range(1, 100_000):
-        m2 = 2.0 * m
-        # Even step
-        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
-        d = 1.0 + aa * d
-        if abs(d) < 1e-30:
-            d = 1e-30
-        c = 1.0 + aa / c
-        if abs(c) < 1e-30:
-            c = 1e-30
-        d = 1.0 / d
-        h *= d * c
-        # Odd step
-        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
-        d = 1.0 + aa * d
-        if abs(d) < 1e-30:
-            d = 1e-30
-        c = 1.0 + aa / c
-        if abs(c) < 1e-30:
-            c = 1e-30
-        d = 1.0 / d
-        delta = d * c
-        h *= delta
-        if abs(delta - 1.0) < 1e-7:
-            break
-    return h
 
 
 cdef inline double erfcx_fast(const double x) noexcept nogil:

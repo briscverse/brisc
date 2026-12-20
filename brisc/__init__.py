@@ -2,11 +2,10 @@ import os
 import signal
 import sys
 import threading
-from importlib.metadata import version, PackageNotFoundError
 
 try:
-    __version__ = version('brisc')
-except PackageNotFoundError:
+    from ._version import __version__
+except ImportError:
     __version__ = '0.0.0+unknown'
 
 # Disable HDF5 file locking, which can cause issues when loading
@@ -40,10 +39,6 @@ try:
     import h5py
     import numpy as np
     import polars as pl
-    import pyarrow as pa
-    from scipy import sparse
-    from scipy.sparse._compressed import _cs_matrix
-    from scipy.special import stdtrit
 finally:
     if main_thread:
         signal.signal(signal.SIGINT, original_sigint_handler)

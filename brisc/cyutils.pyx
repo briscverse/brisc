@@ -7,11 +7,13 @@ np.import_array()
 from cpython.buffer cimport PyBuffer_FillInfo
 from cpython.exc cimport PyErr_CheckSignals
 from cython.parallel cimport parallel, prange, threadid
+from libc.math cimport M_PI
 from libc.signal cimport SIGINT, SIG_IGN, raise_, sig_atomic_t
 from libc.string cimport memcpy, memset
 from libcpp cimport bool
-from .cyutils cimport atomic_or, get_thread_offset, hypergeometric, mix, \
-    nearbyint, randint, sort
+from .cyutils cimport abs, atomic_or, betacf, cos, erfc, exp, \
+    get_thread_offset, hypergeometric, lgamma, log, log1p, mix, nearbyint, \
+    randint, sin, sort, sqrt
 from .numa cimport numa_allocate, numa_free, numa_vector, uninitialized_vector
 from .types cimport bit_width, castable, count_type, floating, \
     signed_integer, signed_integer2, unsigned_, unsigned_char_, \
@@ -28,6 +30,32 @@ cdef extern from "Python.h" nogil:
     PyOS_sighandler_t PyOS_getsig(int)
     PyOS_sighandler_t PyOS_setsig(int, PyOS_sighandler_t)
     unsigned long PyThread_get_thread_ident()
+
+
+ctypedef void (*sgemm_lp64_t)(
+    const char*, const char*, const int*, const int*, const int*,
+    const float*, const float*, const int*, const float*, const int*,
+    const float*, float*, const int*, size_t, size_t) noexcept nogil
+ctypedef void (*sgemm_ilp64_t)(
+    const char*, const char*, const long long*, const long long*,
+    const long long*, const float*, const float*, const long long*,
+    const float*, const long long*, const float*, float*,
+    const long long*, size_t, size_t) noexcept nogil
+ctypedef void (*dsyevd_lp64_t)(
+    const char*, const char*, const int*, double*, const int*, double*,
+    double*, const int*, int*, const int*, int*, size_t, size_t) \
+    noexcept nogil
+ctypedef void (*dsyevd_ilp64_t)(
+    const char*, const char*, const long long*, double*,
+    const long long*, double*, double*, const long long*, long long*,
+    const long long*, long long*, size_t, size_t) noexcept nogil
+
+
+# BLAS/LAPACK function pointers resolved from NumPy's loaded libraries
+cdef void* sgemm_ptr = NULL
+cdef bint sgemm_ilp64 = False
+cdef void* dsyevd_ptr = NULL
+cdef bint dsyevd_ilp64 = False
 
 
 # State for `SigintChecker`, shared by all instances
@@ -935,6 +963,36 @@ def csr_vstack_subset_cols_indptr(list arrays,
     parallel_cumsum(indptr, num_threads)
 
 
+cdef int dsyevd(const char jobz,
+                const char uplo,
+                const int n,
+                double* a,
+                const int lda,
+                double* w,
+                double* work,
+                const int lwork,
+                long long* iwork,
+                const int liwork) noexcept nogil:
+    cdef int info = 0
+    cdef long long n64, lda64, lwork64, liwork64, info64 = 0
+
+    if dsyevd_ilp64:
+        n64 = n
+        lda64 = lda
+        lwork64 = lwork
+        liwork64 = liwork
+        (<dsyevd_ilp64_t> dsyevd_ptr)(
+            &jobz, &uplo, &n64, a, &lda64, w, work, &lwork64, iwork,
+            &liwork64, &info64, 1, 1)
+        return <int> info64
+    (<dsyevd_lp64_t> dsyevd_ptr)(
+        &jobz, &uplo, &n, a, &lda, w, work, &lwork, <int*> iwork, &liwork,
+        &info, 1, 1)
+    if liwork == -1:
+        iwork[0] = (<int*> iwork)[0]
+    return info
+
+
 def get_count_at_least_threshold_csr(const unsigned_numeric[::1] data,
                                      const signed_integer[::1] indptr,
                                      const unsigned threshold,
@@ -1118,6 +1176,17 @@ def has_duplicates(const unsigned long long[::1] values,
                         atomic_or(has_duplicate, True)
                         break
     return has_duplicate
+
+
+def init_blas(const unsigned long long sgemm_address,
+              const bint sgemm_is_ilp64,
+              const unsigned long long dsyevd_address,
+              const bint dsyevd_is_ilp64):
+    global sgemm_ptr, sgemm_ilp64, dsyevd_ptr, dsyevd_ilp64
+    sgemm_ptr = <void*> sgemm_address
+    sgemm_ilp64 = sgemm_is_ilp64
+    dsyevd_ptr = <void*> dsyevd_address
+    dsyevd_ilp64 = dsyevd_is_ilp64
 
 
 cdef class NumaBuffer:
@@ -1397,6 +1466,37 @@ cdef inline void scatter_subset_row(const signed_integer* src_indices,
                 dest = dest + 1
 
 
+cdef void sgemm(const char transa,
+                const char transb,
+                const int m,
+                const int n,
+                const int k,
+                const float alpha,
+                const float* a,
+                const int lda,
+                const float* b,
+                const int ldb,
+                const float beta,
+                float* c,
+                const int ldc) noexcept nogil:
+    cdef long long m64, n64, k64, lda64, ldb64, ldc64
+
+    if sgemm_ilp64:
+        m64 = m
+        n64 = n
+        k64 = k
+        lda64 = lda
+        ldb64 = ldb
+        ldc64 = ldc
+        (<sgemm_ilp64_t> sgemm_ptr)(
+            &transa, &transb, &m64, &n64, &k64, &alpha, a, &lda64, b, &ldb64,
+            &beta, c, &ldc64, 1, 1)
+        return
+    (<sgemm_lp64_t> sgemm_ptr)(
+        &transa, &transb, &m, &n, &k, &alpha, a, &lda, b, &ldb, &beta, c,
+        &ldc, 1, 1)
+
+
 def split_by_group(const unsigned[::1] group_ids,
                    const unsigned num_groups,
                    list outputs,
@@ -1475,6 +1575,115 @@ def split_by_group(const unsigned[::1] group_ids,
                         index_output_pointers[group][dest_row] = i
                         if local_indices is not None:
                             local_indices[i] = dest_row
+
+
+def stdtrit(const double[::1] df,
+            const double p,
+            double[::1] output):
+    # Inverse CDF of Student's t distribution at probability `p` (caller
+    # guarantees `0 < p < 1`, `p != 0.5`).
+    cdef unsigned long long i, bits = 0, n = df.shape[0]
+    cdef int iteration
+    cdef double r, z, err, u, z2, g1, g2, g3, g4, d, inv_d, t, a, log_beta, \
+        x, lo, hi, log_bt, betainc, f, fp, step, ratio, denom, x_new, \
+        sign = -1 if p < 0.5 else 1, q = p if p < 0.5 else 1 - p, y = 2 * q, \
+        sqrt_2_pi = 2.5066282746310005, inv_sqrt_2 = 0.70710678118654752, \
+        lgamma_half = 0.5723649429247001
+
+    # Standard normal upper quantile `z = -ndtri(q)` via Acklam's rational
+    # approximation (~1e-9) plus one Halley refinement step (~1e-16)
+    if q < 0.02425:
+        r = sqrt(-2 * log(q))
+        z = -(((((-7.784894002430293e-03 * r - 3.223964580411365e-01) * r -
+                 2.400758277161838) * r - 2.549732539343734) * r +
+               4.374664141464968) * r + 2.938163982698783) / \
+            ((((7.784695709041462e-03 * r + 3.224671290700398e-01) * r +
+               2.445134137142996) * r + 3.754408661907416) * r + 1)
+    else:
+        r = (q - 0.5) * (q - 0.5)
+        z = -(((((-3.969683028665376e+01 * r + 2.209460984245205e+02) * r -
+                 2.759285104469687e+02) * r + 1.383577518672690e+02) * r -
+               3.066479806614716e+01) * r + 2.506628277459239) * (q - 0.5) / \
+            (((((-5.447609879822406e+01 * r + 1.615858368580409e+02) * r -
+                 1.556989798598866e+02) * r + 6.680131188771972e+01) * r -
+               1.328068155288572e+01) * r + 1)
+    err = 0.5 * erfc(z * inv_sqrt_2) - q
+    u = err * sqrt_2_pi * exp(0.5 * z * z)
+    z += u / (1 - 0.5 * z * u)
+
+    # Cornish-Fisher expansion coefficients (depend only on `z`)
+    z2 = z * z
+    g1 = (z2 + 1) * z / 4
+    g2 = ((5 * z2 + 16) * z2 + 3) * z / 96
+    g3 = (((3 * z2 + 19) * z2 + 17) * z2 - 15) * z / 384
+    g4 = ((((79 * z2 + 776) * z2 + 1482) * z2 - 1920) * z2 - 945) * z / 92160
+
+    for i in range(n):
+        d = df[i]
+        # Bitwise Inf/NaN check (safe under -Ofast / -ffinite-math-only);
+        # limma's `eBayes()` can set `df.total` to Inf (or NaN for degenerate
+        # genes)
+        memcpy(&bits, &d, sizeof(double))
+        if (bits & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL:
+            output[i] = d if (bits & 0x000fffffffffffffULL) != 0 else sign * z
+            continue
+        if d == 1:
+            output[i] = sign * cos(M_PI * q) / sin(M_PI * q)
+            continue
+        if d == 2:
+            output[i] = sign * (1 - 2 * q) / sqrt(2 * q * (1 - q))
+            continue
+
+        inv_d = 1 / d
+        t = z + inv_d * (g1 + inv_d * (g2 + inv_d * (g3 + inv_d * g4)))
+        if d >= 1e5 and z < 10:
+            output[i] = sign * t
+            continue
+
+        # Solve I_x(d / 2, 1 / 2) = 2 * q for x = d / (d + t^2) in (0, 1)
+        # using bracketed Halley iteration
+        a = 0.5 * d
+        log_beta = lgamma(a) + lgamma_half - lgamma(a + 0.5)
+        if d > 2 and t > 0:
+            x = d / (d + t * t)
+        else:
+            x = (log(y * a) + log_beta) / a
+            if x < -690:
+                output[i] = sign * sqrt(d) * exp(-0.5 * x)
+                continue
+            x = exp(x)
+        x = min(max(x, 1e-300), 1 - 1e-15)
+
+        lo = 0
+        hi = 1
+        for iteration in range(64):
+            log_bt = a * log(x) + 0.5 * log1p(-x) - log_beta
+            if x < (a + 1) / (a + 2.5):
+                betainc = exp(log_bt) * betacf(a, 0.5, x) / a
+            else:
+                betainc = 1 - 2 * exp(log_bt) * betacf(0.5, a, 1 - x)
+            f = betainc - y
+            if f < 0:
+                lo = x
+            else:
+                hi = x
+            if abs(f) <= 1e-15 * y or hi - lo <= 1e-15 * x:
+                break
+            fp = exp((a - 1) * log(x) - 0.5 * log1p(-x) - log_beta)
+            step = f / fp
+            ratio = (a - 1) / x + 0.5 / (1 - x)
+            denom = 1 - 0.5 * step * ratio
+            if denom > 0:
+                step /= denom
+            x_new = x - step
+            if not (lo < x_new < hi):
+                x_new = 0.5 * (lo + hi)
+            if abs(x_new - x) <= 1e-15 * x:
+                x = x_new
+                break
+            x = x_new
+
+        output[i] = sign * sqrt(d * (1 - x) / x)
 
 
 def subsample_grouped(const unsigned_code[::1] group_ids,

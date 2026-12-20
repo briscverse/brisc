@@ -1,5 +1,6 @@
 # Python and build artifacts
 brisc/__pycache__/
+brisc/_version.py
 build/
 dist/
 *.egg-info/

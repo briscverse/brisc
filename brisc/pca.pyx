@@ -3,8 +3,7 @@
 from cython.parallel cimport parallel, prange, threadid
 from libc.string cimport memcpy
 from libcpp.vector cimport vector
-from scipy.linalg.cython_lapack cimport dsyevd
-from .cyutils cimport THREAD_STRIDE, SigintChecker, barrier, \
+from .cyutils cimport THREAD_STRIDE, SigintChecker, barrier, dsyevd, \
     get_thread_offset, get_thread_offsets, lower_bound, noinline_void, \
     random_normal, sqrt, srand
 from .cyutils import parallel_cumsum
@@ -450,7 +449,7 @@ cdef inline int eigh(double[::1, :] matrix,
                      double[::1] eigenvalues,
                      double[::1] work,
                      const int lwork,
-                     int[::1] integer_work,
+                     long long[::1] integer_work,
                      const int liwork) noexcept nogil:
     # Get the eigenvalues (in ascending order) and eigenvectors of the
     # symmetric matrix `matrix[:dimension, :dimension]`, from its upper
@@ -459,12 +458,10 @@ cdef inline int eigh(double[::1, :] matrix,
     # instead. Return LAPACK's error code.
 
     cdef char jobz = b'V', uplo = b'U'
-    cdef int info, lda = matrix.shape[0]
+    cdef int lda = matrix.shape[0]
 
-    dsyevd(&jobz, &uplo, <int*> &dimension, &matrix[0, 0], &lda,
-           &eigenvalues[0], &work[0], <int*> &lwork, &integer_work[0],
-           <int*> &liwork, &info)
-    return info
+    return dsyevd(jobz, uplo, dimension, &matrix[0, 0], lda,
+                  &eigenvalues[0], &work[0], lwork, &integer_work[0], liwork)
 
 
 cdef void count_subset(const signed_integer[::1] indices,
@@ -820,7 +817,7 @@ cdef bint run_pca(float[::1] data,
         scaled_vectors_buffer, offsets_buffer, projection_buffer, \
         projection_offsets_buffer, work_buffer
     cdef uninitialized_vector[Bounds] bounds
-    cdef uninitialized_vector[int] integer_work_buffer
+    cdef uninitialized_vector[long long] integer_work_buffer
     cdef vector[unsigned_long_long_] barrier_flags
     cdef vector[Status] status
     cdef double[:, ::1] block_sums, block_y_sums, projection
@@ -828,7 +825,7 @@ cdef bint run_pca(float[::1] data,
         scaled_vectors, offsets, projection_offsets, work
     cdef double[::1, :] basis, images, spare, rayleigh, eigenvectors, \
         new_block, coefficients, residual_gram
-    cdef int[::1] integer_work
+    cdef long long[::1] integer_work
     cdef SigintChecker checker
 
     # Allocate per-block partial sums, large enough for the gene sums and
@@ -900,14 +897,14 @@ cdef bint run_pca(float[::1] data,
     work_buffer.resize(1)
     work = <double[:1]> work_buffer.data()
     integer_work_buffer.resize(1)
-    integer_work = <int[:1]> integer_work_buffer.data()
+    integer_work = <long long[:1]> integer_work_buffer.data()
     eigh(eigenvectors, subspace_size, eigenvalues, work, -1, integer_work, -1)
     lwork = <int> work[0]
-    liwork = integer_work[0]
+    liwork = <int> integer_work[0]
     work_buffer.resize(lwork)
     work = <double[:lwork]> work_buffer.data()
     integer_work_buffer.resize(liwork)
-    integer_work = <int[:liwork]> integer_work_buffer.data()
+    integer_work = <long long[:liwork]> integer_work_buffer.data()
 
     # Run stats, clipping, Krylov iterations and projection in a single
     # parallel region, with serial steps done by thread 0 between barriers:

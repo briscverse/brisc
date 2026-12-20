@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=64", "setuptools-scm>=8", "wheel", "Cython>=3.2.6", "numpy>=1.17.0", "scipy>=0.16.0"]
+requires = ["setuptools>=64", "setuptools-scm>=8", "wheel", "Cython>=3.2.6", "numpy>=1.17.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -21,7 +21,10 @@ dependencies = [
     "polars>=1.43.0",
     "pyarrow>=0.17.0",
     "ryp",
-    "scipy>=0.16.0",
+    # SciPy >= 1.16.0 defines `_spbase` via `SparseABC(abc.ABC)`, which matches
+    # the object layout needed for deferred `__bases__` subclassing in
+    # `brisc/sparse.py` (older SciPy falls back to zero-copy delegation)
+    "scipy>=1.16.0",
 ]
 
 [project.optional-dependencies]
@@ -40,6 +43,7 @@ include = ["brisc", "brisc.*"]
 "*" = ["*.cpp", "*.c"]
 
 [tool.setuptools_scm]
+version_file = "brisc/_version.py"
 
 [tool.cibuildwheel]
 # A single cp311-abi3 wheel per platform covers Python 3.11+ (see setup.py)

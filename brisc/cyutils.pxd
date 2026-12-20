@@ -1,7 +1,6 @@
 from libc.limits cimport UINT_MAX
 from libc.math cimport M_PI
 from libcpp.vector cimport vector
-from scipy.linalg.cython_blas cimport sgemm as sgemm_, sgemv as sgemv_
 from .types cimport signed_integer, unsigned_long_long_
 
 
@@ -22,6 +21,7 @@ cdef extern from "<cmath>" namespace "std" nogil:
     double ceil(double x) noexcept
     float cos(float x) noexcept
     double cos(double x) noexcept
+    double erfc(double x) noexcept
     float exp(float x) noexcept
     double exp(double x) noexcept
     float exp2(float x) noexcept
@@ -171,6 +171,60 @@ cdef inline void barrier(vector[unsigned_long_long_]& flags,
         MEMORY_FENCE()
         round_offset += num_threads
         distance <<= 1
+
+
+cdef inline double betacf(const double a,
+                          const double b,
+                          const double x) noexcept nogil:
+    # Modified Lentz's method for the continued fraction of the regularized
+    # incomplete beta function I_x(a, b) (DLMF 8.17.22). Caller guarantees
+    # 0 < x < 1 and x < (a + 1) / (a + b + 2).
+    cdef double h, aa, delta, m2, qab = a + b, qap = a + 1, qam = a - 1, \
+        c = 1, d = 1 - qab * x / qap
+    cdef int m
+
+    if abs(d) < 1e-30:
+        d = 1e-30
+    d = 1 / d
+    h = d
+    for m in range(1, 100_000):
+        m2 = 2 * m
+        # Even step
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1 + aa * d
+        if abs(d) < 1e-30:
+            d = 1e-30
+        c = 1 + aa / c
+        if abs(c) < 1e-30:
+            c = 1e-30
+        d = 1 / d
+        h *= d * c
+        # Odd step
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1 + aa * d
+        if abs(d) < 1e-30:
+            d = 1e-30
+        c = 1 + aa / c
+        if abs(c) < 1e-30:
+            c = 1e-30
+        d = 1 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1) < 1e-15:
+            break
+    return h
+
+
+cdef int dsyevd(const char jobz,
+                const char uplo,
+                const int n,
+                double* a,
+                const int lda,
+                double* w,
+                double* work,
+                const int lwork,
+                long long* iwork,
+                const int liwork) noexcept nogil
 
 
 cdef inline (unsigned, unsigned) get_thread_offset(
@@ -505,38 +559,19 @@ cdef inline float random_uniform(unsigned long long* state) noexcept nogil:
     return <float> rand(state) / UINT_MAX
 
 
-cdef inline void sgemm(const char transa,
-                       const char transb,
-                       const int m,
-                       const int n,
-                       const int k,
-                       const float alpha,
-                       const float* a,
-                       const int lda,
-                       const float* b,
-                       const int ldb,
-                       const float beta,
-                       float* c,
-                       const int ldc) noexcept nogil:
-    sgemm_(<char*> &transa, <char*> &transb, <int*> &m, <int*> &n, <int*> &k,
-           <float*> &alpha, <float*> a, <int*> &lda, <float*> b, <int*> &ldb,
-           <float*> &beta, c, <int*> &ldc)
-
-
-cdef inline void sgemv(const char trans,
-                       const int m,
-                       const int n,
-                       const float alpha,
-                       const float* a,
-                       const int lda,
-                       const float* x,
-                       const int incx,
-                       const float beta,
-                       float* y,
-                       const int incy) noexcept nogil:
-    sgemv_(<char*> &trans, <int*> &m, <int*> &n, <float*> &alpha, <float*> a,
-           <int*> &lda, <float*> x, <int*> &incx, <float*> &beta, y,
-           <int*> &incy)
+cdef void sgemm(const char transa,
+                const char transb,
+                const int m,
+                const int n,
+                const int k,
+                const float alpha,
+                const float* a,
+                const int lda,
+                const float* b,
+                const int ldb,
+                const float beta,
+                float* c,
+                const int ldc) noexcept nogil
 
 
 cdef inline unsigned long long srand(const unsigned long long seed) \

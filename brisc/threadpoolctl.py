@@ -236,6 +236,7 @@ class _LibraryFinder:
 
     def __init__(self):
         self.lib_controllers = []
+        self.filepaths = []
         if sys.platform == 'linux':
             # Not `ctypes.util.dllist()` or `dl_iterate_phdr()`: importing
             # `ctypes.util` on CPython 3.14 isn't fork-safe with some libffi
@@ -468,6 +469,7 @@ class _LibraryFinder:
         # Resolve symlinks, and lowercase the filename since Windows' OpenMP
         # DLL may be named vcomp, VCOMP, Vcomp, etc.
         filepath = os.path.realpath(filepath)
+        self.filepaths.append(filepath)
         filename = os.path.basename(filepath).lower()
         for controller_class in _LIBRARY_TYPES:
             prefix = next((prefix for prefix in
@@ -564,42 +566,122 @@ def _bundling_package(filepath):
     return None
 
 
+def _lookup_fortran_symbol(dynlib, name):
+    """
+    Look up a Fortran BLAS/LAPACK symbol in `dynlib`, returning
+    `(address, is_ilp64)` or `None` if not found. Tries LP64 (32-bit int)
+    before ILP64 (64-bit int) so libraries exporting both (like MKL) use LP64,
+    while ILP64-only libraries (like pip NumPy's `scipy_openblas64_`) use
+    ILP64.
+    """
+    for symbol in (f'{name}_', f'scipy_{name}_', name, name.upper(),
+                   f'{name.upper()}_'):
+        function = getattr(dynlib, symbol, None)
+        if function is not None:
+            return ctypes.cast(function, ctypes.c_void_p).value, False
+    for symbol in (f'scipy_{name}_64_', f'scipy_{name}64_', f'{name}_64_',
+                   f'{name}64_', f'{name}_64', f'{name.upper()}_64'):
+        function = getattr(dynlib, symbol, None)
+        if function is not None:
+            return ctypes.cast(function, ctypes.c_void_p).value, True
+    return None
+
+
 @cache
+def _resolve_blas_and_lapack():
+    """
+    Locate NumPy's loaded BLAS/LAPACK shared libraries and resolve the C
+    function pointers for `sgemm` and `dsyevd`.
+
+    Returns `(blas_name, sgemm_addr, sgemm_ilp64, dsyevd_addr, dsyevd_ilp64)`.
+    """
+    # Ensure NumPy's BLAS and LAPACK libraries are loaded
+    import numpy.linalg._umath_linalg
+    finder = _LibraryFinder()
+    blas = [library for library in finder.lib_controllers
+            if library.user_api == 'blas']
+    unbundled = [library for library in blas
+                 if _bundling_package(library.filepath) is None]
+    # Prefer NumPy's bundled BLAS (e.g. pip NumPy's OpenBLAS), then unbundled
+    # (conda/system MKL, OpenBLAS, BLIS, FlexiBLAS) over macOS Accelerate,
+    # then Accelerate, then any other loaded BLAS
+    groups = (
+        [library for library in blas
+         if _bundling_package(library.filepath) == 'numpy'],
+        [library for library in unbundled
+         if library.name != 'accelerate'],
+        [library for library in unbundled
+         if library.name == 'accelerate'],
+        blas)
+
+    blas_name = None
+    sgemm_library = None
+    sgemm_result = None
+    for candidates in groups:
+        for library in candidates:
+            result = _lookup_fortran_symbol(library.dynlib, 'sgemm')
+            if result is not None:
+                blas_name = library.name
+                sgemm_library = library
+                sgemm_result = result
+                break
+        if sgemm_result is not None:
+            break
+
+    dsyevd_result = None
+    if sgemm_library is not None:
+        dsyevd_result = _lookup_fortran_symbol(sgemm_library.dynlib, 'dsyevd')
+
+    # Search remaining loaded BLAS/LAPACK libraries (needed e.g. for conda
+    # BLIS where LAPACK is in a separate `liblapack`, or macOS Accelerate
+    # where `libLAPACK.dylib` is separate from `libBLAS.dylib`, or reference
+    # `libblas` / `liblapack`)
+    if sgemm_result is None or dsyevd_result is None:
+        fallback_prefixes = (
+            'liblapack', 'lapack', 'libblas', 'blas', 'libmkl', 'mkl_rt',
+            'libopenblas', 'libscipy_openblas', 'openblas', 'libflexiblas',
+            'accelerate', 'veclib')
+        for filepath in dict.fromkeys(finder.filepaths):
+            if not os.path.basename(filepath).lower().startswith(
+                    fallback_prefixes):
+                continue
+            try:
+                dynlib = ctypes.CDLL(filepath, mode=_RTLD_NOLOAD)
+            except OSError:
+                continue
+            if sgemm_result is None:
+                sgemm_result = _lookup_fortran_symbol(dynlib, 'sgemm')
+            if dsyevd_result is None:
+                dsyevd_result = _lookup_fortran_symbol(dynlib, 'dsyevd')
+            if sgemm_result is not None and dsyevd_result is not None:
+                break
+
+    if (sgemm_result is None or dsyevd_result is None) and \
+            sys.platform != 'win32':
+        process_lib = ctypes.CDLL(None, mode=_RTLD_NOLOAD)
+        if sgemm_result is None:
+            sgemm_result = _lookup_fortran_symbol(process_lib, 'sgemm')
+        if dsyevd_result is None:
+            dsyevd_result = _lookup_fortran_symbol(process_lib, 'dsyevd')
+
+    if sgemm_result is None or dsyevd_result is None:
+        missing = [name for name, res in (('sgemm', sgemm_result),
+                                          ('dsyevd', dsyevd_result))
+                   if res is None]
+        error_message = (
+            f'could not resolve {", ".join(missing)} from NumPy\'s loaded '
+            f'BLAS/LAPACK libraries')
+        raise RuntimeError(error_message)
+
+    return blas_name, sgemm_result[0], sgemm_result[1], \
+        dsyevd_result[0], dsyevd_result[1]
+
+
 def brisc_blas():
     """
     Return the BLAS library brisc calls: `'openblas'`, `'mkl'`, `'blis'`,
     `'flexiblas'` or `'accelerate'`, or `None` if it's none of these.
 
-    brisc calls BLAS via `scipy.linalg.cython_blas`, so this is SciPy's BLAS.
-    Other packages may load other BLAS libraries (e.g. pip's NumPy bundles its
-    own OpenBLAS), so pick, in order of preference:
-    1. a BLAS bundled in SciPy's own wheel (pip's SciPy bundles OpenBLAS)
-    2. a BLAS not bundled with any package (e.g. conda's or the system's),
-       other than Accelerate, which macOS system frameworks may load even
-       when SciPy doesn't use it
-    3. Accelerate
+    brisc resolves BLAS/LAPACK directly from NumPy's loaded libraries.
     """
-    # Make sure SciPy's BLAS is loaded
-    import scipy.linalg.cython_blas  # noqa: F401
-    blas = [library for library in _LibraryFinder().lib_controllers
-            if library.user_api == 'blas']
-    unbundled = [library for library in blas
-                 if _bundling_package(library.filepath) is None]
-    for candidates in (
-            [library for library in blas
-             if _bundling_package(library.filepath) == 'scipy'],
-            [library for library in unbundled
-             if library.name != 'accelerate'],
-            [library for library in unbundled
-             if library.name == 'accelerate']):
-        names = {library.name for library in candidates}
-        if len(names) == 1:
-            return names.pop()
-        if len(names) > 1:
-            error_message = (
-                'could not tell which BLAS library SciPy uses, since several '
-                'are loaded: ' + ', '.join(
-                    f'{library.name} ({library.filepath})'
-                    for library in candidates))
-            raise RuntimeError(error_message)
-    return None
+    return _resolve_blas_and_lapack()[0]

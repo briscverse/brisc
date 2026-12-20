@@ -5,7 +5,6 @@ import mmap
 import numpy as np
 import os
 import polars as pl
-import pyarrow as pa
 import re
 import shutil
 import sys
@@ -13,9 +12,11 @@ import warnings
 from collections.abc import Iterable
 from itertools import chain, islice
 from pathlib import Path
-from scipy import sparse
 from textwrap import fill
-from typing import Any, Callable, Literal, Mapping, NoReturn, Sequence
+from typing import Any, Callable, Literal, Mapping, NoReturn, Sequence, \
+    TYPE_CHECKING
+if TYPE_CHECKING:
+    from scipy import sparse
 from .pseudobulk import Pseudobulk
 from .sparse import csc_array, csr_array
 from .threadpoolctl import brisc_blas, threadpool_limits
@@ -40,7 +41,7 @@ import_cython({
     'pacmap': ('localmap', 'pacmap'),
     'umap': ('umap', 'umap_curve_fit'),
     'harmonize': ('harmony', 'normalize_rows'),
-    'hdf5': 'read_all_datasets',
+    'hdf5': ('ArrowLargeStringArray', 'read_all_datasets'),
     'hvg': ('group_cells_by_batch', 'hvg', 'rank_hvgs'),
     'kmeans': 'kmeans',
     'knn': ('knn', 'label_transfer', 'sort_clusters', 'invert_permutation'),
@@ -1478,11 +1479,14 @@ class SingleCell:
     @X.setter
     def X(self, X: sparse.csr_array | sparse.csc_array | sparse.csr_matrix |
                    sparse.csc_matrix) -> None:
+        sparse = sys.modules.get('scipy.sparse')
         if isinstance(X, (csr_array, csc_array)):
             pass
-        elif isinstance(X, (sparse.csr_array, sparse.csr_matrix)):
+        elif sparse is not None and isinstance(
+                X, (sparse.csr_array, sparse.csr_matrix)):
             X = csr_array(X)
-        elif isinstance(X, (sparse.csc_array, sparse.csc_matrix)):
+        elif sparse is not None and isinstance(
+                X, (sparse.csc_array, sparse.csc_matrix)):
             X = csc_array(X)
         elif X is None:
             error_message = (
@@ -2298,12 +2302,10 @@ class SingleCell:
             output_offsets = vlen_offsets_out[dataset_index]
             output_data = vlen_data_out[dataset_index]
             num_strings = vlen_num_strings[dataset_index]
-            total_string_bytes = output_offsets[num_strings]
             name = dataset[0]
             result[name] = pl.from_arrow(
-                pa.LargeStringArray.from_buffers(
-                    num_strings, pa.py_buffer(output_offsets),
-                    pa.py_buffer(output_data[:total_string_bytes])))
+                ArrowLargeStringArray(output_offsets, output_data,
+                                      num_strings))
 
         return result
 
@@ -5109,6 +5111,7 @@ class SingleCell:
             The converted pandas DataFrame.
         """
         import pandas as pd
+        import pyarrow as pa
         use_arrow_string = int(pd.__version__.split('.')[0]) >= 2
         type_mapping = {
             pa.int8(): pd.Int8Dtype(), pa.int16(): pd.Int16Dtype(),
@@ -5219,6 +5222,7 @@ class SingleCell:
         if self._X is None:
             X = None
         elif Version(version('anndata')) < Version('0.11.0'):
+            from scipy import sparse
             X = sparse.csr_matrix(self._X) if isinstance(self._X, csr_array) \
                 else sparse.csc_matrix(self._X)
         else:

@@ -2,11 +2,12 @@ from __future__ import annotations
 
 # Custom sparse array classes that support parallel operations
 
+import abc
+import importlib.util
 import numpy as np
 import os
 import operator
-from scipy import sparse
-from scipy.sparse._compressed import _cs_matrix
+import sys
 from typing import Any
 from .utils import bitview, CASTABLE_DTYPES, import_cython, max_threads, \
     numa_zeros, parallel_copy, process_num_threads, unsigned_view, sparse_equal
@@ -143,19 +144,282 @@ def _process_slice(sl, num):
     return i0, i1
 
 
-class cs_matrix(_cs_matrix):
+# Special methods provided by `scipy.sparse._compressed._cs_matrix` that are
+# not natively implemented here. Because Python looks up dunders on the type
+# directly (bypassing `__getattr__`), temporary stubs are installed on
+# `cs_matrix` until `scipy.sparse` is loaded and patched into `__bases__`.
+_DEFERRED_DUNDERS = (
+    '__abs__', '__add__', '__bool__', '__eq__', '__ge__', '__gt__', '__iadd__',
+    '__imul__', '__isub__', '__iter__', '__itruediv__', '__le__', '__len__',
+    '__lt__', '__matmul__', '__mul__', '__ne__', '__neg__', '__pow__',
+    '__radd__', '__rmatmul__', '__rmul__', '__round__', '__rsub__',
+    '__rtruediv__', '__setitem__', '__sub__', '__truediv__')
+
+# None (not yet loaded), 'attaching', 'attached' (`__bases__` patched), or
+# 'fallback' (older SciPy < 1.16 whose `_cs_matrix` object layout differs)
+_scipy_state = None
+_scipy_hook = None
+
+
+class _DeferredSparseMeta(abc.ABCMeta):
+    def __getattr__(cls, name):
+        if _scipy_state == 'attached' or \
+                (name.startswith('__') and name.endswith('__')):
+            error_message = \
+                f'type object {cls.__name__!r} has no attribute {name!r}'
+            raise AttributeError(error_message)
+        _attach_scipy_sparse()
+        if _scipy_state == 'attached':
+            return getattr(cls, name)
+        sparse = sys.modules['scipy.sparse']
+        target = sparse.csr_array if cls is csr_array else \
+            sparse.csc_array if cls is csc_array else \
+            sys.modules['scipy.sparse._compressed']._cs_matrix
+        return getattr(target, name)
+
+
+# Inherits from `abc.ABC` so `cs_matrix` matches the C object layout
+# (`tp_base = abc.ABC`, `basicsize = 16`) of SciPy >= 1.16's `_cs_matrix`
+# (which inherits from `scipy._lib._sparse.SparseABC(abc.ABC)`), allowing
+# in-place `__bases__` assignment when `scipy.sparse` is imported later.
+class _SparsePlaceholder(abc.ABC, metaclass=_DeferredSparseMeta):
+    pass
+
+
+class cs_matrix(_SparsePlaceholder):
+    __array_priority__ = 10.1
+    __hash__ = None
     _num_threads = max_threads()
     _has_sorted_indices = None
     _has_canonical_format = None
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        if not self.data.flags.c_contiguous:
-            self.data = np.ascontiguousarray(self.data)
-        if not self.indices.flags.c_contiguous:
-            self.indices = np.ascontiguousarray(self.indices)
-        if not self.indptr.flags.c_contiguous:
-            self.indptr = np.ascontiguousarray(self.indptr)
+    def __init__(self, arg1, shape=None, dtype=None, copy=False, *,
+                 maxprint=None):
+        self.maxprint = 50 if maxprint is None else maxprint
+
+        if isinstance(arg1, tuple) and len(arg1) == 3:
+            data, indices, indptr = arg1
+            data = np.array(data, dtype=dtype) if copy \
+                else np.asarray(data, dtype=dtype)
+            indices = np.array(indices) if copy else np.asarray(indices)
+            indptr = np.array(indptr) if copy else np.asarray(indptr)
+            if shape is None:
+                shape = self._swap((
+                    len(indptr) - 1,
+                    int(indices.max()) + 1 if len(indices) else 0))
+            else:
+                shape = tuple(int(s) for s in shape)
+                if len(shape) not in (1, 2) or any(s < 0 for s in shape):
+                    error_message = f'invalid shape {shape!r}'
+                    raise ValueError(error_message)
+            self._shape = shape
+            major, minor = self._swap(self._shape_as_2d)
+            if len(indptr) != major + 1:
+                error_message = (
+                    f'index pointer size ({len(indptr)}) should be '
+                    f'({major + 1})')
+                raise ValueError(error_message)
+            if len(data) != len(indices):
+                error_message = (
+                    f'indices and data should have the same size '
+                    f'({len(indices)} vs {len(data)})')
+                raise ValueError(error_message)
+            if indices.dtype not in (np.int32, np.int64) or \
+                    indptr.dtype != indices.dtype:
+                index_dtype = np.int64 if (
+                    max(major, minor, len(indices)) > 2_147_483_647 or
+                    indices.dtype == np.int64 or indptr.dtype == np.int64) \
+                    else np.int32
+                indices = indices.astype(index_dtype, copy=False)
+                indptr = indptr.astype(index_dtype, copy=False)
+        elif isinstance(arg1, tuple) and len(arg1) in (1, 2) and \
+                all(isintlike(x) for x in arg1):
+            new_shape = tuple(int(x) for x in arg1)
+            if any(s < 0 for s in new_shape):
+                error_message = f'invalid shape {new_shape!r}'
+                raise ValueError(error_message)
+            self._shape = new_shape
+            major, minor = self._swap(self._shape_as_2d)
+            index_dtype = np.int64 if max(major, minor) > 2_147_483_647 \
+                else np.int32
+            data = np.zeros(0, dtype=np.float64 if dtype is None else dtype)
+            indices = np.zeros(0, dtype=index_dtype)
+            indptr = np.zeros(major + 1, dtype=index_dtype)
+            self._has_sorted_indices = self._has_canonical_format = True
+        elif isinstance(arg1, tuple):
+            # 2-tuple COO format `(data, (row, col))`
+            _attach_scipy_sparse()
+            sparse = sys.modules['scipy.sparse']
+            scipy_cls = sparse.csr_array if self.format == 'csr' \
+                else sparse.csc_array
+            converted = scipy_cls(arg1, shape=shape, dtype=dtype, copy=copy,
+                                  maxprint=maxprint)
+            self._shape = converted.shape
+            data, indices, indptr = \
+                converted.data, converted.indices, converted.indptr
+            self._has_sorted_indices = converted._has_sorted_indices
+            self._has_canonical_format = converted._has_canonical_format
+        elif isinstance(arg1, cs_matrix) or (
+                'scipy.sparse' in sys.modules and
+                sys.modules['scipy.sparse'].issparse(arg1)):
+            if arg1.format != self.format:
+                arg1 = arg1.tocsr() if self.format == 'csr' else arg1.tocsc()
+                copy = False
+            self._shape = arg1.shape if shape is None else \
+                tuple(int(s) for s in shape)
+            data = np.array(arg1.data, dtype=dtype) if copy \
+                else np.asarray(arg1.data, dtype=dtype)
+            indices = arg1.indices.copy() if copy else arg1.indices
+            indptr = arg1.indptr.copy() if copy else arg1.indptr
+            if isinstance(arg1, cs_matrix):
+                self._num_threads = arg1._num_threads
+            self._has_sorted_indices = getattr(
+                arg1, '_has_sorted_indices', None)
+            self._has_canonical_format = getattr(
+                arg1, '_has_canonical_format', None)
+        else:
+            # Dense array-like input
+            arr = np.asarray(arg1, dtype=dtype)
+            if arr.ndim == 0:
+                arr = arr.reshape(1, 1)
+            if shape is not None:
+                arr = arr.reshape(tuple(int(s) for s in shape))
+            if arr.ndim not in (1, 2):
+                error_message = f'expected 1D or 2D array, got {arr.ndim}D'
+                raise ValueError(error_message)
+            if arr.ndim == 1 and self.format == 'csc':
+                error_message = '1D arrays are not supported for csc_array'
+                raise ValueError(error_message)
+            self._shape = arr.shape
+            major_arr = arr.reshape(1, -1) if arr.ndim == 1 else \
+                (arr if self.format == 'csr' else arr.T)
+            M, N = major_arr.shape
+            nz_major, nz_minor = np.nonzero(major_arr)
+            data = major_arr[nz_major, nz_minor]
+            index_dtype = np.int64 if max(M, N, len(data)) > 2_147_483_647 \
+                else np.int32
+            indptr = np.empty(M + 1, dtype=index_dtype)
+            indptr[0] = 0
+            if M > 0:
+                np.cumsum(np.bincount(nz_major, minlength=M), out=indptr[1:])
+            indices = nz_minor.astype(index_dtype, copy=False)
+            self._has_sorted_indices = self._has_canonical_format = True
+
+        self.data = np.ascontiguousarray(data)
+        self.indices = np.ascontiguousarray(indices)
+        self.indptr = np.ascontiguousarray(indptr)
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return self._shape
+
+    @property
+    def _shape_as_2d(self) -> tuple[int, int]:
+        return (1, self._shape[0]) if len(self._shape) == 1 else self._shape
+
+    @property
+    def ndim(self) -> int:
+        return len(self._shape)
+
+    @property
+    def dtype(self) -> np.dtype:
+        return self.data.dtype
+
+    @property
+    def nnz(self) -> int:
+        return int(self.indptr[-1])
+
+    @property
+    def size(self) -> int:
+        return self.nnz
+
+    @property
+    def T(self):
+        return self.transpose()
+
+    def _scipy_call(self, name, *args, **kwargs):
+        _attach_scipy_sparse()
+        if _scipy_state == 'attached':
+            return getattr(super(cs_matrix, self), name)(*args, **kwargs)
+        unwrapped = tuple(
+            arg._to_scipy_view() if isinstance(arg, cs_matrix) else arg
+            for arg in args)
+        return getattr(self._to_scipy_view(), name)(*unwrapped, **kwargs)
+
+    def transpose(self, axes=None, copy=False):
+        if axes is not None and tuple(axes) != (1, 0):
+            return self._scipy_call('transpose', axes=axes, copy=copy)
+        if self.ndim == 1:
+            return self.copy() if copy else self
+        M, N = self._shape
+        target_class = csc_array if self.format == 'csr' else csr_array
+        arrays = (parallel_copy(a, self._num_threads)
+                  for a in (self.data, self.indices, self.indptr)) if copy \
+            else (self.data, self.indices, self.indptr)
+        result = target_class(tuple(arrays), shape=(N, M))
+        result._num_threads = self._num_threads
+        result._has_sorted_indices = self._has_sorted_indices
+        result._has_canonical_format = self._has_canonical_format
+        return result
+
+    def _with_data(self, data, copy=True):
+        indices = self.indices.copy() if copy else self.indices
+        indptr = self.indptr.copy() if copy else self.indptr
+        result = self.__class__((data, indices, indptr), shape=self._shape)
+        result._num_threads = self._num_threads
+        return result
+
+    def reshape(self, *args, order='C', copy=False):
+        raw_shape = args[0] \
+            if len(args) == 1 and isinstance(args[0], (tuple, list)) else args
+        new_shape = tuple(int(s) for s in raw_shape)
+        if new_shape == self._shape:
+            return self.copy() if copy else self
+        # Fast path for trivial 1D <-> (1, N) CSR reshapes (used by
+        # `__getitem__` and `_getrow`) without importing SciPy
+        if self.format == 'csr' and order == 'C' and (
+                len(self._shape) == 2 and self._shape[0] == 1 and
+                new_shape == (self._shape[1],) or
+                len(self._shape) == 1 and new_shape == (1, self._shape[0])):
+            arrays = (parallel_copy(a, self._num_threads)
+                      for a in (self.data, self.indices, self.indptr)) \
+                if copy else (self.data, self.indices, self.indptr)
+            result = self.__class__(tuple(arrays), shape=new_shape)
+            result._num_threads = self._num_threads
+            result._has_sorted_indices = self._has_sorted_indices
+            result._has_canonical_format = self._has_canonical_format
+            return result
+        return self._scipy_call('reshape', *args, order=order, copy=copy)
+
+    def __repr__(self) -> str:
+        name = 'Row' if self.format == 'csr' else 'Column'
+        return (
+            f'<Compressed Sparse {name} sparse array of dtype '
+            f'{self.dtype!r}\n\twith {self.nnz} stored elements and shape '
+            f'{self.shape}>')
+
+    def _to_scipy_view(self):
+        sparse = sys.modules['scipy.sparse']
+        scipy_cls = sparse.csr_array if self.format == 'csr' \
+            else sparse.csc_array
+        view = scipy_cls((self.data, self.indices, self.indptr),
+                         shape=self._shape)
+        view._has_sorted_indices = self._has_sorted_indices
+        view._has_canonical_format = self._has_canonical_format
+        return view
+
+    def __getattr__(self, name):
+        # Never trigger SciPy on internal Python protocol probes (e.g.
+        # `__getstate__`, `__deepcopy__`, `__array_interface__`); real SciPy
+        # sparse dunders are handled by `_DEFERRED_DUNDERS` stubs below.
+        if name.startswith('__') and name.endswith('__'):
+            error_message = \
+                f'{type(self).__name__!r} object has no attribute {name!r}'
+            raise AttributeError(error_message)
+        _attach_scipy_sparse()
+        if _scipy_state == 'attached':
+            return getattr(self, name)
+        return getattr(self._to_scipy_view(), name)
 
     def __getitem__(self, key):
         index, new_shape = self._validate_indices(key)
@@ -405,7 +669,9 @@ class cs_matrix(_cs_matrix):
                 if ix is not None:
                     index_1st.append(ix)
                     prelim_ndim += ix.ndim
-                elif sparse.issparse(idx):
+                elif isinstance(idx, cs_matrix) or (
+                        'scipy.sparse' in sys.modules and
+                        sys.modules['scipy.sparse'].issparse(idx)):
                     raise IndexError(
                         'Indexing with sparse matrices is not supported '
                         'except boolean indexing where matrix and index '
@@ -1109,7 +1375,15 @@ class cs_matrix(_cs_matrix):
         return results
 
 
-class csr_array(cs_matrix, sparse.csr_array):
+class csr_array(cs_matrix):
+    format = 'csr'
+
+    def _swap(self, x):
+        return x[0], x[1]
+
+    def tocsr(self, copy=False):
+        return self.copy() if copy else self
+
     def tocsc(self, copy=False):
         M, N = self.shape
         index_dtype = self.indices.dtype
@@ -1283,7 +1557,15 @@ class csr_array(cs_matrix, sparse.csr_array):
         return self._major_index_fancy(row)._get_submatrix(minor=col)
 
 
-class csc_array(cs_matrix, sparse.csc_array):
+class csc_array(cs_matrix):
+    format = 'csc'
+
+    def _swap(self, x):
+        return x[1], x[0]
+
+    def tocsc(self, copy=False):
+        return self.copy() if copy else self
+
     def tocsr(self, copy=False):
         M, N = self.shape
         index_dtype = self.indices.dtype
@@ -1364,3 +1646,86 @@ class csc_array(cs_matrix, sparse.csc_array):
 
     def _get_arrayXslice(self, row, col):
         return self._major_slice(col)._minor_index_fancy(row)
+
+
+def _make_deferred_dunder(name):
+    def deferred(self, *args, **kwargs):
+        return self._scipy_call(name, *args, **kwargs)
+    deferred.__name__ = name
+    return deferred
+
+
+for _dunder_name in _DEFERRED_DUNDERS:
+    setattr(cs_matrix, _dunder_name, _make_deferred_dunder(_dunder_name))
+del _dunder_name
+
+
+def _attach_scipy_sparse():
+    """
+    Attach `scipy.sparse._compressed._cs_matrix`, `scipy.sparse.csr_array`,
+    and `scipy.sparse.csc_array` into the class hierarchy in place so that
+    both existing and future `brisc.sparse` instances become genuine SciPy
+    sparse arrays (passing `isinstance(..., scipy.sparse.sparray)` and
+    `scipy.sparse.issparse(...)`).
+    """
+    global _scipy_state, _scipy_hook
+    if _scipy_state is not None:
+        return
+    _scipy_state = 'attaching'
+    try:
+        if _scipy_hook in sys.meta_path:
+            sys.meta_path.remove(_scipy_hook)
+        _scipy_hook = None
+        from scipy import sparse
+        from scipy.sparse._compressed import _cs_matrix
+        try:
+            cs_matrix.__bases__ = (_cs_matrix,)
+            csr_array.__bases__ = (cs_matrix, sparse.csr_array)
+            csc_array.__bases__ = (cs_matrix, sparse.csc_array)
+        except TypeError:
+            # Older SciPy (< 1.16) where `_spbase` did not inherit from
+            # `SparseABC(abc.ABC)` has a different C object layout, so CPython
+            # rejects in-place `__bases__` mutation. Leave `__getattr__` and
+            # the dunder stubs installed to delegate seamlessly to a zero-copy
+            # SciPy view instead.
+            _scipy_state = 'fallback'
+            return
+        for name in ('__getattr__',) + _DEFERRED_DUNDERS:
+            delattr(cs_matrix, name)
+        _scipy_state = 'attached'
+    finally:
+        if _scipy_state == 'attaching':
+            _scipy_state = None
+
+
+class _ScipySparseImportHook:
+    """
+    One-shot `sys.meta_path` hook that fires as soon as anything imports
+    `scipy.sparse`, patching `cs_matrix`/`csr_array`/`csc_array.__bases__`
+    before the import returns.
+    """
+    def find_spec(self, fullname, path, target=None):
+        if fullname != 'scipy.sparse':
+            return None
+        global _scipy_hook
+        if self in sys.meta_path:
+            sys.meta_path.remove(self)
+        _scipy_hook = None
+        spec = importlib.util.find_spec(fullname)
+        if spec is None or spec.loader is None:
+            return spec
+        exec_module = spec.loader.exec_module
+
+        def wrapped_exec_module(module):
+            exec_module(module)
+            _attach_scipy_sparse()
+
+        spec.loader.exec_module = wrapped_exec_module
+        return spec
+
+
+if 'scipy.sparse' in sys.modules:
+    _attach_scipy_sparse()
+else:
+    _scipy_hook = _ScipySparseImportHook()
+    sys.meta_path.insert(0, _scipy_hook)

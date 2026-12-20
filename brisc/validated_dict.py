@@ -1,10 +1,11 @@
 from __future__ import annotations
 import numpy as np
 import polars as pl
+import sys
 from collections.abc import Iterable
-from scipy import sparse
 from typing import Any, TYPE_CHECKING
 if TYPE_CHECKING:
+    from scipy import sparse
     from typing import Self  # only available in Python 3.11+
 from .sparse import csr_array, csc_array
 from .utils import array_equal, check_type, sparse_equal, INTEGER_DTYPES, \
@@ -231,11 +232,14 @@ class Obsp(LengthValidatedDict):
                 f'all keys of obsp must be strings, but new key has type '
                 f'{type(key).__name__!r}')
             raise TypeError(error_message)
+        sparse = sys.modules.get('scipy.sparse')
         if isinstance(value, (csr_array, csc_array)):
             pass
-        elif isinstance(value, (sparse.csr_array, sparse.csr_matrix)):
+        elif sparse is not None and isinstance(
+                value, (sparse.csr_array, sparse.csr_matrix)):
             value = csr_array(value)
-        elif isinstance(value, (sparse.csc_array, sparse.csc_matrix)):
+        elif sparse is not None and isinstance(
+                value, (sparse.csc_array, sparse.csc_matrix)):
             value = csc_array(value)
         else:
             error_message = (
@@ -263,11 +267,14 @@ class Varp(LengthValidatedDict):
                 f'all keys of varp must be strings, but new key has type '
                 f'{type(key).__name__!r}')
             raise TypeError(error_message)
+        sparse = sys.modules.get('scipy.sparse')
         if isinstance(value, (csr_array, csc_array)):
             pass
-        elif isinstance(value, (sparse.csr_array, sparse.csr_matrix)):
+        elif sparse is not None and isinstance(
+                value, (sparse.csr_array, sparse.csr_matrix)):
             value = csr_array(value)
-        elif isinstance(value, (sparse.csc_array, sparse.csc_matrix)):
+        elif sparse is not None and isinstance(
+                value, (sparse.csc_array, sparse.csc_matrix)):
             value = csc_array(value)
         else:
             error_message = (

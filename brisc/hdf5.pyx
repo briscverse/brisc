@@ -2,11 +2,145 @@
 
 cimport numpy as np
 np.import_array()
+from cpython.ref cimport PyObject, Py_INCREF, Py_XDECREF
 from cython.parallel cimport parallel, threadid
+from libc.stdlib cimport calloc, free
 from libc.string cimport memcpy
 from libcpp.vector cimport vector
 from .cyutils cimport SigintChecker, sort
 from .numa cimport uninitialized_vector
+
+
+cdef extern from "Python.h":
+    ctypedef void (*PyCapsule_Destructor)(PyObject*) noexcept
+    object PyCapsule_New(void* pointer, const char* name,
+                         PyCapsule_Destructor destructor)
+    void* PyCapsule_GetPointer(PyObject* capsule, const char* name) noexcept
+
+
+cdef struct ArrowSchema:
+    const char* format
+    const char* name
+    const char* metadata
+    long long flags
+    long long n_children
+    ArrowSchema** children
+    ArrowSchema* dictionary
+    void (*release)(ArrowSchema*) noexcept nogil
+    void* private_data
+
+
+cdef struct ArrowArrayPrivate:
+    const void* buffers[3]
+    PyObject* offsets_obj
+    PyObject* data_obj
+
+
+cdef struct ArrowArray:
+    long long length
+    long long null_count
+    long long offset
+    long long n_buffers
+    long long n_children
+    const void** buffers
+    ArrowArray** children
+    ArrowArray* dictionary
+    void (*release)(ArrowArray*) noexcept nogil
+    void* private_data
+
+
+cdef void release_arrow_schema(ArrowSchema* schema) noexcept nogil:
+    if schema != NULL and schema.release != NULL:
+        schema.release = NULL
+
+
+cdef void release_arrow_array(ArrowArray* array) noexcept nogil:
+    cdef ArrowArrayPrivate* priv
+    if array == NULL or array.release == NULL:
+        return
+    array.release = NULL
+    priv = <ArrowArrayPrivate*> array.private_data
+    if priv != NULL:
+        with gil:
+            Py_XDECREF(priv.offsets_obj)
+            Py_XDECREF(priv.data_obj)
+        free(priv)
+        array.private_data = NULL
+
+
+cdef void destroy_arrow_schema(PyObject* capsule) noexcept:
+    cdef ArrowSchema* schema = <ArrowSchema*> PyCapsule_GetPointer(
+        capsule, b'arrow_schema')
+    if schema != NULL:
+        if schema.release != NULL:
+            schema.release(schema)
+        free(schema)
+
+
+cdef void destroy_arrow_array(PyObject* capsule) noexcept:
+    cdef ArrowArray* array = <ArrowArray*> PyCapsule_GetPointer(
+        capsule, b'arrow_array')
+    if array != NULL:
+        if array.release != NULL:
+            array.release(array)
+        free(array)
+
+
+cdef class ArrowLargeStringArray:
+    """
+    Zero-copy Arrow C Data Interface wrapper for a non-null LargeUtf8 string
+    array backed by NumPy `offsets` (int64) and `data` (uint8) buffers,
+    consumable by `polars.from_arrow()` without importing `pyarrow`.
+    """
+    cdef np.ndarray offsets
+    cdef np.ndarray data
+    cdef long long num_strings
+
+    def __cinit__(self,
+                  np.ndarray offsets,
+                  np.ndarray data,
+                  const long long num_strings):
+        self.offsets = offsets
+        self.data = data
+        self.num_strings = num_strings
+
+    def __arrow_c_array__(self, requested_schema=None):
+        cdef ArrowSchema* schema = <ArrowSchema*> calloc(
+            1, sizeof(ArrowSchema))
+        cdef ArrowArray* array = <ArrowArray*> calloc(1, sizeof(ArrowArray))
+        cdef ArrowArrayPrivate* priv = <ArrowArrayPrivate*> calloc(
+            1, sizeof(ArrowArrayPrivate))
+        cdef object schema_capsule, array_capsule
+
+        if schema == NULL or array == NULL or priv == NULL:
+            free(schema)
+            free(array)
+            free(priv)
+            raise MemoryError()
+
+        schema.format = b'U'
+        schema.name = b''
+        schema.release = release_arrow_schema
+
+        priv.buffers[0] = NULL
+        priv.buffers[1] = np.PyArray_DATA(self.offsets)
+        priv.buffers[2] = np.PyArray_DATA(self.data)
+        Py_INCREF(self.offsets)
+        Py_INCREF(self.data)
+        priv.offsets_obj = <PyObject*> self.offsets
+        priv.data_obj = <PyObject*> self.data
+
+        array.length = self.num_strings
+        array.n_buffers = 3
+        array.buffers = priv.buffers
+        array.release = release_arrow_array
+        array.private_data = priv
+
+        schema_capsule = PyCapsule_New(
+            schema, b'arrow_schema', destroy_arrow_schema)
+        array_capsule = PyCapsule_New(
+            array, b'arrow_array', destroy_arrow_array)
+        return schema_capsule, array_capsule
 
 
 cdef extern from * nogil:

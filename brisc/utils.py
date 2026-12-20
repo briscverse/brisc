@@ -75,11 +75,13 @@ import_cython({'cyutils': (
     'csr_vstack_subset_cols_indptr', 'get_count_at_least_threshold_csr',
     'get_omp_dynamic', 'get_omp_thread_limit', 'getnnz_csr',
     'getnnz_at_least_threshold_csr', 'greater_than_or_equal', 'has_duplicates',
-    'numa_zeros', 'parallel_backproject_2d_cython', 'parallel_cumsum',
-    'parallel_subset_1d_cython', 'parallel_subset_2d_cython',
-    'split_by_group', 'subsample_grouped',
+    'init_blas', 'numa_zeros', 'parallel_backproject_2d_cython',
+    'parallel_cumsum', 'parallel_subset_1d_cython',
+    'parallel_subset_2d_cython', 'split_by_group', 'subsample_grouped',
     'subsample_ungrouped', 'weighted_bin_count_float',
     'weighted_bin_count_uint')})
+from .threadpoolctl import _resolve_blas_and_lapack
+init_blas(*_resolve_blas_and_lapack()[1:])
 
 
 def max_threads() -> int:
