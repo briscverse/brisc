@@ -75,8 +75,9 @@ import_cython({'cyutils': (
     'csr_vstack_subset_cols_indptr', 'get_count_at_least_threshold_csr',
     'get_omp_dynamic', 'get_omp_thread_limit', 'getnnz_csr',
     'getnnz_at_least_threshold_csr', 'greater_than_or_equal', 'has_duplicates',
-    'numa_zeros', 'parallel_cumsum', 'parallel_subset_1d_cython',
-    'parallel_subset_2d_cython', 'split_by_group', 'subsample_grouped',
+    'numa_zeros', 'parallel_backproject_2d_cython', 'parallel_cumsum',
+    'parallel_subset_1d_cython', 'parallel_subset_2d_cython',
+    'split_by_group', 'subsample_grouped',
     'subsample_ungrouped', 'weighted_bin_count_float',
     'weighted_bin_count_uint')})
 
@@ -619,7 +620,7 @@ def concatenate(arrays: Sequence[np.ndarray] | Sequence[np.ndarray],
         axis: axis along which to concatenate (0 or 1; axis=1 requires 2D
               arrays)
         row_indices: optional per-array `uint32` row index arrays (or `None` if
-                     unchanged) when `axis=1`
+                     unchanged) for 2D arrays
         col_indices: optional per-array `uint32` column index arrays (or `None`
                      if unchanged) when `axis=0`
 
@@ -649,29 +650,42 @@ def concatenate(arrays: Sequence[np.ndarray] | Sequence[np.ndarray],
             list(row_indices) if row_indices is not None else None)
         return output
 
-    if col_indices is not None and \
-            any(indices is not None for indices in col_indices):
+    has_row_indices = row_indices is not None and \
+        any(indices is not None for indices in row_indices)
+    has_col_indices = col_indices is not None and \
+        any(indices is not None for indices in col_indices)
+    if has_row_indices or has_col_indices:
         num_cols = next(
-            len(indices) for indices in col_indices if indices is not None)
+            len(indices) for indices in col_indices if indices is not None) \
+            if has_col_indices else arrays[0].shape[1]
+        row_indices_list = [None] * len(arrays) if row_indices is None else \
+            row_indices
+        col_indices_list = [None] * len(arrays) if col_indices is None else \
+            col_indices
         output = numa_zeros(
-            (sum(len(array) for array in arrays), num_cols),
+            (sum(len(array) if array_row_indices is None else
+                 len(array_row_indices) for array, array_row_indices in
+                 zip(arrays, row_indices_list)), num_cols),
             dtype=output_dtype, num_threads=num_threads)
         row_offset = 0
-        for array, indices in zip(arrays, col_indices):
-            num_rows = len(array)
+        for array, array_row_indices, array_col_indices in zip(
+                arrays, row_indices_list, col_indices_list):
+            num_rows = len(array) if array_row_indices is None else \
+                len(array_row_indices)
             if num_rows > 0 and num_cols > 0:
                 dest = output[row_offset:row_offset + num_rows]
-                if indices is None:
+                if array_row_indices is None and array_col_indices is None:
                     cast(array, dest, num_threads)
                 elif array.dtype == output_dtype and \
                         array.itemsize in (2, 4, 8):
                     parallel_subset_2d_cython(
-                        bitview(array), bitview(dest), num_threads, None,
-                        indices)
+                        bitview(array), bitview(dest), num_threads,
+                        array_row_indices, array_col_indices)
                 else:
-                    cast(parallel_subset_2d(
-                        array, None, num_threads, col_indices=indices),
-                        dest, num_threads)
+                    cast(parallel_subset_2d(array, array_row_indices,
+                                            num_threads,
+                                            col_indices=array_col_indices),
+                         dest, num_threads)
             row_offset += num_rows
         return output
 
@@ -1151,6 +1165,44 @@ def ix_symmetric(indexer: np.ndarray) -> \
     if indexer.dtype == bool:
         indexer = np.flatnonzero(indexer)
     return indexer[:, None], indexer[None]
+
+
+def parallel_backproject_2d(
+        array: np.ndarray,
+        mask: np.ndarray[np.dtype[np.bool_]],
+        fill_value: int | float | np.integer | np.floating,
+        num_threads: int,
+        *,
+        source_order: np.ndarray[np.dtype[np.integer]] | None = None) -> \
+        np.ndarray:
+    """
+    Back-project a 2D C-contiguous NumPy array from rows where `mask` is `True`
+    into a full-sized NUMA-aware array of shape `(len(mask), array.shape[1])`,
+    filling `False` rows with `fill_value` in parallel. If `source_order` is
+    specified, reads row `source_order[i]` of `array` for the `i`th `True` row
+    of `mask` (fusing un-permuting with back-projection).
+    """
+    num_rows = len(mask)
+    num_cols = array.shape[1]
+    if array.dtype.hasobject or array.itemsize not in (2, 4, 8) or \
+            not array.flags['C_CONTIGUOUS']:
+        output = np.full((num_rows, num_cols), fill_value, dtype=array.dtype)
+        output[mask] = array if source_order is None else array[source_order]
+        return output
+    output = numa_zeros((num_rows, num_cols), dtype=array.dtype,
+                        num_threads=num_threads)
+    if num_rows > 0 and num_cols > 0:
+        mask_uint8 = np.ascontiguousarray(mask, dtype=np.bool_).view(np.uint8)
+        fill_bits = bitview(np.array([fill_value], dtype=array.dtype))[0]
+        source_uint32 = None if source_order is None else (
+            source_order.view(np.uint32)
+            if source_order.dtype == np.int32 and
+            source_order.flags['C_CONTIGUOUS'] else
+            np.ascontiguousarray(source_order, dtype=np.uint32))
+        parallel_backproject_2d_cython(
+            bitview(array), mask_uint8, bitview(output), fill_bits,
+            num_threads, source_uint32)
+    return output
 
 
 def parallel_copy(array: np.ndarray,

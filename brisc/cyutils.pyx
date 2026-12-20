@@ -1171,6 +1171,87 @@ def numa_zeros(shape: int | np.integer | tuple[int | np.integer, ...],
                       buffer=NumaBuffer(num_bytes, num_threads))
 
 
+def parallel_backproject_2d_cython(const bit_width[:, ::1] input_arr,
+                                   const unsigned char[::1] mask,
+                                   bit_width[:, ::1] output_arr,
+                                   const bit_width fill_value,
+                                   unsigned num_threads,
+                                   const unsigned[::1] source_order=None):
+    cdef unsigned i, j, input_row, thread_index, start, end, count, \
+        running_offset, num_rows = output_arr.shape[0], \
+        num_cols = output_arr.shape[1], source_row = 0
+    cdef uninitialized_vector[unsigned_] thread_offsets_buffer
+    cdef unsigned[::1] thread_offsets
+
+    num_threads = min(num_threads, num_rows)
+    if num_threads <= 1:
+        if source_order is None:
+            for i in range(num_rows):
+                if mask[i]:
+                    for j in range(num_cols):
+                        output_arr[i, j] = input_arr[source_row, j]
+                    source_row += 1
+                else:
+                    for j in range(num_cols):
+                        output_arr[i, j] = fill_value
+        else:
+            for i in range(num_rows):
+                if mask[i]:
+                    input_row = source_order[source_row]
+                    for j in range(num_cols):
+                        output_arr[i, j] = input_arr[input_row, j]
+                    source_row += 1
+                else:
+                    for j in range(num_cols):
+                        output_arr[i, j] = fill_value
+        return
+
+    thread_offsets_buffer.resize(num_threads)
+    thread_offsets = <unsigned[:num_threads]> thread_offsets_buffer.data()
+    with nogil:
+        with parallel(num_threads=num_threads):
+            thread_index = threadid()
+            start = <unsigned long long> thread_index * num_rows / num_threads
+            end = <unsigned long long> (thread_index + 1) * num_rows / \
+                num_threads
+            count = 0
+            for i in range(start, end):
+                count = count + (mask[i] != 0)
+            thread_offsets[thread_index] = count
+
+        running_offset = 0
+        for thread_index in range(num_threads):
+            count = thread_offsets[thread_index]
+            thread_offsets[thread_index] = running_offset
+            running_offset += count
+
+        with parallel(num_threads=num_threads):
+            thread_index = threadid()
+            start = <unsigned long long> thread_index * num_rows / num_threads
+            end = <unsigned long long> (thread_index + 1) * num_rows / \
+                num_threads
+            source_row = thread_offsets[thread_index]
+            if source_order is None:
+                for i in range(start, end):
+                    if mask[i]:
+                        for j in range(num_cols):
+                            output_arr[i, j] = input_arr[source_row, j]
+                        source_row = source_row + 1
+                    else:
+                        for j in range(num_cols):
+                            output_arr[i, j] = fill_value
+            else:
+                for i in range(start, end):
+                    if mask[i]:
+                        input_row = source_order[source_row]
+                        for j in range(num_cols):
+                            output_arr[i, j] = input_arr[input_row, j]
+                        source_row = source_row + 1
+                    else:
+                        for j in range(num_cols):
+                            output_arr[i, j] = fill_value
+
+
 def parallel_cumsum(signed_integer[::1] values,
                     unsigned num_threads):
     # In-place exclusive prefix sum of counts stored in `values[1..num_rows]`,

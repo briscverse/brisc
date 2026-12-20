@@ -25,9 +25,10 @@ from .utils import array_equal, bincount, cast_to_Enum, check_bounds, \
     check_dtype, check_R_variable_name, check_seed, check_type, check_types, \
     check_unique_names, concatenate, filter_columns, generate_palette, \
     get_count_at_least_threshold, getnnz, getnnz_at_least_threshold, \
-    ignore_sigint, import_cython, is_in, ix_symmetric, parallel_copy, \
-    parallel_split_2d, parallel_subset_1d, parallel_subset_2d, plural, \
-    process_num_threads, read_parallel_multiprocessing, sparse_equal, \
+    ignore_sigint, import_cython, is_in, ix_symmetric, \
+    parallel_backproject_2d, parallel_copy, parallel_split_2d, \
+    parallel_subset_1d, parallel_subset_2d, plural, process_num_threads, \
+    read_parallel_multiprocessing, sparse_equal, \
     sparse_major_stack, sparse_minor_stack, subsample, to_tuple, \
     to_tuple_checked, unsigned_view, INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
 from .validated_dict import Obsm, Obsp, Uns, Varm, Varp
@@ -5002,13 +5003,34 @@ class SingleCell:
                     allow_missing=allow_missing, custom_error=custom_error)
                     for dataset, QC_column in zip(datasets, QC_columns)]
 
+    def _get_QC_column(self,
+                       QC_column: SingleCellColumn | None,
+                       variable_name: str = 'QC_column') -> pl.Series | None:
+        """
+        Get `QC_column` from `self._obs`, returning `None` if it is `None`,
+        missing (when `QC_column == 'passed_QC'`), or all-True.
+        """
+        if QC_column is None:
+            return None
+        QC_column = self._get_column(
+            'obs', QC_column, variable_name, pl.Boolean,
+            allow_missing=isinstance(QC_column, str) and
+                          QC_column == 'passed_QC')
+        if QC_column is None:
+            return None
+        if not QC_column.any():
+            error_message = f'no cells pass QC: {variable_name} is all-False'
+            raise ValueError(error_message)
+        return None if QC_column.all() else QC_column
+
     @staticmethod
     def _get_QC_columns(datasets: Sequence[SingleCell],
                         QC_column: SingleCellColumn | None |
                                    Sequence[SingleCellColumn | None]) -> \
             list[pl.Series | None]:
         """
-        Get `QC_column` from each dataset in `datasets`.
+        Get `QC_column` from each dataset in `datasets`, normalizing all-True
+        columns to `None`.
 
         Allows combining datasets with and without QC columns: the default
         column name `'passed_QC'` may be missing from some or all datasets,
@@ -5051,7 +5073,8 @@ class SingleCell:
                for dataset_QC_column in QC_columns):
             error_message = f'no cells pass QC{suffix}: QC_column is all-False'
             raise ValueError(error_message)
-        return QC_columns
+        return [None if col is None or col.all() else col
+                for col in QC_columns]
 
     @staticmethod
     def _describe_column(column_name: str, column: SingleCellColumn):
@@ -7177,14 +7200,7 @@ class SingleCell:
             A dictionary mapping each unique value of `by_column` to a
             SingleCell dataset subset to cells where `column` has that value.
         """
-        if QC_column is not None:
-            QC_column = self._get_column(
-                'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=isinstance(QC_column, str) and
-                              QC_column == 'passed_QC')
-            if QC_column is not None and not QC_column.any():
-                error_message = 'no cells pass QC: QC_column is all-False'
-                raise ValueError(error_message)
+        QC_column = self._get_QC_column(QC_column)
         by_column = self._get_column('obs', by_column, 'by_column',
                                      (pl.String, pl.Enum, pl.Categorical,
                                       'integer'),
@@ -9051,14 +9067,9 @@ class SingleCell:
         # Subsampling subsets to QCed cells by definition, so we should drop
         # the QC column from the subsampled dataset at the end - but only if
         # it was passed as an explicit column name.
-        if QC_column is not None:
-            QC_column_is_string = isinstance(QC_column, str)
-            QC_column = self._get_column(
-                'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=QC_column_is_string and QC_column == 'passed_QC')
-            if QC_column is not None and not QC_column.any():
-                error_message = 'no cells pass QC: QC_column is all-False'
-                raise ValueError(error_message)
+        QC_column_name = QC_column if isinstance(QC_column, str) and \
+            QC_column in self._obs else None
+        QC_column = self._get_QC_column(QC_column)
         check_seed(seed, allow_negative=False)
         num_threads = process_num_threads(
             num_threads, default=self._num_threads)
@@ -9087,8 +9098,8 @@ class SingleCell:
                 sc = self[result]
             # Drop the now-redundant QC column, since all subsampled cells pass
             # QC
-            if QC_column is not None and QC_column_is_string:
-                sc._obs = sc._obs.drop(QC_column.name)
+            if QC_column_name is not None:
+                sc._obs = sc._obs.drop(QC_column_name)
         else:
             selected = pl.Series(result) if QC_column is None else \
                 pl.when(QC_column).then(pl.Series(result))
@@ -10920,14 +10931,7 @@ class SingleCell:
             raise ValueError(error_message)
 
         # Get `QC_column` and `batch_column`, if not `None`
-        if QC_column is not None:
-            QC_column = self._get_column(
-                'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=isinstance(QC_column, str) and
-                              QC_column == 'passed_QC')
-            if QC_column is not None and not QC_column.any():
-                error_message = 'no cells pass QC: QC_column is all-False'
-                raise ValueError(error_message)
+        QC_column = self._get_QC_column(QC_column)
         if batch_column is not None:
             batch_column = self._get_column(
                 'obs', batch_column, 'batch_column',
@@ -11129,14 +11133,7 @@ class SingleCell:
             A DataFrame of the sample-level covariates, with ID_column (sorted)
             as the first column.
         """
-        if QC_column is not None:
-            QC_column = self._get_column(
-                'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=isinstance(QC_column, str) and
-                              QC_column == 'passed_QC')
-            if QC_column is not None and not QC_column.any():
-                error_message = 'no cells pass QC: QC_column is all-False'
-                raise ValueError(error_message)
+        QC_column = self._get_QC_column(QC_column)
         ID_column = self._get_column('obs', ID_column, 'ID_column',
                                      (pl.String, pl.Enum, pl.Categorical,
                                       'integer'), QC_column=QC_column)
@@ -11294,14 +11291,19 @@ class SingleCell:
             raise ValueError(error_message)
 
         # Get the QC, ID, and cell-type columns
+        QC_column_name = None
         if QC_column is not None:
             QC_column = self._get_column(
                 'obs', QC_column, 'QC_column', pl.Boolean,
                 allow_missing=isinstance(QC_column, str) and
                               QC_column == 'passed_QC')
-            if QC_column is not None and not QC_column.any():
-                error_message = 'no cells pass QC: QC_column is all-False'
-                raise ValueError(error_message)
+            if QC_column is not None:
+                if not QC_column.any():
+                    error_message = 'no cells pass QC: QC_column is all-False'
+                    raise ValueError(error_message)
+                QC_column_name = QC_column.name
+                if QC_column.all():
+                    QC_column = None
         original_ID_column = ID_column
         ID_column = self._get_column('obs', ID_column, 'ID_column',
                                      (pl.String, pl.Enum, pl.Categorical,
@@ -11536,10 +11538,10 @@ class SingleCell:
                                          nulls_equal=include_nulls)
                       if additional_obs is not None else df)\
                 .collect()\
-                .pipe(lambda df: df.drop(QC_column.name)
-                                 if QC_column is not None and
-                                 QC_column.name != ID_column_name and
-                                 QC_column.name in df.columns else df)
+                .pipe(lambda df: df.drop(QC_column_name)
+                                 if QC_column_name is not None and
+                                 QC_column_name != ID_column_name and
+                                 QC_column_name in df.columns else df)
             var[cell_type] = cell_type_var
             start_index = end_index
 
@@ -12126,14 +12128,7 @@ class SingleCell:
             raise ValueError(error_message)
 
         # Get the QC column, if not `None`
-        if QC_column is not None:
-            QC_column = self._get_column(
-                'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=isinstance(QC_column, str) and
-                              QC_column == 'passed_QC')
-            if QC_column is not None and not QC_column.any():
-                error_message = 'no cells pass QC: QC_column is all-False'
-                raise ValueError(error_message)
+        QC_column = self._get_QC_column(QC_column)
 
         # Check that `method` is one of the three valid methods
         if method == 'PFlog1pPF':
@@ -12419,11 +12414,10 @@ class SingleCell:
                             np.flatnonzero(hvg_col.to_numpy())]
         num_genes = self._X.shape[1] if gene_indices[0] is None else \
             len(gene_indices[0])
-        rows_per_dataset = []
-        for QC_col in QC_columns:
-            QC = None if QC_col is None else QC_col.to_numpy()
-            rows_per_dataset.append(None if QC is None or QC.all() else
-                                    np.flatnonzero(QC).astype(np.uint32))
+        rows_per_dataset = [
+            None if QC_col is None else
+            np.flatnonzero(QC_col.to_numpy()).astype(np.uint32)
+            for QC_col in QC_columns]
         num_cells = sum(len(dataset) if rows is None else len(rows)
                         for dataset, rows in zip(datasets, rows_per_dataset))
 
@@ -12715,14 +12709,7 @@ class SingleCell:
             raise ValueError(error_message)
 
         # Get the QC column, if not `None`
-        if QC_column is not None:
-            QC_column = self._get_column(
-                'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=isinstance(QC_column, str) and
-                              QC_column == 'passed_QC')
-            if QC_column is not None and not QC_column.any():
-                error_message = 'no cells pass QC: QC_column is all-False'
-                raise ValueError(error_message)
+        QC_column = self._get_QC_column(QC_column)
 
         # Check that `PC_key` is the name of a key in `obsm`
         check_type(PC_key, 'PC_key', str, 'a string')
@@ -12885,8 +12872,19 @@ class SingleCell:
         # Invert the argsort so that `neighbors` and `distances` are with
         # respect to the original dataset, rather than being sorted by cluster.
         # (The remapping of the nearest-neighbor indices themselves is taken
-        # care of in `knn()` via the `sorted_order` argument.)
-        if num_threads == 1:
+        # care of in `knn()` via the `sorted_order` argument.) If `QC_column`
+        # was specified, fuse back-projection from QCed cells to all cells,
+        # filling failing cells with `UINT32_MAX` (for the nearest-neighbor
+        # indices) and `NaN` (for the distances).
+        if QC_column is not None:
+            inverse_order = invert_permutation(sorted_order, num_threads)
+            neighbors = parallel_backproject_2d(
+                neighbors, QC_column_NumPy, 4_294_967_295, num_threads,
+                source_order=inverse_order)
+            distances = parallel_backproject_2d(
+                distances, QC_column_NumPy, np.nan, num_threads,
+                source_order=inverse_order)
+        elif num_threads == 1:
             unsorted_neighbors = np.empty_like(neighbors)
             unsorted_neighbors[sorted_order] = neighbors
             neighbors = unsorted_neighbors
@@ -12899,19 +12897,6 @@ class SingleCell:
                                            num_threads)
             distances = parallel_subset_2d(distances, inverse_order,
                                            num_threads)
-
-        # If `QC_column` was specified, back-project from QCed cells to all
-        # cells, filling with `NaN` (for the distances) and `UINT32_MAX` (for
-        # the nearest-neighbor indices)
-        if QC_column is not None:
-            neighbors_QCed = neighbors
-            neighbors = np.full((len(self), neighbors_QCed.shape[1]),
-                                4_294_967_295, dtype=np.uint32)
-            neighbors[QC_column_NumPy] = neighbors_QCed
-            distances_QCed = distances
-            distances = np.full((len(self), distances_QCed.shape[1]), np.nan,
-                                dtype=np.float32)
-            distances[QC_column_NumPy] = distances_QCed
 
         return SingleCell(X=self._X, obs=self._obs, var=self._var,
                           obsm=self._obsm | {neighbors_key: neighbors,
@@ -13022,14 +13007,7 @@ class SingleCell:
             raise ValueError(error_message)
 
         # Get the QC column, if not `None`
-        if QC_column is not None:
-            QC_column = self._get_column(
-                'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=isinstance(QC_column, str) and
-                              QC_column == 'passed_QC')
-            if QC_column is not None and not QC_column.any():
-                error_message = 'no cells pass QC: QC_column is all-False'
-                raise ValueError(error_message)
+        QC_column = self._get_QC_column(QC_column)
 
         # Get the nearest-neighbor indices, and check that they are a 2D uint32
         # NumPy array and that there are at most 254 neighbors
@@ -13280,14 +13258,7 @@ class SingleCell:
             raise ValueError(error_message)
 
         # Get the QC column, if not `None`
-        if QC_column is not None:
-            QC_column = self._get_column(
-                'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=isinstance(QC_column, str) and
-                              QC_column == 'passed_QC')
-            if QC_column is not None and not QC_column.any():
-                error_message = 'no cells pass QC: QC_column is all-False'
-                raise ValueError(error_message)
+        QC_column = self._get_QC_column(QC_column)
 
         # If `min_cluster_size > 1`, get the nearest-neighbor indices, and
         # check that they are a 2D uint32 NumPy array. If `min_cluster_size=1`,
@@ -13777,10 +13748,12 @@ class SingleCell:
                     f"two datasets' PCs have different numbers of columns "
                     f"({width:,} vs {PCs.shape[1]:,}")
                 raise ValueError(error_message)
-        if QC_column is not None:
-            all_PCs = [PCs[QCed] if QCed is not None else PCs
-                       for PCs, QCed in zip(all_PCs, QC_columns_NumPy)]
-        num_cells_per_dataset = np.array(list(map(len, all_PCs)))
+        row_indices = [
+            None if QCed is None else np.flatnonzero(QCed).astype(np.uint32)
+            for QCed in QC_columns_NumPy]
+        num_cells_per_dataset = np.array([
+            len(PCs) if rows is None else len(rows)
+            for PCs, rows in zip(all_PCs, row_indices)])
         if batch_column is None:
             batch_labels = np.repeat(np.arange(len(num_cells_per_dataset),
                                                dtype=np.uint32),
@@ -13832,8 +13805,13 @@ class SingleCell:
                     batch_index += 1
             batch_labels = concatenate(batch_labels, num_threads=num_threads)
             num_batches = batch_index
-        PCs = all_PCs[0] if len(all_PCs) == 1 else \
-            concatenate(all_PCs, num_threads=num_threads)
+        if len(all_PCs) == 1:
+            PCs = all_PCs[0] if row_indices[0] is None else (
+                all_PCs[0][QC_columns_NumPy[0]] if num_threads == 1 else
+                parallel_subset_2d(all_PCs[0], row_indices[0], num_threads))
+        else:
+            PCs = concatenate(all_PCs, num_threads=num_threads,
+                              row_indices=row_indices)
         has_non_finite, non_finite_value = check_finite(PCs, num_threads)
         if has_non_finite:
             error_message = \
@@ -13893,16 +13871,9 @@ class SingleCell:
 
         # Store each dataset's Harmony embedding in its `obsm`
         if not others:  # just one dataset
-            QC_col = QC_columns[0]
-            Harmony_embedding = Z
-            # If `QC_col` is not `None`, back-project from QCed cells to all
-            # cells, filling with `NaN`
-            if QC_col is not None:
-                Harmony_embedding_QCed = Harmony_embedding
-                Harmony_embedding = np.full(
-                    (len(self), Harmony_embedding_QCed.shape[1]),
-                    np.nan, dtype=np.float32)
-                Harmony_embedding[QC_columns_NumPy[0]] = Harmony_embedding_QCed
+            QC_col = QC_columns_NumPy[0]
+            Harmony_embedding = Z if QC_col is None else \
+                parallel_backproject_2d(Z, QC_col, np.nan, num_threads)
             return SingleCell(
                 X=self._X, obs=self._obs, var=self._var,
                 obsm=self._obsm | {Harmony_key: Harmony_embedding},
@@ -13918,13 +13889,8 @@ class SingleCell:
                 # If `QC_col` is not `None` for this dataset, back-project from
                 # QCed cells to all cells, filling with `NaN`
                 if QC_col is not None:
-                    dataset_Harmony_embedding_QCed = dataset_Harmony_embedding
-                    dataset_Harmony_embedding = np.full(
-                        (len(dataset),
-                         dataset_Harmony_embedding_QCed.shape[1]),
-                        np.nan, dtype=np.float32)
-                    dataset_Harmony_embedding[QC_col] = \
-                        dataset_Harmony_embedding_QCed
+                    dataset_Harmony_embedding = parallel_backproject_2d(
+                        dataset_Harmony_embedding, QC_col, np.nan, num_threads)
                 datasets[dataset_index] = SingleCell(
                     X=dataset._X, obs=dataset._obs, var=dataset._var,
                     obsm=dataset._obsm | {
@@ -14202,23 +14168,9 @@ class SingleCell:
                         raise ValueError(error_message)
 
         # Get `QC_column` from `self` and `other_QC_column` from `other`
-        if QC_column is not None:
-            QC_column = self._get_column(
-                'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=isinstance(QC_column, str) and
-                              QC_column == 'passed_QC')
-            if QC_column is not None and not QC_column.any():
-                error_message = 'no cells pass QC: QC_column is all-False'
-                raise ValueError(error_message)
-        if other_QC_column is not None:
-            other_QC_column = other._get_column(
-                'obs', other_QC_column, 'other_QC_column', pl.Boolean,
-                allow_missing=isinstance(other_QC_column, str) and
-                              other_QC_column == 'passed_QC')
-            if other_QC_column is not None and not other_QC_column.any():
-                error_message = \
-                    'no cells pass QC: other_QC_column is all-False'
-                raise ValueError(error_message)
+        QC_column = self._get_QC_column(QC_column)
+        other_QC_column = other._get_QC_column(
+            other_QC_column, 'other_QC_column')
 
         # Exclude reference cells with null cell-type labels from the search
         # and vote
@@ -15536,14 +15488,7 @@ class SingleCell:
             raise ValueError(error_message)
 
         # Get the QC column, if not `None`
-        if QC_column is not None:
-            QC_column = self._get_column(
-                'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=isinstance(QC_column, str) and
-                              QC_column == 'passed_QC')
-            if QC_column is not None and not QC_column.any():
-                error_message = 'no cells pass QC: QC_column is all-False'
-                raise ValueError(error_message)
+        QC_column = self._get_QC_column(QC_column)
 
         # Get the cell-type column
         original_cell_type_column = cell_type_column
@@ -16735,14 +16680,7 @@ class SingleCell:
             raise ValueError(error_message)
 
         # Get the QC column, if not `None`
-        if QC_column is not None:
-            QC_column = self._get_column(
-                'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=isinstance(QC_column, str) and
-                              QC_column == 'passed_QC')
-            if QC_column is not None and not QC_column.any():
-                error_message = 'no cells pass QC: QC_column is all-False'
-                raise ValueError(error_message)
+        QC_column = self._get_QC_column(QC_column)
 
         # Get PCs, and check that they are a 2D float32 NumPy array with at
         # least 2 columns
@@ -16995,10 +16933,8 @@ class SingleCell:
         # If `QC_column` was specified, back-project from QCed cells to all
         # cells, filling with `NaN`
         if QC_column is not None:
-            embedding_QCed = embedding
-            embedding = np.full((len(self), embedding_QCed.shape[1]), np.nan,
-                                dtype=np.float32)
-            embedding[QC_column_NumPy] = embedding_QCed
+            embedding = parallel_backproject_2d(
+                embedding, QC_column_NumPy, np.nan, num_threads)
 
         return SingleCell(X=self._X, obs=self._obs, var=self._var,
                           obsm=self._obsm | {embedding_key: embedding},
@@ -17166,14 +17102,7 @@ class SingleCell:
             raise ValueError(error_message)
 
         # Get the QC column, if not `None`
-        if QC_column is not None:
-            QC_column = self._get_column(
-                'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=isinstance(QC_column, str) and
-                              QC_column == 'passed_QC')
-            if QC_column is not None and not QC_column.any():
-                error_message = 'no cells pass QC: QC_column is all-False'
-                raise ValueError(error_message)
+        QC_column = self._get_QC_column(QC_column)
 
         # Get PCs, and check that they are a 2D float32 NumPy array with at
         # least 2 columns
@@ -17432,10 +17361,8 @@ class SingleCell:
         # If `QC_column` was specified, back-project from QCed cells to all
         # cells, filling with `NaN`
         if QC_column is not None:
-            embedding_QCed = embedding
-            embedding = np.full((len(self), embedding_QCed.shape[1]), np.nan,
-                                dtype=np.float32)
-            embedding[QC_column_NumPy] = embedding_QCed
+            embedding = parallel_backproject_2d(
+                embedding, QC_column_NumPy, np.nan, num_threads)
 
         return SingleCell(X=self._X, obs=self._obs, var=self._var,
                           obsm=self._obsm | {embedding_key: embedding},
@@ -17554,14 +17481,7 @@ class SingleCell:
             `obsm[embedding_key]`.
         """
         # Check that `QC_column` is valid, if not `None`
-        if QC_column is not None:
-            QC_column = self._get_column(
-                'obs', QC_column, 'QC_column', pl.Boolean,
-                allow_missing=isinstance(QC_column, str) and
-                              QC_column == 'passed_QC')
-            if QC_column is not None and not QC_column.any():
-                error_message = 'no cells pass QC: QC_column is all-False'
-                raise ValueError(error_message)
+        QC_column = self._get_QC_column(QC_column)
 
         # Check that `PC_key` is a string, and get PCs
         check_type(PC_key, 'PC_key', str, 'a string')
@@ -17702,12 +17622,15 @@ class SingleCell:
         # orient its initialization), so only subset those.
         if QC_column is not None:
             QC_column_NumPy = QC_column.to_numpy()
-            PCs = PCs[QC_column_NumPy, :2]
             if num_threads == 1:
+                PCs = PCs[QC_column_NumPy, :2]
                 neighbors = neighbors[QC_column_NumPy]
                 distances = distances[QC_column_NumPy]
             else:
                 indices = np.flatnonzero(QC_column_NumPy)
+                PCs = parallel_subset_2d(
+                    PCs, indices, num_threads,
+                    col_indices=np.array([0, 1], dtype=np.uint32))
                 neighbors = parallel_subset_2d(neighbors, indices, num_threads)
                 distances = parallel_subset_2d(distances, indices, num_threads)
 
@@ -17777,10 +17700,8 @@ class SingleCell:
         # If `QC_column` was specified, back-project from QCed cells to all
         # cells, filling with `NaN`
         if QC_column is not None:
-            embedding_QCed = embedding
-            embedding = np.full((len(self), embedding_QCed.shape[1]), np.nan,
-                                dtype=np.float32)
-            embedding[QC_column_NumPy] = embedding_QCed
+            embedding = parallel_backproject_2d(
+                embedding, QC_column_NumPy, np.nan, num_threads)
 
         return SingleCell(X=self._X, obs=self._obs, var=self._var,
                           obsm=self._obsm | {embedding_key: embedding},
@@ -19103,12 +19024,14 @@ class SingleCell:
                 pl.Boolean,
                 allow_missing=isinstance(cells_to_plot_column, str) and
                               cells_to_plot_column == 'passed_QC')
-            if cells_to_plot_column is not None and \
-                    not cells_to_plot_column.any():
-                error_message = (
-                    'no cells were selected to be plotted: '
-                    'cells_to_plot_column is all-False')
-                raise ValueError(error_message)
+            if cells_to_plot_column is not None:
+                if not cells_to_plot_column.any():
+                    error_message = (
+                        'no cells were selected to be plotted: '
+                        'cells_to_plot_column is all-False')
+                    raise ValueError(error_message)
+                if cells_to_plot_column.all():
+                    cells_to_plot_column = None
 
         # If `color_column` was specified, check that it either discrete
         # (String, Enum, or Categorical) or quantitative (integer or
@@ -19192,7 +19115,8 @@ class SingleCell:
         if np.isnan(embedding).any():
             error_message = \
                 f'the embedding at obsm[{embedding_key!r}] contains NaNs; '
-            if cells_to_plot_column is None and 'passed_QC' in self._obs:
+            if original_cells_to_plot_column is None and \
+                    'passed_QC' in self._obs:
                 error_message += (
                     'did you forget to set QC_column to None when creating the '
                     'embedding, to match the fact that you set '
