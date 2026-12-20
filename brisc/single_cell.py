@@ -45,7 +45,7 @@ import_cython({
     'knn': ('knn', 'label_transfer', 'sort_clusters', 'invert_permutation'),
     'leiden': 'leiden',
     'normalize': ('normalize_csc', 'normalize_csr'),
-    'pca': 'irlba',
+    'pca': 'pca',
     'pseudobulk_and_markers': (
         'get_detection_rate', 'get_detection_rate_and_fold_change',
         'get_detection_rate_and_fold_change_and_pareto_candidates',
@@ -6608,6 +6608,7 @@ class SingleCell:
             obs = pl.concat(obs_list)
         check_unique_names(obs[:, 0], 'obs_names', num_threads)
         if X_present:
+            X = None
             needs_gene_subset = gene_indices_list is not None and \
                 any(indices is not None for indices in gene_indices_list)
             if all(isinstance(dataset._X, csr_array) for dataset in datasets):
@@ -6636,13 +6637,6 @@ class SingleCell:
                         num_threads=num_threads, column_maps=column_maps,
                         num_minor=num_common_genes
                         if column_maps is not None else None)
-                else:
-                    X = sparse_major_stack([
-                        dataset._X if indices is None else
-                        dataset._X[:, indices]
-                        for dataset, indices in zip(
-                            datasets, gene_indices_list)],
-                        num_threads=num_threads)
             elif all(isinstance(dataset._X, csc_array)
                      for dataset in datasets):
                 X = sparse_minor_stack(
@@ -6651,13 +6645,22 @@ class SingleCell:
                     row_indices=gene_indices_list
                     if needs_gene_subset else None,
                     num_major=num_common_genes if needs_gene_subset else None)
-            else:
-                Xs = [dataset._X.tocsr()
-                      if isinstance(dataset._X, csc_array) else dataset._X
-                      for dataset in datasets]
-                if needs_gene_subset:
-                    Xs = [X if indices is None else X[:, indices]
-                          for X, indices in zip(Xs, gene_indices_list)]
+            if X is None:
+                original_num_threads = [
+                    dataset._X._num_threads for dataset in datasets]
+                try:
+                    for dataset in datasets:
+                        dataset._X._num_threads = num_threads
+                    Xs = [dataset._X.tocsr()
+                          if isinstance(dataset._X, csc_array) else dataset._X
+                          for dataset in datasets]
+                    if needs_gene_subset:
+                        Xs = [X if indices is None else X[:, indices]
+                              for X, indices in zip(Xs, gene_indices_list)]
+                finally:
+                    for dataset, dataset_num_threads in zip(
+                            datasets, original_num_threads):
+                        dataset._X._num_threads = dataset_num_threads
                 X = sparse_major_stack(Xs, num_threads=num_threads)
         else:
             X = None
@@ -7088,18 +7091,36 @@ class SingleCell:
                         num_minor=num_common_cells
                         if column_maps is not None else None)
                 else:
-                    X = sparse_major_stack([
-                        dataset._X if indices is None else dataset._X[indices]
-                        for dataset, indices in zip(
-                            datasets, cell_indices_list)],
-                        num_threads=num_threads)
+                    original_num_threads = [
+                        dataset._X._num_threads for dataset in datasets]
+                    try:
+                        for dataset in datasets:
+                            dataset._X._num_threads = num_threads
+                        Xs = [dataset._X if indices is None else
+                              dataset._X[indices]
+                              for dataset, indices in zip(
+                                  datasets, cell_indices_list)]
+                    finally:
+                        for dataset, dataset_num_threads in zip(
+                                datasets, original_num_threads):
+                            dataset._X._num_threads = dataset_num_threads
+                    X = sparse_major_stack(Xs, num_threads=num_threads)
             else:
-                Xs = [dataset._X.tocsr()
-                      if isinstance(dataset._X, csc_array) else dataset._X
-                      for dataset in datasets]
-                if needs_cell_subset:
-                    Xs = [X if indices is None else X[indices]
-                          for X, indices in zip(Xs, cell_indices_list)]
+                original_num_threads = [
+                    dataset._X._num_threads for dataset in datasets]
+                try:
+                    for dataset in datasets:
+                        dataset._X._num_threads = num_threads
+                    Xs = [dataset._X.tocsr()
+                          if isinstance(dataset._X, csc_array) else dataset._X
+                          for dataset in datasets]
+                    if needs_cell_subset:
+                        Xs = [X if indices is None else X[indices]
+                              for X, indices in zip(Xs, cell_indices_list)]
+                finally:
+                    for dataset, dataset_num_threads in zip(
+                            datasets, original_num_threads):
+                        dataset._X._num_threads = dataset_num_threads
                 X = sparse_minor_stack(Xs, num_threads=num_threads)
         else:
             X = None
@@ -12190,14 +12211,11 @@ class SingleCell:
                         Sequence[SingleCellColumn] | None = 'highly_variable',
             PC_key: str = 'pca',
             num_PCs: int | np.integer = 50,
-            subspace_size: int | np.integer = 100,
             tolerance: int | np.integer | float | np.floating = 1e-6,
             max_iterations: int | np.integer = 100,
-            chunk_size: int | np.integer = 1024,
             seed: int | np.integer = 0,
             scale: bool = True,
             max_value: int | np.integer | float | np.floating | None = 10,
-            match_parallel: bool = False,
             overwrite: bool = False,
             verbose: bool = False,
             num_threads: int | np.integer | None = None) -> \
@@ -12208,10 +12226,6 @@ class SingleCell:
         Requires normalized counts, so must be run after `normalize()`. By
         default, only the highly variable genes from `hvg()` are used to
         compute PCs.
-
-        Uses approximate singular value decomposition (SVD) via the Implicitly
-        Restarted Lanczos Bidiagonalization Algorithm (IRLBA). Seurat uses a
-        different implementation of the same IRLBA algorithm.
 
         Args:
             others: optional SingleCell datasets to jointly compute principal
@@ -12240,29 +12254,15 @@ class SingleCell:
             PC_key: the key of `obsm` where the principal components will be
                     stored
             num_PCs: the number of top principal components to calculate
-            subspace_size: the size of the Krylov subspace used by IRLBA when
-                           calculating PCs. Must be greater than `num_PCs` (or
-                           equal to `num_PCs` if `num_PCs` equals
-                           `min(num_cells, num_genes)`), and about twice
-                           `num_PCs` is recommended. `subspace_size` will be
-                           automatically clipped to at most the minimum of the
-                           number of cells and the number of genes.
             tolerance: the relative tolerance (expressed as the ratio of a
                        singular value's residual to the maximum singular value)
-                       required to deem a singular value converged. IRLBA will
-                       stop early, before `max_iterations` iterations, if all
-                       singular values have converged.
-            max_iterations: the maximum number of iterations to run IRLBA for,
+                       required to deem a singular value converged. `pca()`
+                       will stop early, before `max_iterations` iterations, if
+                       all singular values have converged.
+            max_iterations: the maximum number of iterations to run for,
                             stopping early if all singular values have
                             converged (see `tolerance`)
-            chunk_size: the number of rows per fixed block in deterministic
-                        parallel reductions. Used to parallelize operations
-                        like mean and norm that would otherwise be serial.
-                        Block boundaries are fixed regardless of thread count,
-                        ensuring floating-point identical results.
-            seed: the random seed to use when initializing the PCs, via R's
-                  [`set.seed()`](https://stat.ethz.ch/R-manual/R-devel/library/base/html/Random.html)
-                  function
+            seed: the random seed to use when initializing the Krylov subspace
             scale: if `True` (the default), scale each gene to unit variance
                    as well as zero mean before computing PCs, like Seurat's
                    `ScaleData()`. If `False`, only mean-center each gene, like
@@ -12272,22 +12272,6 @@ class SingleCell:
                        `[-max_value, max_value]`, like Scanpy's
                        `scale(max_value=10)`. Set to `None` to disable
                        clipping. Ignored when `scale=False`.
-            match_parallel: if `False`, use a different order of operations for
-                            single-threaded PCA. This gives a moderate (~2x)
-                            boost in single-threaded performance, and lower
-                            memory usage, at the cost of no longer exactly
-                            matching the PCs produced by the multithreaded
-                            version (due to differences in floating-point error
-                            arising from the different order of operations).
-                            When `match_parallel=False`, `pca()` will also give
-                            slightly different results when run with CSR vs CSC
-                            input; when multiple datasets are provided with a
-                            mix of CSR and CSC formats, all datasets are
-                            converted to the format shared by the most total
-                            cells across datasets. If `True`, exactly match the
-                            results of the multithreaded version when
-                            `num_threads=1`. Must be `False` unless
-                            `num_threads=1`.
             overwrite: if `True`, overwrite `PC_key` if already present in
                        obsm, instead of raising an error
             verbose: whether to print a message when the singular values did
@@ -12374,14 +12358,6 @@ class SingleCell:
         check_type(num_PCs, 'num_PCs', int, 'a positive integer')
         check_bounds(num_PCs, 'num_PCs', 1)
 
-        # Check that `subspace_size` is a positive integer, and ≥ `num_PCs`
-        check_type(subspace_size, 'subspace_size', int, 'a positive integer')
-        if subspace_size < num_PCs:
-            error_message = (
-                f'subspace_size is {subspace_size:,}, but must be ≥ num_PCs '
-                f'({num_PCs:,})')
-            raise ValueError(error_message)
-
         # Check that `tolerance` is a positive number
         check_type(tolerance, 'tolerance', (int, float), 'a positive number')
         check_bounds(tolerance, 'tolerance', 0, left_open=True)
@@ -12389,10 +12365,6 @@ class SingleCell:
         # Check that `max_iterations` is a positive integer
         check_type(max_iterations, 'max_iterations', int, 'a positive integer')
         check_bounds(max_iterations, 'max_iterations', 1)
-
-        # Check that `chunk_size` is a positive integer
-        check_type(chunk_size, 'chunk_size', int, 'a positive integer')
-        check_bounds(chunk_size, 'chunk_size', 1)
 
         # Check that `seed` is an integer
         check_seed(seed)
@@ -12405,14 +12377,6 @@ class SingleCell:
         # `os.cpu_count()`.
         num_threads = process_num_threads(
             num_threads, default=self._num_threads)
-
-        # Check that `match_parallel` is Boolean, and `False` unless
-        # `num_threads=1`
-        check_type(match_parallel, 'match_parallel', bool, 'Boolean')
-        if match_parallel and num_threads != 1:
-            error_message = \
-                'match_parallel must be False unless num_threads is 1'
-            raise ValueError(error_message)
 
         # Check that `scale` is Boolean
         check_type(scale, 'scale', bool, 'Boolean')
@@ -12427,87 +12391,44 @@ class SingleCell:
 
         # Get the matrix to compute PCA across: a sparse matrix of counts for
         # highly variable genes (or all genes, if `hvg_column` is `None`)
-        # across cells passing QC. Use `X[np.ix_(rows, columns)]` as a faster,
-        # more memory-efficient alternative to `X[rows][:, columns]`.
-        original_num_threads = self._X._num_threads
-        try:
-            self._X._num_threads = num_threads
-            if others:
-                # The use of `align_frames` here is a bit wasteful memory-wise,
-                # because it creates an identical `'gene'` column for every
-                # DataFrame in `genes_and_indices`. Fortunately, it's only one
-                # small string column per dataset.
-                genes_and_indices = pl.align_frames(
-                    (dataset._var
-                     .with_columns(_SingleCell_index=pl.int_range(
-                         pl.len(), dtype=pl.UInt32))
-                     .pipe(lambda df, hvg_col=hvg_col: df.filter(hvg_col)
-                           if hvg_col is not None else df)
-                     .select('_SingleCell_index', gene=dataset.var_names.name)
-                     for dataset, hvg_col in zip(datasets, hvg_columns)),
-                     on='gene', how='inner')
-                gene_indices = (df['_SingleCell_index'].to_numpy()
-                                for df in genes_and_indices)
-                if QC_column is None:
-                    Xs = [dataset._X[:, genes]
-                          for dataset, genes in zip(datasets, gene_indices)]
-                else:
-                    Xs = [dataset._X[np.ix_(QC_col.to_numpy(), genes)]
-                          if QC_col is not None else dataset._X[:, genes]
-                          for dataset, genes, QC_col in
-                          zip(datasets, gene_indices, QC_columns)]
-            else:
-                if QC_column is None:
-                    if hvg_column is None:
-                        Xs = [dataset._X for dataset in datasets]
-                    else:
-                        Xs = [dataset._X[:, hvg_col.to_numpy()]
-                              if hvg_col is not None else dataset._X
-                              for dataset, hvg_col in
-                              zip(datasets, hvg_columns)]
-                else:
-                    if hvg_column is None:
-                        Xs = [dataset._X[QC_col.to_numpy()]
-                              if QC_col is not None else dataset._X
-                              for dataset, QC_col in zip(datasets, QC_columns)]
-                    else:
-                        Xs = [(dataset._X[np.ix_(QC_col.to_numpy(),
-                                                 hvg_col.to_numpy())]
-                               if QC_col is not None else
-                               dataset._X[:, hvg_col.to_numpy()])
-                              if hvg_col is not None else
-                              (dataset._X[QC_col.to_numpy()]
-                               if QC_col is not None else dataset._X)
-                              for dataset, QC_col, hvg_col in
-                              zip(datasets, QC_columns, hvg_columns)]
-        finally:
-            self._X._num_threads = original_num_threads
-        num_cells_per_dataset = np.array([X.shape[0] for X in Xs])
-        if len(Xs) == 1:
-            X = Xs[0]
-        elif all(isinstance(X, csr_array) for X in Xs):
-            X = sparse_major_stack(Xs, num_threads=num_threads)
-        elif all(isinstance(X, csc_array) for X in Xs):
-            X = sparse_minor_stack(Xs, num_threads=num_threads)
+        # across cells passing QC, stacked across datasets. When there are
+        # multiple datasets, use the highly variable genes present in all of
+        # them. Rather than subsetting and stacking each dataset's `X` here,
+        # get each dataset's cells passing QC (`rows_per_dataset`, or `None` if
+        # all pass) and genes (`gene_indices`, or `None` if all genes are
+        # used), and let Cython copy the subset directly.
+        if others:
+            # The use of `align_frames` here is a bit wasteful memory-wise,
+            # because it creates an identical `'gene'` column for every
+            # DataFrame in `genes_and_indices`. Fortunately, it's only one
+            # small string column per dataset.
+            genes_and_indices = pl.align_frames(
+                (dataset._var
+                 .with_columns(_SingleCell_index=pl.int_range(
+                     pl.len(), dtype=pl.UInt32))
+                 .pipe(lambda df, hvg_col=hvg_col: df.filter(hvg_col)
+                       if hvg_col is not None else df)
+                 .select('_SingleCell_index', gene=dataset.var_names.name)
+                 for dataset, hvg_col in zip(datasets, hvg_columns)),
+                 on='gene', how='inner')
+            gene_indices = [df['_SingleCell_index'].to_numpy()
+                            for df in genes_and_indices]
         else:
-            # Mix of CSR and CSC: convert to whichever format has the most
-            # total cells in that format, to reduce the number of datasets that
-            # need to be flipped
-            total_cells = num_cells_per_dataset.sum()
-            total_csr = sum(X.shape[0] for X in Xs if isinstance(X, csr_array))
-            if total_csr / total_cells > 0.5:  # more CSR than CSC
-                X = sparse_major_stack([
-                    X.tocsr() if isinstance(X, csc_array) else X for X in Xs],
-                    num_threads=num_threads)
-            else:
-                X = sparse_minor_stack([
-                    X.tocsc() if isinstance(X, csr_array) else X for X in Xs],
-                    num_threads=num_threads)
-        del Xs
+            hvg_col = hvg_columns[0]
+            gene_indices = [None if hvg_col is None or hvg_col.all() else
+                            np.flatnonzero(hvg_col.to_numpy())]
+        num_genes = self._X.shape[1] if gene_indices[0] is None else \
+            len(gene_indices[0])
+        rows_per_dataset = []
+        for QC_col in QC_columns:
+            QC = None if QC_col is None else QC_col.to_numpy()
+            rows_per_dataset.append(None if QC is None or QC.all() else
+                                    np.flatnonzero(QC).astype(np.uint32))
+        num_cells = sum(len(dataset) if rows is None else len(rows)
+                        for dataset, rows in zip(datasets, rows_per_dataset))
 
         # Check that the number of cells and genes are ≥ `num_PCs`, and that
         # there are at least two cells and two genes even if `num_PCs` is 1
-        num_cells, num_genes = X.shape
         if num_cells < num_PCs:
             error_message = (
                 f'num_PCs is {num_PCs:,}, but must be ≤ the number of cells '
@@ -12529,18 +12450,6 @@ class SingleCell:
                 f'calculated')
             raise ValueError(error_message)
 
-        # Clip `subspace_size` to `min(num_cells, num_genes)` and verify
-        # `subspace_size > num_PCs` unless
-        # `num_PCs == min(num_cells, num_genes)`
-        min_dim = min(num_cells, num_genes)
-        subspace_size = min(subspace_size, min_dim)
-        if subspace_size == num_PCs and num_PCs < min_dim:
-            error_message = (
-                f'subspace_size is {subspace_size:,}, which must be greater '
-                f'than num_PCs ({num_PCs:,}) when num_PCs is less than '
-                f'min(num_cells, num_genes) ({min_dim:,})')
-            raise ValueError(error_message)
-
         # We want to perform SVD on `X`, scaled to zero mean and unit variance.
         # Key ideas:
         # 1. Because `X` is a sparse matrix, mean-centering cannot be done
@@ -12548,155 +12457,68 @@ class SingleCell:
         #    done in the conventional way.
         # 2. Fortunately, we can represent scaling as a matrix product:
         #    `scale(X) = C @ X @ W`, where `W` is a diagonal matrix of the
-        #    standard deviations for each column (gene) and `C` is a "centering
-        #    matrix" that, when applied to any vector or matrix, yields the
-        #    mean-centered version of it.
-        # 3. We need to calculate the matrix-vector product of our operator
-        #    with some vector `V`, i.e. `scale(X) @ V`. Using the formula from
-        #    point #2, this is equivalent to `C @ X @ W @ V`. Since `W` is
-        #    diagonal, this is equivalent to `C @ (X @ (V / diag(W)))`. In
-        #    other words:
-        #    - divide `V` (which has length `num_genes)` elementwise by
-        #      `diag(W)`, the genewise standard deviations
-        #    - matrix-vector multiply by `X`
-        #    - mean-center the resulting vector, which has length `num_cells`
-        # 4. We also need to calculate `scale(X).T @ V` for the `rmatvec()`
-        #    part of our operator. Rewriting as `W.T @ X @ C.T @ V` and
-        #    leveraging the fact that `C` turns out to be symmetric (as is `W`,
-        #    since it's diagonal), this is equivalent to
-        #    `(X @ (C @ V)) / diag(W)`. In other words:
-        #    - mean-center `V`, which has length `num_cells`
-        #    - matrix-vector multiply by `X.T`
-        #    - divide the result (which has length `num_genes)` elementwise by
-        #      `diag(W)`, the genewise standard deviations
-        # 5. CSR matrix-vector multiplication can be done efficiently
-        #    multithreaded, but CSC can't. This is problematic because,
-        #    regardless of whether `X` is a CSR or a CSC matrix, we need to do
-        #    some multiplications involving `X.T` and others involving `X`. So
-        #    if `X` is CSR, the `X.T` multiplications will be single-threaded
-        #    since `X.T` is a CSC matrix. If `X` is CSC, the `X`
-        #    multiplications will be single-threaded. So one of the two
-        #    multiplications will always be single-threaded. There are hundreds
-        #    of these matrix-vector multiplications and they take up a large
-        #    majority of the total runtime for PCA, so not being able to fully
-        #    multithread them is a huge disadvantage.
-        # 6. To address the issue in the previous point, make both a CSR and a
-        #    CSC copy of `X` when running PCA in parallel. The first
-        #    multiplication (involving `X.T`) will use the CSC copy of `X`, but
-        #    plugged into the CSR matrix-vector multiplication function. The
-        #    second multiplication (involving `X`) will use CSR multiplication
-        #    as normal. This works because plugging a CSC copy of `X` into a
-        #    matrix-vector multiplication routine designed for CSR matrices (or
-        #    vice versa) is equivalent to multiplying by `X.T` instead of `X`.
-        #    The result: both matrix multiplications can be done in parallel.
-        #    This also has the nice side benefit that the final result is the
-        #    same regaredless of whether the counts are input as CSR or CSC.
-        # 7. When running single-threaded with `faster_single_threaded=True`,
-        #    however, just use whichever version of `X` (CSR or CSC) we happen
-        #    to have available, to avoid the runtime and memory overhead of
-        #    creating both versions. However, this means that CSR and CSC no
-        #    longer give exactly the same PCs, due to differences in
-        #    floating-point error.
-        # 8. When calculating the scaled variance for each gene, use the CSC
-        #    version of `X` if available, for speed. Zero out genes with tiny
-        #    standard deviations (less than 1e-8) so constant genes cannot
-        #    amplify floating-point noise.
-        # 9. In the parallel code path, all U columns produced by the matvec
-        #    are zero-mean by construction (the centering matrix is applied).
-        #    Reorthogonalization subtracts a linear combination of previous
-        #    zero-mean columns, preserving zero-mean. Scaling by 1/alpha
-        #    preserves zero-mean. This invariant enables two optimizations:
-        #    (a) the matvec can skip mean-centering and defer it to a fused
-        #    pass that also performs reorthogonalization and norm computation;
-        #    (b) the rmatvec can avoid materializing a centered copy of U[:, j]
-        #    by instead computing `X.T @ U[:, j] - mean(U[:, j]) * col_sums`
-        #    (correcting any residual floating-point drift in `mean(U[:, j])`).
-        #    Note: this optimization changes the floating-point result versus
-        #    the single-threaded path (which does redundant mean-centering),
-        #    but match_parallel=True is not allowed when num_threads > 1, so
-        #    the parallel path only has to be self-consistent across thread
-        #    counts.
-        # 10. Clipping the scaled data to `[-max_value, max_value]` isn't
-        #     linear, so it can't be folded into `W`. But it's the same as
-        #     clipping each gene's values to `mean ± max_value * stddev` before
-        #     scaling, leaving `W` unchanged. All of a gene's zeros clip to the
-        #     same value, so subtracting that value from its non-zero values
-        #     keeps `X` sparse and only shifts the gene by a constant, which
-        #     `C` removes. So clipping only changes the non-zero values of `X`,
-        #     along with the column sums from point #9. `X` is usually a
-        #     temporary subset of the datasets' `X`, in which case it can be
-        #     clipped in-place.
+        #    inverse standard deviations for each column (gene) and `C` is a
+        #    "centering matrix" that, when applied to any vector or matrix,
+        #    yields the mean-centered version of it.
+        # 3. The PCs are `scale(X) @ V`, where the columns of `V` are the top
+        #    eigenvectors of the `num_genes × num_genes` covariance matrix
+        #    `scale(X).T @ scale(X) = W @ X.T @ C @ X @ W` (using the fact that
+        #    `C` and `W` are symmetric and `C @ C = C`). We find them with a
+        #    block Krylov method, which only needs to multiply the covariance
+        #    matrix by blocks of 16 vectors at a time.
+        # 4. Each such multiplication can be done in a single pass over `X`,
+        #    which must be CSR: for each cell, multiply its row of `X` by the
+        #    block (scaled by `W` and offset to apply `C`), then multiply the
+        #    result by the row's transpose and add it to the output. This
+        #    parallelizes over cells, so `X` is copied to CSR even if it's CSC.
+        #    Splitting cells into a fixed number of blocks, each with its own
+        #    partial sums that are always added up in the same order, gives
+        #    the same PCs regardless of the number of threads.
+        # 5. Clipping the scaled data to `[-max_value, max_value]` isn't
+        #    linear, so it can't be folded into `W`. But it's the same as
+        #    clipping each gene's values to `mean ± max_value * stddev` before
+        #    scaling, leaving `W` unchanged. All of a gene's zeros clip to the
+        #    same value, so subtracting that value from its non-zero values
+        #    keeps `X` sparse and only shifts the gene by a constant, which
+        #    `C` removes. So clipping only changes the non-zero values of `X`,
+        #    along with the gene means used by `C`. `X` is always a copy, so
+        #    it can be clipped in-place.
 
-        # Get the data, indices and indptr to be used for the matvec and
-        # rmatvec. When `match_parallel=True`, this requires calculating the
-        # "opposite" version of the array (CSC if `X` is CSR, CSR if CSC).
-        is_csr = isinstance(X, csr_array)
-        if is_csr:
-            # `X` is CSR, so always use CSR for the matvec. If `num_threads=1`
-            # and `match_parallel=False`, use CSR for the rmatvec as well,
-            # otherwise use CSC for the rmatvec to enable paralellism.
-            data_matvec = X.data
-            indices_matvec = X.indices
-            indptr_matvec = X.indptr
-            if num_threads == 1 and not match_parallel:
-                data_rmatvec = data_matvec
-                indices_rmatvec = indices_matvec
-                indptr_rmatvec = indptr_matvec
+        # Get each dataset's `X`, with sorted indices if it's CSC, and the
+        # index in the subset of each of its genes (`column_map`, or -1 if
+        # absent; `None` if all genes are used)
+        Xs = []
+        column_maps = []
+        for dataset, genes in zip(datasets, gene_indices):
+            X = dataset._X
+            if isinstance(X, csc_array) and not X.has_sorted_indices:
+                original_num_threads = X._num_threads
+                try:
+                    X._num_threads = num_threads
+                    X = X.copy()
+                    X.sort_indices()
+                finally:
+                    dataset._X._num_threads = original_num_threads
+            Xs.append(X)
+            if genes is None:
+                column_maps.append(None)
             else:
-                X_csc = X.tocsc()
-                data_rmatvec = X_csc.data
-                indices_rmatvec = X_csc.indices
-                indptr_rmatvec = X_csc.indptr
-        else:
-            # `X` is CSC, so always use CSC for the rmatvec. If `num_threads=1`
-            # and `match_parallel=False`, use CSC for the matvec as well,
-            # otherwise use CSR for the matvec to enable paralellism.
-            data_rmatvec = X.data
-            indices_rmatvec = X.indices
-            indptr_rmatvec = X.indptr
-            if num_threads == 1 and not match_parallel:
-                data_matvec = data_rmatvec
-                indices_matvec = indices_rmatvec
-                indptr_matvec = indptr_rmatvec
-            else:
-                X_csr = X.tocsr()
-                data_matvec = X_csr.data
-                indices_matvec = X_csr.indices
-                indptr_matvec = X_csr.indptr
+                column_map = np.full(X.shape[1], -1, dtype=np.int32)
+                column_map[genes] = np.arange(num_genes, dtype=np.int32)
+                column_maps.append(column_map)
 
-        # Get whether `data_matvec` and `data_rmatvec` can be clipped in-place:
-        # `X.data` can unless it's one of the datasets' `X` or a view of it,
-        # while the output of `X.tocsc()` or `X.tocsr()` always can
-        can_mutate_X = X.data.flags.writeable and not any(
-            np.may_share_memory(X.data, dataset._X.data)
-            for dataset in datasets)
-        can_mutate_matvec = data_matvec is not X.data or can_mutate_X
-        can_mutate_rmatvec = data_rmatvec is not X.data or can_mutate_X
-
-        # Run PCA with irlba
-        PCs = numa_zeros((num_cells, num_PCs), dtype=np.float32,
-                         num_threads=num_threads)
-        original_num_threads = X._num_threads
-        X._num_threads = num_threads
-        try:
-            with threadpool_limits(
-                    1, user_api=None if num_threads == 1 else 'blas'):
-                num_cells, num_genes = X.shape
-                converged = irlba(
-                    data_matvec=data_matvec, indices_matvec=indices_matvec,
-                    indptr_matvec=indptr_matvec, data_rmatvec=data_rmatvec,
-                    indices_rmatvec=indices_rmatvec,
-                    indptr_rmatvec=indptr_rmatvec, num_cells=num_cells,
-                    num_genes=num_genes, k=num_PCs,
-                    subspace_size=subspace_size, tolerance=tolerance,
-                    max_iterations=max_iterations, seed=seed, scale=scale,
-                    clip=clip, max_value=max_value if clip else 0,
-                    can_mutate_matvec=can_mutate_matvec,
-                    can_mutate_rmatvec=can_mutate_rmatvec,
-                    match_parallel=match_parallel, is_csr=is_csr,
-                    num_threads=num_threads, chunk_size=chunk_size, PCs=PCs)
-        finally:
-            X._num_threads = original_num_threads
+        # Run PCA
+        PCs = numa_zeros((sum(len(dataset) for dataset in datasets), num_PCs),
+                         dtype=np.float32, num_threads=num_threads)
+        with threadpool_limits(
+                1, user_api=None if num_threads == 1 else 'blas'):
+            converged = pca(
+                Xs=Xs, column_maps=column_maps,
+                rows_per_dataset=rows_per_dataset, num_genes=num_genes,
+                num_PCs=num_PCs, tolerance=tolerance,
+                max_iterations=max_iterations, seed=seed, scale=scale,
+                clip=clip, max_value=max_value if clip else 0,
+                num_threads=num_threads, PCs=PCs)
 
         # Print a message if PCs did not converge and `verbose=True`
         if not converged and verbose:
@@ -12706,35 +12528,17 @@ class SingleCell:
 
         # Store each dataset's PCs in its `obsm`
         if not others:  # just one dataset
-            QC_col = QC_columns[0]
-            # If `QC_col` is not `None`, back-project from QCed cells to all
-            # cells, filling with `NaN`
-            if QC_col is not None:
-                PCs_QCed = PCs
-                PCs = np.full((len(self), PCs_QCed.shape[1]), np.nan,
-                              dtype=np.float32)
-                PCs[QC_col.to_numpy()] = PCs_QCed
             return SingleCell(
                 X=self._X, obs=self._obs, var=self._var,
                 obsm=self._obsm | {PC_key: PCs}, varm=self._varm,
                 obsp=self._obsp, varp=self._varp, uns=self._uns,
                 num_threads=self._num_threads)
         else:
-            for dataset_index, (dataset, QC_col, num_cells, end_index) in \
-                    enumerate(zip(datasets, QC_columns, num_cells_per_dataset,
-                                  num_cells_per_dataset.cumsum())):
-                start_index = end_index - num_cells
+            end_index = 0
+            for dataset_index, dataset in enumerate(datasets):
+                start_index = end_index
+                end_index += len(dataset)
                 dataset_PCs = PCs[start_index:end_index]
-
-                # If `QC_col` is not `None` for this dataset, back-project from
-                # QCed cells to all cells, filling with `NaN`
-                if QC_col is not None:
-                    dataset_PCs_QCed = dataset_PCs
-                    dataset_PCs = np.full((len(dataset),
-                                           dataset_PCs_QCed.shape[1]), np.nan,
-                                          dtype=np.float32)
-                    dataset_PCs[QC_col.to_numpy()] = dataset_PCs_QCed
-
                 datasets[dataset_index] = SingleCell(
                     X=dataset._X, obs=dataset._obs, var=dataset._var,
                     obsm=dataset._obsm | {PC_key: dataset_PCs},

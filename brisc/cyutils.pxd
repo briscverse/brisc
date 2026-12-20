@@ -110,6 +110,21 @@ cdef extern from * nogil:
     void CPU_PAUSE()
 
 
+cdef extern from * nogil:
+    """
+    #if defined(_MSC_VER)
+    #define NOINLINE_VOID __declspec(noinline) void
+    #else
+    #define NOINLINE_VOID __attribute__((noinline, unused)) void
+    #endif
+    """
+    # A return type that keeps the compiler from inlining a function. Use it
+    # for functions with hot loops that are called from a large parallel
+    # region: the compiler inlines any static function called only once, and
+    # in a function that large, it can vectorize them poorly.
+    ctypedef void noinline_void "NOINLINE_VOID"
+
+
 cdef extern from "<thread>" nogil:
     void thread_yield "std::this_thread::yield" () noexcept
 
@@ -168,10 +183,10 @@ cdef inline (unsigned, unsigned) get_thread_offset(
     # same number of sparse matrix elements.
 
     cdef unsigned start, end, num_major = indptr.shape[0] - 1
-    cdef unsigned long long num_elements_per_thread = \
-        indptr[num_major] / num_threads, \
-        num_elements_start = thread_index * num_elements_per_thread, \
-        num_elements_end = (thread_index + 1) * num_elements_per_thread
+    cdef unsigned long long base = indptr[0], \
+        num_elements_per_thread = (indptr[num_major] - base) / num_threads, \
+        num_elements_start = base + thread_index * num_elements_per_thread, \
+        num_elements_end = base + (thread_index + 1) * num_elements_per_thread
 
     start = 0 if thread_index == 0 else min(
         <unsigned>(lower_bound(&indptr[0], &indptr[0] + indptr.shape[0],
@@ -194,12 +209,12 @@ cdef inline void get_thread_offsets(const signed_integer[::1] indptr,
     # contain the end index.
 
     cdef unsigned thread_index, num_major = indptr.shape[0] - 1
-    cdef unsigned long long num_elements_start, \
-        num_elements_per_thread = indptr[num_major] / num_threads
+    cdef unsigned long long num_elements_start, base = indptr[0], \
+        num_elements_per_thread = (indptr[num_major] - base) / num_threads
 
     thread_offsets[0] = 0
     for thread_index in range(1, num_threads):
-        num_elements_start = thread_index * num_elements_per_thread
+        num_elements_start = base + thread_index * num_elements_per_thread
         thread_offsets[thread_index] = min(
             <unsigned>(lower_bound(&indptr[0], &indptr[0] + indptr.shape[0],
                                    num_elements_start) - &indptr[0]),

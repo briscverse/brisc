@@ -93,12 +93,12 @@ def sc_norm_col_csc(sc_norm_col):
 
 @pytest.fixture(scope="session")
 def sc_pca(sc_norm):
-    return sc_norm.pca(num_threads=1, match_parallel=True)
+    return sc_norm.pca(num_threads=1)
 
 
 @pytest.fixture(scope="session")
 def sc_pca_col(sc_norm_col):
-    return sc_norm_col.pca(num_threads=1, match_parallel=True)
+    return sc_norm_col.pca(num_threads=1)
 
 
 @pytest.fixture(scope="session")

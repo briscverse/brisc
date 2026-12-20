@@ -277,14 +277,6 @@ sc = sc.normalize(inplace=True)
 sc = sc.pca()
 ```
 
-:::{note}
-When running single-threaded (`num_threads=1`), brisc's PCA defaults to a different order of operations than the multi-threaded path. It's roughly twice as fast and uses less memory, but the floating-point output differs slightly from the multi-threaded run. Pass `match_parallel=True` (only valid with `num_threads=1`) to get identical results to a multi-threaded run:
-
-```python
-sc = sc.pca(num_threads=1, match_parallel=True)
-```
-:::
-
 :::{dropdown} Integrating batches
 If your data spans several batches (different samples, donors, or runs), integrate them by adding {meth}`~brisc.SingleCell.harmonize` after PCA — it removes the batch differences from the PCs into `obsm['harmony']`. When doing this, specify `PC_key='harmony'` to all subsequent steps that require PCs, so that they use the harmonized PCs instead of the raw ones:
 

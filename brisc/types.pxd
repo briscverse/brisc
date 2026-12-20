@@ -32,6 +32,11 @@ ctypedef fused signed_integer2:
     long long
 
 
+ctypedef fused column_index:
+    unsigned short
+    int
+
+
 ctypedef fused unsigned_code:
     unsigned char
     unsigned short
