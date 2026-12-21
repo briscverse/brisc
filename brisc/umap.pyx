@@ -7,9 +7,10 @@ from libc.limits cimport UINT_MAX
 from libc.math cimport M_PI
 from libc.string cimport memcpy
 from libcpp.vector cimport vector
-from .cyutils cimport PREFETCH, atan2, atomic_or, cos, exp, fill, \
-    get_thread_offsets, log, log10, log2, pow, rand, randint, random_uniform, \
-    sin, sort, sqrt, srand, tanh, update_cell_embedding_adam
+from .cyutils cimport PREFETCH, atan2, atomic_or, ceil, cos, exp, fill, \
+    floor, get_thread_offsets, log, log10, log2, nearbyint, noinline_void, \
+    nth_element, pow, randint, random_uniform, sin, sort, sqrt, srand, tanh, \
+    update_cell_embedding_adam, upper_bound
 from .numa cimport numa_vector, uninitialized_vector
 from .types cimport long_long_, unsigned_, unsigned_long_long_
 
@@ -159,51 +160,30 @@ cdef inline void umap_union_weights(const unsigned[:, ::1] neighbors,
                 forward_weights[neighbor_index] * weight
 
 
-cdef inline void umap_fuzzy_graph(const unsigned[:, ::1] neighbors,
-                                  const float[:, ::1] distances,
-                                  const unsigned num_pruning_iterations,
-                                  numa_vector[long long]& indptr,
-                                  numa_vector[unsigned]& indices,
-                                  numa_vector[float]& weights,
-                                  bint& too_large,
-                                  bint& self_neighbors,
-                                  unsigned num_threads):
-    # Build UMAP's fuzzy simplicial set: convert each cell's nearest-neighbor
-    # distances to directed membership weights `w_ij`, symmetrize them with the
-    # fuzzy union `w_ij + w_ji - w_ij * w_ji`, and prune small weights. Each
-    # row of the resulting CSR graph lists the cell's own nearest neighbors (in
-    # order), followed by the cells that have it as a nearest neighbor but are
-    # not among its own nearest neighbors (in ascending order).
-
-    cdef unsigned cell, neighbor, neighbor_index, source, thread_index, \
-        start, end, iteration, num_cells = neighbors.shape[0], \
-        num_neighbors = neighbors.shape[1]
-    cdef long long position
-    cdef unsigned long long edge, output_position, num_kept, total, \
-        num_edges = <unsigned long long> num_cells * num_neighbors
-    cdef float distance, rho, mean_distance, distance_sum, weight_sum, \
-        low, middle, high, threshold, \
-        target = log2(<float> (num_neighbors + 1))
-    cdef float* forward_weights
-    cdef uninitialized_vector[float] forward_weights_buffer
-    cdef uninitialized_vector[unsigned] thread_offsets
-    cdef uninitialized_vector[unsigned long long] thread_num_edges
-    cdef numa_vector[float] directed_weights_buffer
-    cdef numa_vector[long long] reverse_indptr_buffer
-    cdef numa_vector[unsigned long long] reverse_buffer
-    cdef float[::1] directed_weights
-    cdef long long[::1] reverse_indptr
-    cdef unsigned long long[::1] reverse
-
-    # Convert each cell's nearest-neighbor distances to directed weights, as in
-    # umap-learn's `smooth_knn_dist()`: subtract the distance to the nearest
-    # neighbor (`rho`), then binary-search for the bandwidth (`middle`) at
-    # which the weights sum to `target`. Also check that nearest-neighbor
+cdef noinline_void umap_smooth_knn_dist(const unsigned[:, ::1] neighbors,
+                                        const float[:, ::1] distances,
+                                        float[::1] directed_weights,
+                                        bint& too_large,
+                                        bint& self_neighbors,
+                                        const unsigned num_threads) \
+        noexcept nogil:
+    # Convert each cell's nearest-neighbor distances to directed membership
+    # weights, as in umap-learn's `smooth_knn_dist()`: subtract the distance to
+    # the nearest neighbor (`rho`), then find the bandwidth (`middle`) at which
+    # the weights sum to `target` via safeguarded Newton iteration in
+    # `beta = 1 / middle` (falling back to the `[low, high]` bisection bracket
+    # whenever a Newton step leaves it). Also check that nearest-neighbor
     # indices are valid.
-    directed_weights_buffer = numa_vector[float](num_threads)
-    directed_weights_buffer.resize(num_edges)
-    directed_weights = <float[:num_edges]> directed_weights_buffer.data()
-    with nogil, parallel(num_threads=num_threads):
+
+    cdef unsigned thread_index, start, end, cell, neighbor_index, neighbor, \
+        iteration, num_cells = neighbors.shape[0], \
+        num_neighbors = neighbors.shape[1]
+    cdef unsigned long long edge
+    cdef float distance_sum, distance, rho, mean_distance, low, middle, high, \
+        weight_sum, derivative_sum, inverse_middle, weight, candidate, beta, \
+        target = log2(<float> (num_neighbors + 1))
+
+    with parallel(num_threads=num_threads):
         thread_index = threadid()
         start = <unsigned> (<unsigned long long> thread_index * num_cells /
                             num_threads)
@@ -228,34 +208,89 @@ cdef inline void umap_fuzzy_graph(const unsigned[:, ::1] neighbors,
                     rho = directed_weights[edge + neighbor_index]
                     break
             mean_distance = distance_sum / (num_neighbors + 1)
+            for neighbor_index in range(num_neighbors):
+                directed_weights[edge + neighbor_index] = max(
+                    directed_weights[edge + neighbor_index] - rho, <float> 0)
             low = 0
             middle = 1
             high = FLT_MAX
             for iteration in range(64):
                 weight_sum = 0
+                derivative_sum = 0
+                inverse_middle = <float> 1 / middle
                 for neighbor_index in range(num_neighbors):
-                    distance = max(
-                        directed_weights[edge + neighbor_index] - rho,
-                        <float> 0)
-                    weight_sum = weight_sum + exp(-(distance / middle))
+                    distance = directed_weights[edge + neighbor_index]
+                    weight = exp(-distance * inverse_middle)
+                    weight_sum = weight_sum + weight
+                    derivative_sum = derivative_sum + distance * weight
                 if abs(weight_sum - target) < <float> 1e-5:
                     break
                 if weight_sum > target:
                     high = middle
-                    middle = <float> 0.5 * (low + high)
                 else:
                     low = middle
-                    if high == FLT_MAX:
-                        middle = middle * <float> 2
-                    else:
-                        middle = <float> 0.5 * (low + high)
+                candidate = -1
+                if derivative_sum > <float> 0:
+                    beta = inverse_middle + \
+                        (weight_sum - target) / derivative_sum
+                    if beta > <float> 0:
+                        candidate = <float> 1 / beta
+                if low < candidate < high:
+                    middle = candidate
+                elif high == FLT_MAX:
+                    middle = middle * <float> 2
+                else:
+                    middle = <float> 0.5 * (low + high)
             if middle < <float> 0.001 * mean_distance:
                 middle = <float> 0.001 * mean_distance
+            inverse_middle = <float> 1 / middle
             for neighbor_index in range(num_neighbors):
-                distance = max(directed_weights[edge + neighbor_index] - rho,
-                               <float> 0)
                 directed_weights[edge + neighbor_index] = \
-                    exp(-(distance / middle))
+                    exp(-directed_weights[edge + neighbor_index] *
+                        inverse_middle)
+
+
+cdef inline void umap_fuzzy_graph(const unsigned[:, ::1] neighbors,
+                                  const float[:, ::1] distances,
+                                  const unsigned num_pruning_iterations,
+                                  numa_vector[long long]& indptr,
+                                  numa_vector[unsigned]& indices,
+                                  numa_vector[float]& weights,
+                                  bint& too_large,
+                                  bint& self_neighbors,
+                                  unsigned num_threads):
+    # Build UMAP's fuzzy simplicial set: convert each cell's nearest-neighbor
+    # distances to directed membership weights `w_ij`, symmetrize them with the
+    # fuzzy union `w_ij + w_ji - w_ij * w_ji`, and prune small weights. Each
+    # row of the resulting CSR graph lists the cell's own nearest neighbors (in
+    # order), followed by the cells that have it as a nearest neighbor but are
+    # not among its own nearest neighbors (in ascending order).
+
+    cdef unsigned thread_index, cell, neighbor_index, source, \
+        num_cells = neighbors.shape[0], num_neighbors = neighbors.shape[1]
+    cdef long long position
+    cdef unsigned long long total, num_kept, edge, output_position, \
+        num_edges = <unsigned long long> num_cells * num_neighbors
+    cdef float threshold
+    cdef float* forward_weights
+    cdef uninitialized_vector[float] forward_weights_buffer
+    cdef uninitialized_vector[unsigned] thread_offsets
+    cdef uninitialized_vector[unsigned long long] thread_num_edges
+    cdef numa_vector[float] directed_weights_buffer
+    cdef numa_vector[long long] reverse_indptr_buffer
+    cdef numa_vector[unsigned long long] reverse_buffer
+    cdef float[::1] directed_weights
+    cdef long long[::1] reverse_indptr
+    cdef unsigned long long[::1] reverse
+
+    # Convert each cell's nearest-neighbor distances to directed weights and
+    # check that nearest-neighbor indices are valid
+    directed_weights_buffer = numa_vector[float](num_threads)
+    directed_weights_buffer.resize(num_edges)
+    directed_weights = <float[:num_edges]> directed_weights_buffer.data()
+    with nogil:
+        umap_smooth_knn_dist(neighbors, distances, directed_weights, too_large,
+                             self_neighbors, num_threads)
     if too_large or self_neighbors:
         return
     PyErr_CheckSignals()
@@ -520,8 +555,8 @@ cdef inline void umap_make_repulsion_table(
         const float inverse_gamma) noexcept nogil:
     # Precompute the softly clipped repulsion scale on a log-spaced grid of
     # IEEE-754 float32 squared distances spanning `[2^-40, 2^20]`, with 64
-    # steps per power of 2 (3,841 entries, ~15 KB, matching umap-learn
-    # 0.6.1dev's radial lookup table).
+    # steps per power of 2 (3,841 entries, ~15 KB, matching umap-learn's radial
+    # lookup table).
     cdef unsigned index, bits
     cdef float dist_squared, distance, scale
     for index in range(3841):
@@ -778,11 +813,13 @@ cdef inline void umap_layout(float[::1] embedding,
     cdef unsigned epoch, cell, previous_cell, neighbor, negative, sample, \
         bin, thread_index, start, end, window_start, slot, buffer_size, \
         num_bins, num_warmup_epochs, num_accepted, num_negatives, old_cell, \
-        num_cells = embedding.shape[0] / 2, max_degree = 0
+        firing_rate, num_cells = embedding.shape[0] / 2, max_degree = 0
     cdef long long edge
-    cdef unsigned long long state, position
+    cdef unsigned long long state, position, epoch_1, \
+        firing_rate_multiplier = 1ULL << 31, \
+        firing_rate_mask = firing_rate_multiplier - 1
     cdef bint use_window, track_range, use_morton
-    cdef float alpha, learning_rate, epsilon, max_weight, weight_scale, \
+    cdef float alpha, learning_rate, epsilon, max_weight, inverse_max_weight, \
         cell_weight, fraction, angle, cos_angle, sin_angle, next_cos_angle, \
         next_sin_angle, minimum, maximum, thread_minimum, thread_maximum, \
         projection, bin_scale, attraction_constant, repulsion_constant, \
@@ -801,7 +838,7 @@ cdef inline void umap_layout(float[::1] embedding,
     cdef float[::1] weights, old_positions = embedding, \
         new_positions = embedding_buffer, momentum, velocity, \
         window_positions, negative_positions = embedding
-    cdef unsigned[::1] bins, rank, inv_perm
+    cdef unsigned[::1] bins, rank, inv_perm, firing_rates
     cdef unsigned long long[::1] histograms, bin_starts
     cdef uninitialized_vector[float] thread_max_weights, thread_minima, \
         thread_maxima, repulsion_table_buffer, attraction_table_buffer
@@ -811,13 +848,14 @@ cdef inline void umap_layout(float[::1] embedding,
         bin_starts_buffer
     cdef numa_vector[float] momentum_buffer, velocity_buffer, \
         window_positions_buffer
-    cdef numa_vector[unsigned] bins_buffer, rank_buffer, inv_perm_buffer
+    cdef numa_vector[unsigned] bins_buffer, rank_buffer, inv_perm_buffer, \
+        firing_rates_buffer
     cdef numa_vector[long long] weight_prefix_buffer
 
     # Cap thread count on small graphs to avoid synchronization overhead
     num_threads = min(
         num_threads,
-        max(<unsigned> 1, <unsigned> (indices_buffer.size() / 65536u)))
+        max(<unsigned> 1, <unsigned> (indices_buffer.size() / 65536)))
 
     # Reorder cells and the CSR graph by 12-bit (64x64) 2D Morton code of the
     # initial embedding for spatial cache locality across threads
@@ -868,7 +906,29 @@ cdef inline void umap_layout(float[::1] embedding,
     weight_prefix = <long long[:num_cells + 1]> weight_prefix_buffer.data()
     get_thread_offsets(weight_prefix, thread_offsets.data(), num_threads)
     weight_prefix_buffer.clear()
-    weight_scale = max_weight / <float> UINT_MAX
+
+    # Convert each edge's weight into a 31-bit fixed-point firing rate
+    # `ceil(min(1, weight / max_weight) * 2^31)`, as in umap-learn: an edge
+    # with rate `r` fires in epoch `e` (1-indexed) iff `(e * r mod 2^31) < r`,
+    # matching umap-learn's periodic edge schedule without per-edge random
+    # number generator draws. Free `weights_buffer` once converted so peak
+    # memory does not increase.
+    inverse_max_weight = \
+        <float> 1 / max_weight if max_weight > <float> 0 else <float> 0
+    firing_rates_buffer = numa_vector[unsigned_](num_threads)
+    firing_rates_buffer.resize(indices_buffer.size())
+    firing_rates = <unsigned[:indices_buffer.size()]> \
+        firing_rates_buffer.data()
+    with nogil, parallel(num_threads=num_threads):
+        thread_index = threadid()
+        for cell in range(thread_offsets[thread_index],
+                          thread_offsets[thread_index + 1]):
+            for edge in range(indptr[cell], indptr[cell + 1]):
+                firing_rates[edge] = <unsigned> ceil(
+                    min(<float> 1, weights[edge] * inverse_max_weight) *
+                    <float> firing_rate_multiplier)
+    weights_buffer.clear()
+    weights_buffer.shrink_to_fit()
 
     # Allocate Adam's momentum and velocity
     momentum_buffer = numa_vector[float](num_threads)
@@ -1076,6 +1136,7 @@ cdef inline void umap_layout(float[::1] embedding,
             # samples drawn in the previous iteration and takes its Adam step.
             # Also get the range of the new positions' projections onto the
             # next epoch's direction.
+            epoch_1 = epoch + 1
             with parallel(num_threads=num_threads):
                 thread_index = threadid()
                 start = thread_offsets[thread_index]
@@ -1084,12 +1145,12 @@ cdef inline void umap_layout(float[::1] embedding,
                 thread_maximum = -FLT_MAX
                 for cell in range(start, end + 1):
                     if cell < end:
-                        # Sample each of the cell's edges with probability
-                        # proportional to its weight, then draw
-                        # `negatives_per_edge` negative samples per sampled
-                        # edge (rounded randomly) uniformly from the cell's
-                        # window. The cell's random numbers come from the
-                        # stream `srand(seed + epoch * num_cells + cell)`.
+                        # Accept each of the cell's edges on its fixed-point
+                        # schedule, then draw `negatives_per_edge` negative
+                        # samples per accepted edge (rounded randomly)
+                        # uniformly from the cell's window. The cell's random
+                        # numbers come from the stream
+                        # `srand(seed + epoch * num_cells + cell)`.
                         slot = (cell - start) & 1
                         neighbor_buffer = &sample_buffers[
                             (2 * <unsigned long long> thread_index + slot) *
@@ -1100,13 +1161,13 @@ cdef inline void umap_layout(float[::1] embedding,
                             (inv_perm[cell] if use_morton else cell))
                         num_accepted = 0
                         for edge in range(indptr[cell], indptr[cell + 1]):
-                            # Drop each edge with probability
-                            # `1 - weight / max_weight`, branchlessly to avoid
-                            # mispredictions
+                            # Accept each edge on its fixed-point schedule,
+                            # branchlessly to avoid mispredictions
                             neighbor_buffer[num_accepted] = indices[edge]
+                            firing_rate = firing_rates[edge]
                             num_accepted = num_accepted + (
-                                weights[edge] >=
-                                weight_scale * <float> rand(&state))
+                                ((epoch_1 * firing_rate) & firing_rate_mask) <
+                                firing_rate)
                         for sample in range(num_accepted):
                             # Prefetch each sampled neighbor's position so its
                             # cache miss overlaps with the previous cell's
@@ -1427,8 +1488,7 @@ cdef void umap_init_level(const long long[::1] indptr,
     # robust spread that grows with the number of nodes and the depth. Cap
     # thread count on small coarse levels to avoid synchronization overhead.
     level_threads = min(
-        num_threads,
-        max(<unsigned> 1, <unsigned> (indices.shape[0] / 65536)))
+        num_threads, max(<unsigned> 1, <unsigned> (indices.shape[0] / 65536)))
     histograms_buffer.resize(<unsigned long long> level_threads * 2048)
     histograms = <unsigned long long[:level_threads * 2048]> \
         histograms_buffer.data()
@@ -1992,6 +2052,401 @@ cdef void umap_init_level(const long long[::1] indptr,
             result[node, 1] = y * cos_angle - x * sin_angle
 
 
+cdef float umap_balance_scale(const float[:, ::1] embedding,
+                              const long long[::1] indptr,
+                              const unsigned[::1] indices,
+                              const float[::1] weights,
+                              const float a,
+                              const float b,
+                              const float gamma,
+                              const unsigned negative_sample_rate,
+                              const unsigned negative_window,
+                              const unsigned num_threads) noexcept nogil:
+    # Solve for the global scale multiplier at which repulsive crowd pressure
+    # balances attractive edge tension on `embedding`, as in umap-learn's
+    # `balance_scale()`. Edge and windowed-negative sampling are split across
+    # 16 fixed chunks/projections so the result is deterministic regardless of
+    # thread count. Returns `-1` if no balance scale exists, so the caller can
+    # fall back to the heuristic span.
+
+    cdef unsigned window, span_samples, i, row, dimension, percentile, \
+        quantile_low, quantile_high, num_edge_samples, balance_threads, \
+        chunk, chunk_start, chunk_end, column, num_source_samples, pool_size, \
+        window_pool, sources_per_direction, negatives_per_source, \
+        projection_index, target_cell, bucket_index, fullest, gap, j, \
+        temp_index, rank, source_cell, window_start, negative_index, \
+        candidate_rank, num_grid, num_shifts, shift_index, \
+        num_cells = embedding.shape[0], num_chunks = 16, \
+        num_projections = 16, num_bins = 512
+    cdef int min_shift, max_shift
+    cdef long long edge, num_edges = indices.shape[0]
+    cdef unsigned long long state, projection_state, span_state = srand(1)
+    cdef bint use_window, under_pressure, has_positive = False, \
+        previous_under_pressure = False
+    cdef float negative_scale, not_self, quantile_position, quantile_value, \
+        span, grow, chunk_edge_weight, chunk_max_distance, \
+        chunk_min_distance, dx, dy, distance, weight, angle_offset, angle, \
+        cos_angle, sin_angle, offset_pool, offset_rank, offset_negative, low, \
+        high, projection_value, per_unit, chunk_negative_weight, row_weight, \
+        shift, top, bottom, bin_width, inverse_scale, radius, radius_2b, \
+        repulsion_argument, tension, pressure, previous_log_ratio, log_ratio, \
+        fraction, total_edge_weight = 0, total_negative_weight = 0, \
+        max_distance = 0, min_distance = FLT_MAX, previous_tension = 0, \
+        previous_pressure = 0, \
+        rate = (negative_sample_rate / <float> 1.5) * min(gamma, <float> 16), \
+        attraction_scale = <float> 0.5 if num_cells <= 1024 else <float> 1
+    cdef float* axis_values
+    cdef float* projections
+    cdef unsigned* pool
+    cdef unsigned* buckets
+    cdef unsigned* bucket_starts
+    cdef unsigned* cursors
+    cdef unsigned* order
+    cdef uninitialized_vector[float] span_x, span_y, edge_distances, \
+        edge_weights, negative_distances, negative_weights, projections_all, \
+        pull_table, push_table
+    cdef uninitialized_vector[unsigned] pool_all, buckets_all, starts_all, \
+        cursors_all, order_all
+    cdef float quantiles[2]
+    cdef float spreads[2]
+    cdef float chunk_edge_weights[16]
+    cdef float chunk_negative_weights[16]
+    cdef float chunk_max_distances[16]
+    cdef float chunk_min_distances[16]
+    cdef float projection_max_distances[16]
+    cdef float projection_min_distances[16]
+    cdef float edge_histogram[512]
+    cdef float negative_histogram[512]
+
+    if num_edges == 0:
+        return -<float> 1
+    window = min(num_cells, max(200, negative_window))
+    use_window = num_cells > 1024 and window < num_cells
+    if not use_window:
+        window = num_cells
+    negative_scale = \
+        pow(window / <float> num_cells, <float> 0.75) if use_window else \
+        <float> 1
+    not_self = <float> 1 - <float> 1 / window
+
+    # Measure the current 5th-95th percentile geometric-mean span on up to
+    # 200,000 sampled rows to bound the searched scale range
+    span_samples = min(num_cells, 200000)
+    span_x.resize(span_samples)
+    span_y.resize(span_samples)
+    if num_cells <= 200000:
+        for i in range(span_samples):
+            span_x[i] = embedding[i, 0]
+            span_y[i] = embedding[i, 1]
+    else:
+        for i in range(span_samples):
+            row = randint(num_cells, &span_state)
+            span_x[i] = embedding[row, 0]
+            span_y[i] = embedding[row, 1]
+    for dimension in range(2):
+        axis_values = span_x.data() if dimension == 0 else span_y.data()
+        for percentile in range(2):
+            quantile_position = (span_samples - 1) * \
+                (<float> 0.05 if percentile == 0 else <float> 0.95)
+            quantile_low = <unsigned> quantile_position
+            quantile_high = min(quantile_low + 1, span_samples - 1)
+            nth_element(axis_values, axis_values + quantile_low,
+                        axis_values + span_samples)
+            quantile_value = axis_values[quantile_low]
+            if quantile_high > quantile_low:
+                nth_element(axis_values + quantile_low + 1,
+                            axis_values + quantile_high,
+                            axis_values + span_samples)
+                quantile_value += (quantile_position - quantile_low) * \
+                    (axis_values[quantile_high] - quantile_value)
+            quantiles[percentile] = quantile_value
+        spreads[dimension] = max(quantiles[1] - quantiles[0], <float> 0)
+    span = sqrt(spreads[0] * spreads[1])
+    if span <= <float> 0:
+        return -<float> 1
+    span_x.clear()
+    span_y.clear()
+
+    # Sample directed graph edges evenly across the CSR arrays in 16 fixed
+    # chunks
+    grow = min(max(num_cells / <float> 100000, <float> 1), <float> 4)
+    num_edge_samples = <unsigned> (grow * <float> 64000)
+    if <long long> num_edge_samples >= num_edges:
+        num_edge_samples = <unsigned> num_edges
+    edge_distances.resize(num_edge_samples)
+    edge_weights.resize(num_edge_samples)
+    balance_threads = min(num_threads, 16)
+    for chunk in prange(num_chunks, num_threads=balance_threads):
+        chunk_start = <unsigned> (<unsigned long long> chunk *
+                                  num_edge_samples / num_chunks)
+        chunk_end = <unsigned> (<unsigned long long> (chunk + 1) *
+                                num_edge_samples / num_chunks)
+        state = srand(1000 + chunk)
+        chunk_edge_weight = 0
+        chunk_max_distance = 0
+        chunk_min_distance = FLT_MAX
+        row = 0
+        for i in range(chunk_start, chunk_end):
+            if <long long> num_edge_samples >= num_edges:
+                edge = <long long> i
+            else:
+                edge = (i * num_edges +
+                        <long long> (random_uniform(&state) *
+                                     <float> num_edges)) / num_edge_samples
+                if edge >= num_edges:
+                    edge = num_edges - 1
+            if i == chunk_start:
+                row = <unsigned> (
+                    upper_bound(&indptr[0], &indptr[0] + num_cells + 1, edge) -
+                    &indptr[0]) - 1
+            else:
+                while indptr[row + 1] <= edge:
+                    row = row + 1
+            column = indices[edge]
+            dx = embedding[row, 0] - embedding[column, 0]
+            dy = embedding[row, 1] - embedding[column, 1]
+            distance = sqrt(dx * dx + dy * dy)
+            weight = weights[edge]
+            edge_distances[i] = distance
+            edge_weights[i] = weight
+            chunk_edge_weight = chunk_edge_weight + weight
+            if distance > <float> 0:
+                if distance > chunk_max_distance:
+                    chunk_max_distance = distance
+                if distance < chunk_min_distance:
+                    chunk_min_distance = distance
+        chunk_edge_weights[chunk] = chunk_edge_weight
+        chunk_max_distances[chunk] = chunk_max_distance
+        chunk_min_distances[chunk] = chunk_min_distance
+    for chunk in range(num_chunks):
+        total_edge_weight += chunk_edge_weights[chunk]
+        if chunk_max_distances[chunk] > max_distance:
+            max_distance = chunk_max_distances[chunk]
+            has_positive = True
+        if chunk_min_distances[chunk] < min_distance:
+            min_distance = chunk_min_distances[chunk]
+    if not has_positive or total_edge_weight <= <float> 0:
+        return -<float> 1
+
+    # Sample windowed negative distances across 16 evenly spaced projection
+    # directions in parallel
+    num_source_samples = <unsigned> (grow * <float> 8000)
+    pool_size = min(num_cells, 8000)
+    window_pool = min(
+        pool_size,
+        max(2, <unsigned> nearbyint(<float> window * pool_size / num_cells)))
+    sources_per_direction = max(
+        1, min(num_source_samples / num_projections, pool_size))
+    negatives_per_source = max(1, min(4, window_pool - 1))
+    negative_distances.resize(<unsigned long long> num_projections *
+                              sources_per_direction * negatives_per_source)
+    negative_weights.resize(<unsigned long long> num_projections *
+                            sources_per_direction)
+    pool_all.resize(<unsigned long long> num_projections * pool_size)
+    projections_all.resize(<unsigned long long> num_projections * pool_size)
+    buckets_all.resize(<unsigned long long> num_projections * pool_size)
+    starts_all.resize(<unsigned long long> num_projections * (pool_size + 1))
+    cursors_all.resize(<unsigned long long> num_projections * pool_size)
+    order_all.resize(<unsigned long long> num_projections * pool_size)
+
+    state = srand(2000)
+    angle_offset = random_uniform(&state)
+    for projection_index in prange(num_projections,
+                                   num_threads=balance_threads):
+        pool = pool_all.data() + \
+            <unsigned long long> projection_index * pool_size
+        projections = projections_all.data() + \
+            <unsigned long long> projection_index * pool_size
+        buckets = buckets_all.data() + \
+            <unsigned long long> projection_index * pool_size
+        bucket_starts = starts_all.data() + \
+            <unsigned long long> projection_index * (pool_size + 1)
+        cursors = cursors_all.data() + \
+            <unsigned long long> projection_index * pool_size
+        order = order_all.data() + \
+            <unsigned long long> projection_index * pool_size
+        projection_state = srand(3000 + projection_index)
+        angle = (projection_index + angle_offset) * \
+            (<float> M_PI / num_projections)
+        cos_angle = cos(angle)
+        sin_angle = sin(angle)
+        offset_pool = random_uniform(&projection_state)
+        offset_rank = random_uniform(&projection_state)
+        offset_negative = random_uniform(&projection_state)
+        low = FLT_MAX
+        high = -FLT_MAX
+        for i in range(pool_size):
+            target_cell = min(
+                <unsigned> ((<unsigned long long> i * num_cells +
+                             <unsigned long long> (offset_pool * num_cells)) /
+                            pool_size),
+                num_cells - 1)
+            pool[i] = target_cell
+            projection_value = embedding[target_cell, 0] * cos_angle + \
+                embedding[target_cell, 1] * sin_angle
+            projections[i] = projection_value
+            if projection_value < low:
+                low = projection_value
+            if projection_value > high:
+                high = projection_value
+        per_unit = pool_size / (high - low) if high > low else <float> 0
+        fill(bucket_starts, bucket_starts + pool_size + 1, 0)
+        for i in range(pool_size):
+            bucket_index = min(
+                <unsigned> max((projections[i] - low) * per_unit, <float> 0),
+                pool_size - 1)
+            buckets[i] = bucket_index
+            bucket_starts[bucket_index + 1] += 1
+        fullest = 0
+        for i in range(pool_size):
+            if bucket_starts[i + 1] > fullest:
+                fullest = bucket_starts[i + 1]
+            cursors[i] = bucket_starts[i]
+            bucket_starts[i + 1] += bucket_starts[i]
+        if fullest > max(8, window_pool / 16):
+            for i in range(pool_size):
+                order[i] = i
+            gap = pool_size / 2
+            while gap > 0:
+                for i in range(gap, pool_size):
+                    temp_index = order[i]
+                    j = i
+                    while j >= gap and \
+                            projections[order[j - gap]] > \
+                            projections[temp_index]:
+                        order[j] = order[j - gap]
+                        j = j - gap
+                    order[j] = temp_index
+                gap = gap / 2
+        else:
+            for i in range(pool_size):
+                bucket_index = buckets[i]
+                order[cursors[bucket_index]] = i
+                cursors[bucket_index] += 1
+        chunk_negative_weight = 0
+        chunk_max_distance = 0
+        chunk_min_distance = FLT_MAX
+        for i in range(sources_per_direction):
+            rank = min(
+                <unsigned> ((i + offset_rank) * pool_size /
+                            sources_per_direction),
+                pool_size - 1)
+            source_cell = pool[order[rank]]
+            row_weight = 0
+            for edge in range(indptr[source_cell], indptr[source_cell + 1]):
+                row_weight = row_weight + weights[edge]
+            negative_weights[projection_index * sources_per_direction + i] = \
+                row_weight
+            chunk_negative_weight = chunk_negative_weight + row_weight
+            window_start = min(rank - min(rank, window_pool / 2),
+                               pool_size - window_pool)
+            shift = offset_negative + i * <float> 0.6180339887498949
+            shift = shift - floor(shift)
+            for negative_index in range(negatives_per_source):
+                candidate_rank = window_start + min(
+                    <unsigned> ((negative_index + shift) * window_pool /
+                                negatives_per_source),
+                    window_pool - 1)
+                if candidate_rank == rank:
+                    candidate_rank = rank + 1 \
+                        if rank + 1 < window_start + window_pool else \
+                        rank - 1
+                target_cell = pool[order[candidate_rank]]
+                dx = embedding[source_cell, 0] - embedding[target_cell, 0]
+                dy = embedding[source_cell, 1] - embedding[target_cell, 1]
+                distance = sqrt(dx * dx + dy * dy)
+                negative_distances[
+                    (projection_index * sources_per_direction + i) *
+                    negatives_per_source + negative_index] = distance
+                if distance > <float> 0:
+                    if distance > chunk_max_distance:
+                        chunk_max_distance = distance
+                    if distance < chunk_min_distance:
+                        chunk_min_distance = distance
+        chunk_negative_weights[projection_index] = chunk_negative_weight
+        projection_max_distances[projection_index] = chunk_max_distance
+        projection_min_distances[projection_index] = chunk_min_distance
+    for projection_index in range(num_projections):
+        total_negative_weight += chunk_negative_weights[projection_index]
+        if projection_max_distances[projection_index] > max_distance:
+            max_distance = projection_max_distances[projection_index]
+        if projection_min_distances[projection_index] < min_distance:
+            min_distance = projection_min_distances[projection_index]
+    if total_negative_weight <= <float> 0:
+        return -<float> 1
+
+    # Bin the sampled edge and negative distances in log space, then scan
+    # scale shifts for the first crossing where edge tension overtakes crowd
+    # pressure
+    top = log(max_distance)
+    bottom = max(log(min_distance), top - <float> 23)
+    bin_width = max(top - bottom, <float> 1) / num_bins
+    for i in range(num_bins):
+        edge_histogram[i] = 0
+        negative_histogram[i] = 0
+    inverse_scale = <float> 1 / total_edge_weight
+    for i in range(num_edge_samples):
+        if edge_distances[i] > <float> 0:
+            bucket_index = <unsigned> min(
+                max(<int> ((log(edge_distances[i]) - bottom) / bin_width), 0),
+                <int> num_bins - 1)
+            edge_histogram[bucket_index] += edge_weights[i] * inverse_scale
+    inverse_scale = not_self / (negatives_per_source * total_negative_weight)
+    for i in range(num_projections * sources_per_direction):
+        weight = negative_weights[i] * inverse_scale
+        for negative_index in range(negatives_per_source):
+            distance = negative_distances[
+                i * negatives_per_source + negative_index]
+            if distance > <float> 0:
+                bucket_index = <unsigned> min(
+                    max(<int> ((log(distance) - bottom) / bin_width), 0),
+                    <int> num_bins - 1)
+                negative_histogram[bucket_index] += weight
+
+    min_shift = <int> floor(log(<float> 0.02 / span) / bin_width)
+    max_shift = <int> ceil(log(<float> 5000 / span) / bin_width)
+    if max_shift <= min_shift:
+        return -<float> 1
+    num_grid = num_bins + <unsigned> (max_shift - min_shift)
+    pull_table.resize(num_grid)
+    push_table.resize(num_grid)
+    for i in range(num_grid):
+        radius = exp(bottom + (i + <float> 0.5 + min_shift) * bin_width)
+        radius_2b = pow(radius, <float> 2 * b)
+        pull_table[i] = attraction_scale * (a * radius_2b) / \
+            (<float> 1 + a * radius_2b)
+        repulsion_argument = negative_scale * <float> 2 * b * radius / \
+            ((<float> 0.001 + radius * radius) * (<float> 1 + a * radius_2b))
+        push_table[i] = \
+            rate * tanh(repulsion_argument) * radius / (<float> 2 * b)
+
+    num_shifts = <unsigned> (max_shift - min_shift + 1)
+    for shift_index in range(num_shifts):
+        tension = 0
+        pressure = 0
+        for i in range(num_bins):
+            tension += pull_table[shift_index + i] * edge_histogram[i]
+            pressure += push_table[shift_index + i] * negative_histogram[i]
+        under_pressure = tension < pressure
+        if shift_index > 0 and previous_under_pressure and \
+                tension >= pressure and tension > <float> 0:
+            if previous_tension > <float> 0 and \
+                    previous_pressure > <float> 0 and pressure > <float> 0:
+                previous_log_ratio = \
+                    log(previous_tension) - log(previous_pressure)
+                log_ratio = log(tension) - log(pressure)
+                fraction = previous_log_ratio / \
+                    (previous_log_ratio - log_ratio)
+            else:
+                fraction = <float> 0.5
+            return exp(
+                (min_shift + <int> shift_index - 1 + fraction) * bin_width)
+        previous_under_pressure = under_pressure
+        previous_tension = tension
+        previous_pressure = pressure
+    return -<float> 1
+
+
 def umap_curve_fit(const double spread, const double min_dist):
     # Fit UMAP's `a` and `b` like umap-learn, using Gauss-Newton in
     # `(log(a), 2 * b)` coordinates at `spread = 1` (skipping `x = 0`, where
@@ -2125,22 +2580,27 @@ def umap(float[:, ::1] embedding,
                     max(1024, num_cells / 4), 50, seed, chunk_size,
                     num_threads)
 
-    # Center the initialization and scale it so the geometric mean of its two
-    # robust spreads (the differences between their 95th and 5th percentiles,
-    # which do not depend on centering) is
-    # `3 * log10(num_cells) * log2(gamma + 1)`
-    histograms_buffer.resize(<unsigned long long> num_threads * 2048)
-    histograms = <unsigned long long[:num_threads * 2048]> \
-        histograms_buffer.data()
+    # Center the initialization and rescale it to its force-balance scale, as
+    # in umap-learn's `balance_scale()`, falling back to the heuristic target
+    # spread `3 * log10(num_cells) * log2(gamma + 1)` if no balance scale
+    # exists
     with nogil:
         mean_x, mean_y = umap_mean(embedding, chunk_size, num_threads)
-        spread_x, spread_y = umap_robust_spreads(embedding, histograms,
-                                                 num_threads)
-        scale = <float> 3 * log10(<float> num_cells) * \
-            log2(gamma + <float> 1) / sqrt(spread_x * spread_y)
-        for cell in prange(num_cells, num_threads=num_threads):
-            embedding[cell, 0] = (embedding[cell, 0] - mean_x) * scale
-            embedding[cell, 1] = (embedding[cell, 1] - mean_y) * scale
+        scale = umap_balance_scale(embedding, indptr, indices, weights, a, b,
+                                   gamma, negative_sample_rate,
+                                   negative_window, num_threads)
+    if scale <= <float> 0:
+        histograms_buffer.resize(<unsigned long long> num_threads * 2048)
+        histograms = <unsigned long long[:num_threads * 2048]> \
+            histograms_buffer.data()
+        with nogil:
+            spread_x, spread_y = umap_robust_spreads(embedding, histograms,
+                                                     num_threads)
+            scale = <float> 3 * log10(<float> num_cells) * \
+                log2(gamma + <float> 1) / sqrt(spread_x * spread_y)
+    for cell in prange(num_cells, num_threads=num_threads, nogil=True):
+        embedding[cell, 0] = (embedding[cell, 0] - mean_x) * scale
+        embedding[cell, 1] = (embedding[cell, 1] - mean_y) * scale
 
     # Optimize
     umap_layout(<float[:2 * num_cells]> &embedding[0, 0],
