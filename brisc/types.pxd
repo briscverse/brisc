@@ -4,9 +4,10 @@ from libcpp cimport bool
 # Fused types. Functions are compiled once for every combination of fused types
 # in their inputs, which can be a lot of compile time, so where signedness
 # doesn't matter, pass unsigned views via `bitview()`: `bit_width` is used for
-# data that's only copied, `unsigned_integer`/`unsigned_integer2` for
-# non-negative (e.g. already bounds-checked) indices, and `unsigned_numeric`
-# for non-negative counts or sign-agnostic operations.
+# data that's only copied, `unsigned_value` for 1-, 2-, 4-, or 8-byte
+# bit-viewed values, `unsigned_integer`/`unsigned_integer2` for non-negative
+# (e.g. already bounds-checked) indices, and `unsigned_numeric` for
+# non-negative counts or sign-agnostic operations.
 
 ctypedef fused bit_width:
     unsigned short
@@ -41,6 +42,13 @@ ctypedef fused unsigned_code:
     unsigned char
     unsigned short
     unsigned
+
+
+ctypedef fused unsigned_value:
+    unsigned char
+    unsigned short
+    unsigned
+    unsigned long long
 
 
 ctypedef fused unsigned_integer:

@@ -49,13 +49,10 @@ import_cython({
     'normalize': ('normalize_csc', 'normalize_csr'),
     'pca': 'pca',
     'pseudobulk_and_markers': (
-        'get_detection_rate', 'get_detection_rate_and_fold_change',
-        'get_detection_rate_and_fold_change_and_pareto_candidates',
-        'groupby_getnnz_csc', 'groupby_getnnz_csc_for_gene_subset',
-        'groupby_getnnz_and_total_csc_for_gene_subset',
-        'groupby_getnnz_csr', 'groupby_getnnz_csr_for_gene_subset',
-        'groupby_getnnz_and_total_csr_for_gene_subset', 'groupby_sum_csr',
-        'groupby_sum_csc', 'pareto_front'),
+        'build_group_map', 'check_constant_by_group', 'compute_markers',
+        'count_groups', 'groupby_gene_subset_csc', 'groupby_gene_subset_csr',
+        'groupby_getnnz_csc', 'groupby_getnnz_csr', 'groupby_sum_csc',
+        'groupby_sum_csr'),
     'qc': ('qc_csr', 'qc_csc', 'qc_metrics_csr'),
     'snn': 'snn'})
 
@@ -11123,25 +11120,171 @@ class SingleCell:
                           num_threads=self._num_threads)
 
     @staticmethod
-    def _compute_sample_covariates(obs: pl.DataFrame,
-                                   ID_column: pl.Series,
-                                   QC_column: pl.Series | None) -> \
-            pl.DataFrame:
+    def _encode_group_column(series: pl.Series) -> \
+            tuple[np.ndarray, int, bool]:
+        # Map `series` (Enum, Categorical, String, or integer) to a contiguous
+        # uint8/16/32 NumPy code array in `0..num_codes - 1`, mapping nulls (if
+        # any) to `num_codes - 1`
+        has_null = series.null_count() > 0
+        if isinstance(series.dtype, pl.Enum):
+            num_categories = len(series.dtype.categories)
+            physical = series.to_physical()
+            if has_null:
+                num_codes = num_categories + 1
+                target_dtype = pl.UInt8 if num_codes <= 256 else \
+                    pl.UInt16 if num_codes <= 65_536 else pl.UInt32
+                if physical.dtype != target_dtype:
+                    physical = physical.cast(target_dtype)
+                physical = physical.fill_null(num_categories)
+                return np.ascontiguousarray(physical.to_numpy()), \
+                    num_codes, True
+            return np.ascontiguousarray(physical.to_numpy()), \
+                num_categories, False
+        if series.dtype == pl.String:
+            physical = series.cast(pl.Categorical).to_physical()
+        elif series.dtype == pl.Categorical:
+            physical = series.to_physical()
+        else:
+            physical = series
+        min_value = physical.min()
+        if min_value is None:
+            return np.zeros(len(series), dtype=np.uint8), 1, True
+        max_value = physical.max()
+        if min_value >= 0 and max_value < 65_535:
+            num_codes = int(max_value) + 1 + has_null
+            target_dtype = pl.UInt8 if num_codes <= 256 else pl.UInt16
+            if physical.dtype != target_dtype:
+                physical = physical.cast(target_dtype)
+            if has_null:
+                physical = physical.fill_null(num_codes - 1)
+            return np.ascontiguousarray(physical.to_numpy()), num_codes, \
+                has_null
+        unique_values = series.unique(maintain_order=True).drop_nulls()
+        num_unique = len(unique_values)
+        num_codes = num_unique + has_null
+        target_dtype = pl.UInt8 if num_codes <= 256 else \
+            pl.UInt16 if num_codes <= 65_536 else pl.UInt32
+        mapped = series.to_frame('_SingleCell_value').join(
+            unique_values.to_frame('_SingleCell_value').with_columns(
+                _SingleCell_code=pl.int_range(num_unique, dtype=target_dtype)),
+            on='_SingleCell_value', how='left', maintain_order='left')\
+            ['_SingleCell_code']
+        if has_null:
+            mapped = mapped.fill_null(num_unique)
+        return np.ascontiguousarray(mapped.to_numpy()), num_codes, has_null
+
+    @staticmethod
+    def _compute_sample_covariates(
+            obs: pl.DataFrame,
+            ID_column: pl.Series,
+            QC_column: pl.Series | None,
+            num_threads: int = 1,
+            ID_codes: np.ndarray | None = None,
+            ID_first_cell: np.ndarray | None = None,
+            QC_mask: np.ndarray | None = None,
+            skip_column: str | None = None) -> pl.DataFrame:
         ID_column_name = ID_column.name
         obs = obs.with_columns(ID_column)
-        if QC_column is not None:
-            obs = obs.filter(QC_column)
-        other_columns = pl.exclude(ID_column_name)
-        aggregated = obs.group_by(ID_column_name).agg(
-            other_columns.first(),
-            other_columns.n_unique().eq(1).name.prefix('_SingleCell_const_'))
-        constant_columns = aggregated\
-            .select(pl.col('^_SingleCell_const_.*$'))\
-            .rename(lambda col: col.removeprefix('_SingleCell_const_'))\
-            .pipe(filter_columns, pl.all().all())\
-            .columns
-        return aggregated\
-            .select(ID_column_name, *constant_columns)\
+        other_names = [
+            column_name for column_name in obs.columns
+            if column_name != ID_column_name and column_name != skip_column]
+        if not other_names:
+            dataframe = obs.select(ID_column_name)
+            if QC_column is not None:
+                dataframe = dataframe.filter(QC_column)
+            return dataframe.unique().sort(ID_column_name)
+
+        if QC_mask is None and QC_column is not None:
+            QC_mask = np.ascontiguousarray(QC_column.to_numpy()).view(np.uint8)
+        if ID_codes is None or ID_first_cell is None:
+            # Encode sample IDs as integers and record the first QC-passing
+            # cell for each sample ID (-1 if absent) so we can check constancy
+            # and extract one row per sample without a Polars `group_by`
+            ID_codes, num_ID_codes, _ = SingleCell._encode_group_column(
+                ID_column)
+            ID_counts = np.empty(num_ID_codes, dtype=np.uint32)
+            ID_first_cell = np.empty(num_ID_codes, dtype=np.int32)
+            count_groups(codes=ID_codes, secondary_codes=None, QC_mask=QC_mask,
+                         counts=ID_counts, first_cell=ID_first_cell,
+                         secondary_first_cell=None, num_threads=num_threads)
+
+        # Fast-path constancy check in Cython for fixed-width columns (with or
+        # without nulls); fall back to Polars (prefiltered on a small slice)
+        # for strings and other variable-width types
+        constant_columns = []
+        polars_candidates = []
+        for column_name in other_names:
+            series = obs[column_name]
+            dtype = series.dtype
+            if dtype == pl.Boolean or dtype.is_integer() or \
+                    dtype in (pl.Float32, pl.Float64) or \
+                    isinstance(dtype, pl.Enum) or dtype == pl.Categorical:
+                is_enum = isinstance(dtype, pl.Enum)
+                base = series.to_physical() \
+                    if is_enum or dtype == pl.Categorical else series
+                if series.null_count() > 0:
+                    if is_enum:
+                        sentinel = len(dtype.categories)
+                        target_dtype = pl.UInt8 if sentinel < 256 else \
+                            pl.UInt16 if sentinel < 65_536 else pl.UInt32
+                        if base.dtype != target_dtype:
+                            base = base.cast(target_dtype)
+                        base = base.fill_null(sentinel)
+                        valid_mask = None
+                    else:
+                        valid_mask = np.ascontiguousarray(
+                            series.is_not_null().to_numpy()).view(np.uint8)
+                        base = base.fill_null(
+                            False if dtype == pl.Boolean else 0)
+                else:
+                    valid_mask = None
+                array = np.ascontiguousarray(base.to_numpy())
+                if check_constant_by_group(
+                        codes=ID_codes, QC_mask=QC_mask,
+                        first_cell=ID_first_cell,
+                        values=array.view(f'u{array.dtype.itemsize}'),
+                        valid_mask=valid_mask,
+                        is_float=dtype in (pl.Float32, pl.Float64),
+                        num_threads=num_threads):
+                    constant_columns.append(column_name)
+            else:
+                polars_candidates.append(column_name)
+
+        if polars_candidates:
+            # Prefilter on a small prefix to reject high-cardinality string
+            # columns (e.g. cell barcodes) without copying all rows
+            prefix_length = min(len(obs), 4096)
+            prefix = obs.select(ID_column_name, *polars_candidates)\
+                .slice(0, prefix_length)
+            if QC_column is not None:
+                prefix = prefix.filter(QC_column.slice(0, prefix_length))
+            if len(prefix) > 1:
+                constant_prefix = prefix.group_by(ID_column_name).agg(
+                    pl.exclude(ID_column_name).n_unique().eq(1))
+                polars_candidates = [
+                    column_name for column_name in polars_candidates
+                    if constant_prefix[column_name].all()]
+
+        if polars_candidates:
+            lazy_frame = obs.select(ID_column_name, *polars_candidates).lazy()
+            if QC_column is not None:
+                lazy_frame = lazy_frame.with_columns(_SingleCell_QC=QC_column)\
+                    .filter('_SingleCell_QC')\
+                    .drop('_SingleCell_QC')
+            constant_dataframe = lazy_frame.group_by(ID_column_name).agg(
+                pl.exclude(ID_column_name).n_unique().eq(1)).collect()
+            for column_name in polars_candidates:
+                if constant_dataframe[column_name].all():
+                    constant_columns.append(column_name)
+
+        # Preserve original column order from `obs`
+        constant_set = set(constant_columns)
+        constant_columns = [
+            column_name for column_name in other_names
+            if column_name in constant_set]
+        active_first_cells = ID_first_cell[ID_first_cell >= 0]
+        return obs.select(
+            ID_column_name, *constant_columns)[active_first_cells]\
             .sort(ID_column_name)
 
     def get_sample_covariates(self,
@@ -11177,7 +11320,7 @@ class SingleCell:
         if not ID_column.name:
             ID_column = ID_column.alias('ID_column')
         return SingleCell._compute_sample_covariates(
-            self._obs, ID_column, QC_column)
+            self._obs, ID_column, QC_column, num_threads=self._num_threads)
 
     def pseudobulk(self,
                    ID_column: SingleCellColumn,
@@ -11268,20 +11411,14 @@ class SingleCell:
                         category order if `var_names` has `Enum` dtype) in the
                         pseudobulk; by default, genes appear in the same order
                         as in the SingleCell dataset
-            num_threads: the number of threads to use when pseudobulking;
-                         parallelism happens across {sample, cell type} pairs
-                         (or just samples, if `cell_type_column` is `None`).
+            num_threads: the number of threads to use when pseudobulking.
                          Set `num_threads=-1` to use all available cores, as
                          determined by
                          [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count),
-                         or leave unset to use `self.num_threads` cores. For
-                         count matrices stored in the usual CSR format,
-                         parallelization takes place across cell types and
-                         samples, so specifying more threads than the number of
-                         cell type-sample pairs will not provide additional
-                         speedup. Does not affect the Pseudobulk dataset's
-                         `num_threads`; this will always be the same as the
-                         SingleCell dataset's `num_threads`.
+                         or leave unset to use `self.num_threads` cores. Does
+                         not affect the Pseudobulk dataset's `num_threads`;
+                         this will always be the same as the SingleCell
+                         dataset's `num_threads`.
             verbose: whether to print the number of cells excluded when
                      `include_nulls=False` (and neither `cell_types` nor
                      `excluded_cell_types` are specified)
@@ -11429,119 +11566,195 @@ class SingleCell:
                 f'Categorical, or integer, but has data type {dtype!r}')
             raise ValueError(error_message)
 
-        # Get the row indices that will be pseudobulked across for each group
-        # (cell type-sample pair), ignoring cells failing QC when `QC_column`
-        # is present in `obs`
-        groups = (pl.LazyFrame({'_SingleCell_cell_type': cell_type_column,
-                                '_SingleCell_ID': ID_column})
-                  .with_columns(
-                      _SingleCell_group_indices=pl.int_range(pl.len(),
-                                                             dtype=pl.UInt32))
-                  if QC_column is None else
-                  pl.LazyFrame({'_SingleCell_cell_type': cell_type_column,
-                                '_SingleCell_ID': ID_column,
-                                '_SingleCell_QC': QC_column})
-                  .with_columns(
-                      _SingleCell_group_indices=pl.int_range(pl.len(),
-                                                             dtype=pl.UInt32))
-                  .filter('_SingleCell_QC'))\
-            .group_by('_SingleCell_cell_type', '_SingleCell_ID')\
-            .agg('_SingleCell_group_indices',
-                 pl.len().alias(num_cells_column_name))\
-            .sort('_SingleCell_cell_type', '_SingleCell_ID')\
-            .collect()
+        # Encode `cell_type_column` and `ID_column` into compact integer codes
+        # and count QC-passing cells per `(cell_type, ID)` pair. When the
+        # dense `(cell_type, ID)` grid is small enough (<= 2^18 = 262,144
+        # entries), count directly in Cython and record each active code's
+        # first cell index (-1 if absent) so we can look up labels and sample
+        # covariates without a full-table Polars `group_by`.
+        QC_mask = None if QC_column is None else \
+            np.ascontiguousarray(QC_column.to_numpy()).view(np.uint8)
+        cell_type_codes, num_cell_type_codes, cell_type_has_null = \
+            SingleCell._encode_group_column(cell_type_column)
+        ID_codes, num_ID_codes, ID_has_null = \
+            SingleCell._encode_group_column(ID_column)
+        ID_first_cell = None
+        num_excluded = num_both_null = num_ID_null_only = \
+            num_cell_type_null_only = 0
+        max_dense_pair_codes = 262_144
 
-        # If `cell_types` was specified, reorder `groups` to match the order
-        # of `cell_types`
-        if cell_types is not None:
-            groups = groups\
-                .join(pl.Series('_SingleCell_cell_type', cell_types,
-                                dtype=groups['_SingleCell_cell_type'].dtype)
-                      .to_frame()
-                      .with_row_index('_SingleCell_index'),
-                      on='_SingleCell_cell_type', how='inner')\
-                .sort('_SingleCell_index', '_SingleCell_ID')\
-                .drop('_SingleCell_index')
+        if num_cell_type_codes * num_ID_codes <= max_dense_pair_codes:
+            if cell_type_codes.dtype != ID_codes.dtype:
+                common_dtype = np.result_type(
+                    cell_type_codes.dtype, ID_codes.dtype)
+                cell_type_codes = cell_type_codes.astype(common_dtype)
+                ID_codes = ID_codes.astype(common_dtype)
+            pair_counts = np.empty(
+                num_cell_type_codes * num_ID_codes, dtype=np.uint32)
+            cell_type_first_cell = np.empty(
+                num_cell_type_codes, dtype=np.int32)
+            ID_first_cell = np.empty(num_ID_codes, dtype=np.int32)
+            count_groups(
+                codes=cell_type_codes, secondary_codes=ID_codes,
+                QC_mask=QC_mask, counts=pair_counts,
+                first_cell=cell_type_first_cell,
+                secondary_first_cell=ID_first_cell, num_threads=num_threads)
+            counts_2d = pair_counts.reshape(num_cell_type_codes, num_ID_codes)
 
-        # Exclude cells with null values in `ID_column` and/or
-        # `cell_type_column`, if `include_nulls=False`. When `cell_types` or
-        # `excluded_cell_types` are specified, this includes cells from cell
-        # types that are not in `cell_types` or in `excluded_cell_types`,
-        # because of the processing we did above in
-        # `SingleCell._process_cell_types()`.
-        if not include_nulls:
-            if cell_types is not None or excluded_cell_types is not None:
-                groups = groups.drop_nulls()
+            if not include_nulls and verbose and \
+                    cell_types is None and excluded_cell_types is None:
+                num_both_null = int(counts_2d[num_cell_type_codes - 1,
+                                              num_ID_codes - 1]) \
+                    if cell_type_has_null and ID_has_null else 0
+                num_ID_null_only = int(
+                    counts_2d[:num_cell_type_codes - cell_type_has_null,
+                              num_ID_codes - 1].sum()) if ID_has_null else 0
+                num_cell_type_null_only = int(
+                    counts_2d[num_cell_type_codes - 1,
+                              :num_ID_codes - ID_has_null].sum()) \
+                    if cell_type_has_null else 0
+                num_excluded = num_both_null + num_ID_null_only + \
+                    num_cell_type_null_only
+
+            valid_cell_type_limit = num_cell_type_codes - (
+                cell_type_has_null and not include_nulls)
+            valid_ID_limit = num_ID_codes - (
+                ID_has_null and not include_nulls)
+            active_cell_type_codes = np.flatnonzero(
+                cell_type_first_cell[:valid_cell_type_limit] >= 0)
+            active_ID_codes = np.flatnonzero(
+                ID_first_cell[:valid_ID_limit] >= 0)
+            active_cell_type_values = cell_type_column[
+                cell_type_first_cell[active_cell_type_codes]]
+            active_ID_values = ID_column[ID_first_cell[active_ID_codes]]
+            if cell_types is not None:
+                cell_type_order = active_cell_type_values.replace_strict(
+                    cell_types, range(len(cell_types)), default=None,
+                    return_dtype=pl.UInt32).arg_sort().to_numpy()
             else:
-                if verbose:
-                    excluded = groups\
-                        .filter(pl.any_horizontal(pl.col(
-                            '_SingleCell_cell_type', '_SingleCell_ID')
-                            .is_null()))
-                    num_ID_null_only = excluded\
-                        .filter(pl.col('_SingleCell_ID').is_null(),
-                                pl.col('_SingleCell_cell_type').is_not_null())\
-                        [num_cells_column_name]\
-                        .sum()
-                    num_cell_type_null_only = excluded\
-                        .filter(pl.col('_SingleCell_ID').is_not_null(),
-                                pl.col('_SingleCell_cell_type').is_null())\
-                        [num_cells_column_name]\
-                        .sum()
+                cell_type_order = active_cell_type_values.arg_sort().to_numpy()
+            ID_order = active_ID_values.arg_sort().to_numpy()
+            ordered_cell_type_codes = active_cell_type_codes[cell_type_order]
+            ordered_ID_codes = active_ID_codes[ID_order]
+            ordered_counts = \
+                counts_2d[np.ix_(ordered_cell_type_codes, ordered_ID_codes)]
+            nonzero_cell_type_positions, nonzero_ID_positions = \
+                np.nonzero(ordered_counts)
+            num_groups = len(nonzero_cell_type_positions)
+            if num_groups == 0:
+                error_message = (
+                    'no cells remain after excluding cells with nulls in '
+                    'the ID and/or cell-type columns')
+                raise ValueError(error_message)
+
+            code_to_group = \
+                np.full(num_cell_type_codes * num_ID_codes, -1, dtype=np.int32)
+            code_to_group[
+                ordered_cell_type_codes[nonzero_cell_type_positions] *
+                num_ID_codes +
+                ordered_ID_codes[nonzero_ID_positions]] = np.arange(
+                    num_groups, dtype=np.int32)
+            group_cell_type_values = active_cell_type_values[cell_type_order][
+                nonzero_cell_type_positions]
+            group_ID_values = active_ID_values[ID_order][nonzero_ID_positions]
+            group_num_cells = ordered_counts[
+                nonzero_cell_type_positions, nonzero_ID_positions]
+            codes, secondary_codes, num_secondary_codes = \
+                cell_type_codes, ID_codes, num_ID_codes
+        else:
+            # Fallback for very large `(cell_type, ID)` cardinalities
+            groups = (
+                pl.LazyFrame({'_SingleCell_cell_type': cell_type_column,
+                              '_SingleCell_ID': ID_column})
+                if QC_column is None else
+                pl.LazyFrame({'_SingleCell_cell_type': cell_type_column,
+                              '_SingleCell_ID': ID_column,
+                              '_SingleCell_QC': QC_column})
+                .filter('_SingleCell_QC'))\
+                .group_by('_SingleCell_cell_type', '_SingleCell_ID')\
+                .agg(pl.len().alias(num_cells_column_name))\
+                .sort('_SingleCell_cell_type', '_SingleCell_ID')\
+                .collect()
+            if cell_types is not None:
+                groups = groups\
+                    .join(pl.Series(
+                        '_SingleCell_cell_type', cell_types,
+                        dtype=groups['_SingleCell_cell_type'].dtype)
+                        .to_frame()
+                        .with_row_index('_SingleCell_index'),
+                        on='_SingleCell_cell_type', how='inner')\
+                    .sort('_SingleCell_index', '_SingleCell_ID')\
+                    .drop('_SingleCell_index')
+            if not include_nulls:
+                if cell_types is None and excluded_cell_types is None and \
+                        verbose:
+                    excluded = groups.filter(pl.any_horizontal(pl.col(
+                        '_SingleCell_cell_type', '_SingleCell_ID').is_null()))
+                    num_ID_null_only = excluded.filter(
+                        pl.col('_SingleCell_ID').is_null(),
+                        pl.col('_SingleCell_cell_type').is_not_null())\
+                        [num_cells_column_name].sum()
+                    num_cell_type_null_only = excluded.filter(
+                        pl.col('_SingleCell_ID').is_not_null(),
+                        pl.col('_SingleCell_cell_type').is_null())\
+                        [num_cells_column_name].sum()
                     num_excluded = excluded[num_cells_column_name].sum()
                     num_both_null = num_excluded - num_ID_null_only - \
                         num_cell_type_null_only
-                    if num_excluded > 0:
-                        print(f'Excluding {num_excluded:,} '
-                              f'{plural("cell", num_excluded)} when '
-                              f'pseudobulking: {num_both_null:,} with nulls '
-                              f'in both the ID ({ID_column_name!r}) and '
-                              f'cell-type ({cell_type_column_name!r}) '
-                              f'columns, {num_ID_null_only:,} with nulls in '
-                              f'just the ID column, and '
-                              f'{num_cell_type_null_only:,} with nulls in '
-                              f'just the cell-type column.')
-                        groups = groups.drop_nulls()
-                else:
-                    groups = groups.drop_nulls()
+                groups = groups.drop_nulls()
                 if len(groups) == 0:
                     error_message = (
-                        f'no cells remain after excluding cells with nulls in '
-                        f'the ID and/or cell-type columns')
+                        'no cells remain after excluding cells with nulls in '
+                        'the ID and/or cell-type columns')
                     raise ValueError(error_message)
+            num_groups = len(groups)
+            pair_ID = pl.DataFrame({
+                '_SingleCell_cell_type': cell_type_column,
+                '_SingleCell_ID': ID_column})\
+                .join(groups.select(
+                    '_SingleCell_cell_type', '_SingleCell_ID',
+                    _SingleCell_group_ID=pl.int_range(
+                        num_groups, dtype=pl.UInt32)),
+                    on=['_SingleCell_cell_type', '_SingleCell_ID'],
+                    how='left', maintain_order='left',
+                    nulls_equal=include_nulls)['_SingleCell_group_ID']\
+                .fill_null(num_groups).to_numpy()
+            code_to_group = np.empty(num_groups + 1, dtype=np.int32)
+            code_to_group[:num_groups] = np.arange(num_groups, dtype=np.int32)
+            code_to_group[num_groups] = -1
+            group_cell_type_values = groups['_SingleCell_cell_type']
+            group_ID_values = groups['_SingleCell_ID']
+            group_num_cells = groups[num_cells_column_name].to_numpy()
+            codes, secondary_codes, num_secondary_codes = \
+                np.ascontiguousarray(pair_ID), None, 1
 
-        # Pseudobulk, storing the result in a preallocated NumPy array
-        result = np.empty((len(groups), X.shape[1]), dtype=np.uint64)
+        if num_excluded > 0:
+            print(f'Excluding {num_excluded:,} '
+                  f'{plural("cell", num_excluded)} when pseudobulking: '
+                  f'{num_both_null:,} with nulls in both the ID '
+                  f'({ID_column_name!r}) and cell-type '
+                  f'({cell_type_column_name!r}) columns, '
+                  f'{num_ID_null_only:,} with nulls in just the ID column, '
+                  f'and {num_cell_type_null_only:,} with nulls in just the '
+                  f'cell-type column.')
+
+        # Pseudobulk, storing the result in a NUMA-aware zeroed NumPy array
+        result = numa_zeros((num_groups, X.shape[1]), dtype=np.uint64,
+                            num_threads=num_threads)
+        group_map = np.empty(X.shape[0], dtype=np.int32)
+        build_group_map(
+            codes=codes, secondary_codes=secondary_codes, QC_mask=QC_mask,
+            code_to_group=code_to_group,
+            num_secondary_codes=num_secondary_codes, group_map=group_map,
+            num_threads=num_threads)
         if isinstance(X, csr_array):
-            group_indices = \
-                groups['_SingleCell_group_indices']\
-                .explode(empty_as_null=False)\
-                .to_numpy()
-            group_ends = groups[num_cells_column_name].cum_sum().to_numpy()
-            groupby_sum_csr(data=unsigned_view(X.data), indices=X.indices,
-                            indptr=X.indptr, group_indices=group_indices,
-                            group_ends=group_ends, result=result,
-                            num_threads=num_threads)
+            groupby_sum_csr(
+                data=unsigned_view(X.data), indices=X.indices, indptr=X.indptr,
+                group_map=group_map, result=result, num_threads=num_threads)
         else:
-            group_map = pl.int_range(X.shape[0], dtype=pl.UInt32, eager=True)\
-                .to_frame('_SingleCell_group_indices')\
-                .join(groups
-                      .select('_SingleCell_group_indices',
-                              _SingleCell_index=pl.int_range(pl.len(),
-                                                             dtype=pl.Int32))
-                      .explode('_SingleCell_group_indices',
-                               empty_as_null=False),
-                      on='_SingleCell_group_indices', how='left',
-                      maintain_order='left')\
-                ['_SingleCell_index']
-            has_missing = group_map.null_count() > 0
-            if has_missing:
-                group_map = group_map.fill_null(-1)
-            group_map = group_map.to_numpy()
-            groupby_sum_csc(data=unsigned_view(X.data), indices=X.indices,
-                            indptr=X.indptr, group_map=group_map,
-                            has_missing=has_missing, result=result,
-                            num_threads=num_threads)
+            groupby_sum_csc(
+                data=unsigned_view(X.data), indices=X.indices, indptr=X.indptr,
+                group_map=group_map, result=result, num_threads=num_threads)
 
         # Sort genes, if `sort_genes=True`
         cell_type_var = self._var
@@ -11549,36 +11762,41 @@ class SingleCell:
             result = result[:, cell_type_var[:, 0].arg_sort().to_numpy()]
             cell_type_var = cell_type_var.sort(cell_type_var.columns[0])
 
-        # Get sample covariates
+        # Get sample covariates and join once across all groups
+        skip_covariate_column = QC_column_name if (
+            QC_column_name is not None and
+            QC_column_name != ID_column_name) else None
         sample_covariates = SingleCell._compute_sample_covariates(
-            self._obs, ID_column, QC_column)
+            self._obs, ID_column, QC_column, num_threads=num_threads,
+            ID_codes=ID_codes if ID_first_cell is not None else None,
+            ID_first_cell=ID_first_cell, QC_mask=QC_mask,
+            skip_column=skip_covariate_column)
+        all_obs = pl.DataFrame({
+            ID_column_name: group_ID_values,
+            num_cells_column_name: pl.Series(
+                num_cells_column_name, group_num_cells, dtype=pl.UInt32)})\
+            .join(sample_covariates, on=ID_column_name, how='left',
+                  maintain_order='left', nulls_equal=include_nulls)
+        if additional_obs is not None:
+            all_obs = all_obs.join(
+                additional_obs, on=ID_column_name, how='left',
+                maintain_order='left', nulls_equal=include_nulls)
+        if QC_column_name is not None and QC_column_name != ID_column_name \
+                and QC_column_name in all_obs.columns:
+            all_obs = all_obs.drop(QC_column_name)
 
         # Break up the results by cell type
         X, obs, var = {}, {}, {}
         start_index = 0
-        for cell_type, count in groups\
+        for cell_type, count in pl.DataFrame(
+                {'_SingleCell_cell_type': group_cell_type_values})\
                 .group_by('_SingleCell_cell_type', maintain_order=True)\
                 .agg(pl.len())\
                 .iter_rows():
             cell_type = str(cell_type)
             end_index = start_index + count
             X[cell_type] = result[start_index:end_index]
-            obs[cell_type] = groups.lazy()\
-                .select(pl.col('_SingleCell_ID').alias(ID_column_name),
-                        num_cells_column_name)\
-                .slice(start_index, count)\
-                .join(sample_covariates.lazy(), on=ID_column_name, how='left',
-                      maintain_order='left', nulls_equal=include_nulls)\
-                .pipe(lambda df: df.join(additional_obs.lazy(),
-                                         on=ID_column_name, how='left',
-                                         maintain_order='left',
-                                         nulls_equal=include_nulls)
-                      if additional_obs is not None else df)\
-                .collect()\
-                .pipe(lambda df: df.drop(QC_column_name)
-                                 if QC_column_name is not None and
-                                 QC_column_name != ID_column_name and
-                                 QC_column_name in df.columns else df)
+            obs[cell_type] = all_obs.slice(start_index, count)
             var[cell_type] = cell_type_var
             start_index = end_index
 
@@ -14957,12 +15175,14 @@ class SingleCell:
                 pl.Boolean,
                 allow_missing=isinstance(cells_to_plot_column, str) and
                               cells_to_plot_column == 'passed_QC')
-            if cells_to_plot_column is not None and \
-                    not cells_to_plot_column.any():
-                error_message = (
-                    'no cells were selected to be plotted: '
-                    'cells_to_plot_column is all-False')
-                raise ValueError(error_message)
+            if cells_to_plot_column is not None:
+                if not cells_to_plot_column.any():
+                    error_message = (
+                        'no cells were selected to be plotted: '
+                        'cells_to_plot_column is all-False')
+                    raise ValueError(error_message)
+                if cells_to_plot_column.all():
+                    cells_to_plot_column = None
 
         # Get `x` and `y`, and check that they are String, Enum, Categorical,
         # or integer
@@ -15559,26 +15779,23 @@ class SingleCell:
         # Check that `all_genes` is Boolean
         check_type(all_genes, 'all_genes', bool, 'Boolean')
 
-        # Get the indices of the cells of each cell type, ignoring cells
-        # failing QC when `QC_column` is present in `obs`
-        groups = (pl.LazyFrame({'_SingleCell_cell_type': cell_type_column})
-                  .with_columns(
-                      _SingleCell_group_indices=pl.int_range(pl.len(),
-                                                             dtype=pl.UInt32))
-                  if QC_column is None else
-                  pl.LazyFrame({'_SingleCell_cell_type': cell_type_column,
-                                '_SingleCell_QC': QC_column})
-                  .with_columns(
-                      _SingleCell_group_indices=pl.int_range(pl.len(),
-                                                             dtype=pl.UInt32))
-                  .filter('_SingleCell_QC'))\
-            .group_by('_SingleCell_cell_type', maintain_order=True)\
-            .agg('_SingleCell_group_indices', _SingleCell_num_cells=pl.len())\
-            .sort('_SingleCell_cell_type', nulls_last=True)\
-            .collect()
+        # Encode `cell_type_column` as integers and record each cell type's
+        # count and first QC-passing cell index (-1 if absent) so we can look
+        # up active labels without scanning the full column in Polars
+        QC_mask = None if QC_column is None else \
+            np.ascontiguousarray(QC_column.to_numpy()).view(np.uint8)
+        cell_type_codes, num_cell_type_codes, _ = \
+            SingleCell._encode_group_column(cell_type_column)
+        cell_type_counts = np.empty(num_cell_type_codes, dtype=np.uint32)
+        cell_type_first_cell = np.empty(num_cell_type_codes, dtype=np.int32)
+        count_groups(
+            codes=cell_type_codes, secondary_codes=None, QC_mask=QC_mask,
+            counts=cell_type_counts, first_cell=cell_type_first_cell,
+            secondary_first_cell=None, num_threads=num_threads)
+        active_codes = np.flatnonzero(cell_type_first_cell >= 0)
 
         # Check that `cell_type_column` contains at least two cell types
-        num_cell_types = len(groups)
+        num_cell_types = len(active_codes)
         if num_cell_types == 1:
             cell_type_column_description = \
                 SingleCell._describe_column('cell_type_column',
@@ -15588,117 +15805,101 @@ class SingleCell:
                 f'value')
             raise ValueError(error_message)
 
-        # If `cell_types` is not `None`, reorder `groups` to be in the same
-        # order as `cell_types`
+        # Sort active cell types (or reorder to match `cell_types`), keeping
+        # any `null` background cell type last
+        present_cell_types = \
+            cell_type_column[cell_type_first_cell[active_codes]]
         if cell_types is not None:
-            groups = groups.sort(
-                pl.first().replace_strict(cell_types, range(len(cell_types)),
-                                          default=None,
-                                          return_dtype=pl.UInt32),
-                nulls_last=True)
+            order = present_cell_types.replace_strict(
+                cell_types, range(len(cell_types)), default=None,
+                return_dtype=pl.UInt32).arg_sort(nulls_last=True).to_numpy()
+        else:
+            order = present_cell_types.arg_sort(nulls_last=True).to_numpy()
+        ordered_codes = active_codes[order]
+        ordered_cell_types = present_cell_types[order]
+        num_cells_per_cell_type = cell_type_counts[ordered_codes]
+        code_to_group = np.full(num_cell_type_codes, -1, dtype=np.int32)
+        code_to_group[ordered_codes] = \
+            np.arange(num_cell_types, dtype=np.int32)
 
         # Get a cell-type-by-gene matrix of the number of cells of each type
         # with non-zero expression of each gene, i.e. the gene's detection
         # count in that cell type
         num_genes = X.shape[1]
-        detection_count = \
-            np.empty((num_cell_types, num_genes), dtype=np.uint32)
-        if isinstance(X, csr_array):
-            group_indices = \
-                groups['_SingleCell_group_indices']\
-                .explode(empty_as_null=False)\
-                .to_numpy()
-            group_ends = \
-                groups['_SingleCell_num_cells'].cum_sum().to_numpy()
-            groupby_getnnz_csr(indices=X.indices, indptr=X.indptr,
-                               group_indices=group_indices,
-                               group_ends=group_ends, nnz=detection_count,
-                               num_threads=num_threads)
-        else:
-            group_map = pl.int_range(X.shape[0], dtype=pl.UInt32, eager=True)\
-                .to_frame('_SingleCell_group_indices')\
-                .join(groups
-                      .select('_SingleCell_group_indices',
-                              _SingleCell_index=pl.int_range(pl.len(),
-                                                             dtype=pl.Int32))
-                      .explode('_SingleCell_group_indices',
-                               empty_as_null=False),
-                      on='_SingleCell_group_indices', how='left',
-                      maintain_order='left')\
-                ['_SingleCell_index']
-            has_missing = group_map.null_count() > 0
-            if has_missing:
-                group_map = group_map.fill_null(-1)
-            group_map = group_map.to_numpy()
-            groupby_getnnz_csc(indices=X.indices, indptr=X.indptr,
-                               group_map=group_map, has_missing=has_missing,
-                               nnz=detection_count, num_threads=num_threads)
-
-        # For each cell type, calculate the detection rate and the fold change
-        # of the detection rate. Also, initialize the candidate set of points
-        # on the Pareto front to those with detection rate of at least
-        # `min_detection_rate` and fold change of at least `min_fold_change`.
-        total_detection_count = detection_count.sum(axis=0, dtype=np.uint32)
-        num_cells_per_cell_type = groups['_SingleCell_num_cells'].to_numpy()
-        total_num_cells = num_cells_per_cell_type.sum()
-        detection_rate = np.empty((num_cell_types, num_genes),
-                                  dtype=np.float32)
-        fold_change = np.empty((num_cell_types, num_genes), dtype=np.float32)
-        is_pareto = np.empty((num_cell_types, num_genes), dtype=bool)
-        get_detection_rate_and_fold_change_and_pareto_candidates(
-            detection_count=detection_count,
-            total_detection_count=total_detection_count,
-            num_cells_per_cell_type=num_cells_per_cell_type,
-            total_num_cells=total_num_cells,
-            min_detection_rate=min_detection_rate,
-            min_fold_change=min_fold_change, detection_rate=detection_rate,
-            fold_change=fold_change, is_pareto=is_pareto,
+        total_num_cells = int(num_cells_per_cell_type.sum())
+        detection_count = numa_zeros(
+            (num_cell_types, num_genes), dtype=np.uint32,
             num_threads=num_threads)
+        group_map = np.empty(X.shape[0], dtype=np.int32)
+        build_group_map(
+            codes=cell_type_codes, secondary_codes=None, QC_mask=QC_mask,
+            code_to_group=code_to_group, num_secondary_codes=1,
+            group_map=group_map, num_threads=num_threads)
+        if isinstance(X, csr_array):
+            groupby_getnnz_csr(
+                indices=X.indices, indptr=X.indptr, group_map=group_map,
+                nnz=detection_count, num_threads=num_threads)
+        else:
+            groupby_getnnz_csc(
+                indices=X.indices, indptr=X.indptr, group_map=group_map,
+                nnz=detection_count, num_threads=num_threads)
 
-        # If `pareto=True`, find the genes on the Pareto front of the two
-        # metrics (tie-breaking by higher gene index); these are the marker
-        # genes. If `pareto=False`, all genes passing the `min_detection_rate`
-        # and `min_fold_change` thresholds are marker genes, so no additional
-        # work needed.
-        if pareto:
-            pareto_front(detection_rate=detection_rate,
-                         fold_change=fold_change, is_pareto=is_pareto,
-                         num_threads=num_threads)
-
-        # If `cell_types` or `excluded_cell_types` is not `None`, filter out
-        # the `null` background cell type we introduced earlier, if present
-        if (cell_types is not None or excluded_cell_types is not None) and \
-                 groups['_SingleCell_cell_type'][-1] is None:
-            groups = groups[:-1]
-            is_pareto = is_pareto[:-1]
-            detection_rate = detection_rate[:-1]
-            fold_change = fold_change[:-1]
-            num_cell_types -= 1
-
-        # Return a DataFrame of the selected marker genes, or all genes if
-        # `all_genes=True`
-        cell_types = groups['_SingleCell_cell_type'].rename('cell_type')
+        # If `cell_types` or `excluded_cell_types` is not `None`, drop the
+        # `null` background cell type we introduced earlier, if present
+        drop_last = (cell_types is not None or
+                     excluded_cell_types is not None) and \
+            ordered_cell_types[-1] is None
+        output_cell_types = \
+            ordered_cell_types[:-1] if drop_last else ordered_cell_types
+        num_output_cell_types = len(output_cell_types)
+        cell_types_series = output_cell_types.rename('cell_type')
         genes = self._var[:, 0].rename('gene')
+
         if all_genes:
-            cell_types = pl.select(pl.lit(cell_types).repeat_by(num_genes))\
+            detection_rate = \
+                np.empty((num_output_cell_types, num_genes), dtype=np.float32)
+            fold_change = \
+                np.empty((num_output_cell_types, num_genes), dtype=np.float32)
+            is_pareto = \
+                np.empty((num_output_cell_types, num_genes), dtype=bool)
+            compute_markers(
+                detection_count=detection_count,
+                num_cells_per_cell_type=num_cells_per_cell_type,
+                total_num_cells=total_num_cells,
+                min_detection_rate=min_detection_rate,
+                min_fold_change=min_fold_change, pareto=pareto,
+                drop_last=drop_last, detection_rate=detection_rate,
+                fold_change=fold_change, is_pareto=is_pareto,
+                num_threads=num_threads)
+            cell_types_series = pl.select(
+                pl.lit(cell_types_series).repeat_by(num_genes))\
                 .explode('cell_type', empty_as_null=False)\
                 .to_series()
-            genes = pl.concat([genes] * num_cell_types)
+            genes = pl.concat([genes] * num_output_cell_types)
             return pl.DataFrame((
-                cell_types, genes,
+                cell_types_series, genes,
                 pl.Series('marker', is_pareto.ravel()),
                 pl.Series('detection_rate', detection_rate.ravel()),
                 pl.Series('fold_change', fold_change.ravel())))
         else:
-            cell_type_indices, gene_indices = is_pareto.nonzero()
-            return pl.DataFrame((
-                cell_types[cell_type_indices], genes[gene_indices],
-                pl.Series('detection_rate', detection_rate[
-                    cell_type_indices, gene_indices].ravel()),
-                pl.Series('fold_change', fold_change[
-                    cell_type_indices, gene_indices].ravel())))\
-                .select(pl.all().sort_by('fold_change', descending=True)
-                        .over('cell_type'))
+            cell_type_indices, gene_indices, marker_detection_rate, \
+                marker_fold_change = compute_markers(
+                    detection_count=detection_count,
+                    num_cells_per_cell_type=num_cells_per_cell_type,
+                    total_num_cells=total_num_cells,
+                    min_detection_rate=min_detection_rate,
+                    min_fold_change=min_fold_change, pareto=pareto,
+                    drop_last=drop_last, detection_rate=None, fold_change=None,
+                    is_pareto=None, num_threads=num_threads)
+            markers = pl.DataFrame((
+                cell_types_series[cell_type_indices], genes[gene_indices],
+                pl.Series('detection_rate', marker_detection_rate),
+                pl.Series('fold_change', marker_fold_change)))
+            if not pareto:
+                markers = markers.select(
+                    pl.all().sort_by('fold_change', descending=True)
+                    .over('cell_type'))
+            return markers
 
     def plot_markers(self,
                      genes: str | Iterable[str],
@@ -16031,12 +16232,14 @@ class SingleCell:
                 pl.Boolean,
                 allow_missing=isinstance(cells_to_plot_column, str) and
                               cells_to_plot_column == 'passed_QC')
-            if cells_to_plot_column is not None and \
-                    not cells_to_plot_column.any():
-                error_message = (
-                    'no cells were selected to be plotted: '
-                    'cells_to_plot_column is all-False')
-                raise ValueError(error_message)
+            if cells_to_plot_column is not None:
+                if not cells_to_plot_column.any():
+                    error_message = (
+                        'no cells were selected to be plotted: '
+                        'cells_to_plot_column is all-False')
+                    raise ValueError(error_message)
+                if cells_to_plot_column.all():
+                    cells_to_plot_column = None
 
         # Check that `color` is `'expression'` or `'fold_change'`
         check_type(color, 'color', str, 'a string')
@@ -16175,28 +16378,24 @@ class SingleCell:
         num_threads = process_num_threads(
             num_threads, default=self._num_threads)
 
-        # Get the indices of the cells of each cell type, ignoring cells
-        # failing QC when `QC_column` is present in `obs`. Also get the number
-        # of cells of each type.
-        groups = (pl.LazyFrame({'_SingleCell_cell_type': cell_type_column})
-                  .with_columns(
-                      _SingleCell_group_indices=pl.int_range(pl.len(),
-                                                             dtype=pl.UInt32))
-                  if cells_to_plot_column is None else
-                  pl.LazyFrame({'_SingleCell_cell_type': cell_type_column,
-                                '_SingleCell_cells_to_plot':
-                                cells_to_plot_column})
-                  .with_columns(
-                      _SingleCell_group_indices=pl.int_range(pl.len(),
-                                                             dtype=pl.UInt32))
-                  .filter('_SingleCell_cells_to_plot'))\
-            .group_by('_SingleCell_cell_type', maintain_order=True)\
-            .agg('_SingleCell_group_indices', _SingleCell_num_cells=pl.len())\
-            .sort('_SingleCell_cell_type', nulls_last=True)\
-            .collect()
+        # Encode `cell_type_column` as integers and record each cell type's
+        # count and first selected cell index (-1 if absent) so we can look up
+        # active labels without scanning the full column in Polars
+        QC_mask = None if cells_to_plot_column is None else \
+            np.ascontiguousarray(cells_to_plot_column.to_numpy()).view(
+                np.uint8)
+        cell_type_codes, num_cell_type_codes, _ = \
+            SingleCell._encode_group_column(cell_type_column)
+        cell_type_counts = np.empty(num_cell_type_codes, dtype=np.uint32)
+        cell_type_first_cell = np.empty(num_cell_type_codes, dtype=np.int32)
+        count_groups(
+            codes=cell_type_codes, secondary_codes=None, QC_mask=QC_mask,
+            counts=cell_type_counts, first_cell=cell_type_first_cell,
+            secondary_first_cell=None, num_threads=num_threads)
+        active_codes = np.flatnonzero(cell_type_first_cell >= 0)
 
         # Check that `cell_type_column` contains at least two cell types
-        num_cell_types = len(groups)
+        num_cell_types = len(active_codes)
         if num_cell_types == 1:
             cell_type_column_description = \
                 SingleCell._describe_column('cell_type_column',
@@ -16207,13 +16406,13 @@ class SingleCell:
             raise ValueError(error_message)
 
         # If `cell_types` is not `None`, check that each cell type in it has at
-        # least one cell selected by `cells_to_plot_column`, and reorder
-        # `groups` to be in the same order as `cell_types`. Otherwise, get the
-        # list of cell types from `groups`, sorting alphabetically if
-        # `alphabetical_cell_types` and `cell_type_column` is Enum or
-        # Categorical. Keep the `null` background cell type (if any) last.
+        # least one selected cell, and reorder active cell types to match
+        # `cell_types`. Otherwise, sort active cell types (alphabetically if
+        # `alphabetical_cell_types` and Enum/Categorical), keeping any `null`
+        # background cell type last.
+        present_cell_types = \
+            cell_type_column[cell_type_first_cell[active_codes]]
         if cell_types is not None:
-            present_cell_types = groups['_SingleCell_cell_type']
             for cell_type in cell_types:
                 if cell_type not in present_cell_types:
                     error_message = (
@@ -16221,142 +16420,92 @@ class SingleCell:
                         f'cells of that type are selected by '
                         f'cells_to_plot_column')
                     raise ValueError(error_message)
-            groups = groups.sort(
-                pl.first().replace_strict(cell_types, range(len(cell_types)),
-                                          default=None,
-                                          return_dtype=pl.UInt32),
-                nulls_last=True)
+            order = present_cell_types.replace_strict(
+                cell_types, range(len(cell_types)), default=None,
+                return_dtype=pl.UInt32).arg_sort(nulls_last=True).to_numpy()
+            ordered_cell_types = present_cell_types[order]
         else:
-            if alphabetical_cell_types and (
+            sort_series = present_cell_types.cast(pl.String) if (
+                alphabetical_cell_types and (
                     cell_type_column.dtype == pl.Enum or
-                    cell_type_column.dtype == pl.Categorical):
-                groups = groups\
-                    .cast({'_SingleCell_cell_type': pl.String})\
-                    .sort('_SingleCell_cell_type', nulls_last=True)
-            cell_types = groups['_SingleCell_cell_type']
+                    cell_type_column.dtype == pl.Categorical)) \
+                else present_cell_types
+            order = sort_series.arg_sort(nulls_last=True).to_numpy()
+            ordered_cell_types = sort_series[order]
+            cell_types = ordered_cell_types
+        ordered_codes = active_codes[order]
+        num_cells_per_cell_type = cell_type_counts[ordered_codes]
+        code_to_group = np.full(num_cell_type_codes, -1, dtype=np.int32)
+        code_to_group[ordered_codes] = \
+            np.arange(num_cell_types, dtype=np.int32)
 
-        # Get a cell-type-by-gene matrix of the number of cells of each type
-        # with non-zero expression of each gene in `genes`, i.e. the gene's
-        # detection count in that cell type. If `color='expression'`, also
-        # get a second cell-type-by-gene matrix of the total expression of each
-        # gene in each cell type; we will normalize to get the mean later.
+        # Build flat per-cell `group_map` and length-`len(genes)` `gene_map`
+        # (shared by CSR and CSC)
+        group_map = np.empty(X.shape[0], dtype=np.int32)
+        build_group_map(
+            codes=cell_type_codes, secondary_codes=None, QC_mask=QC_mask,
+            code_to_group=code_to_group, num_secondary_codes=1,
+            group_map=group_map, num_threads=num_threads)
+        gene_map = genes\
+            .to_frame(var_names.name)\
+            .join(var_names
+                  .to_frame()
+                  .with_columns(_SingleCell_index=pl.int_range(
+                      pl.len(), dtype=pl.UInt32)),
+                  on=var_names.name, how='left', maintain_order='left')\
+            .select('_SingleCell_index')\
+            .to_series()\
+            .to_numpy()
+
+        # Get detection counts and (if `color='expression'`) total expression
+        # for the requested genes across cell types
         num_genes = len(genes)
         detection_count = \
             np.empty((num_cell_types, num_genes), dtype=np.uint32)
+        total_expression = np.empty((num_cell_types, num_genes)) \
+            if color == 'expression' else None
         if isinstance(X, csr_array):
-            group_indices = \
-                groups['_SingleCell_group_indices']\
-                .explode(empty_as_null=False)\
-                .to_numpy()
-            group_ends = \
-                groups['_SingleCell_num_cells'].cum_sum().to_numpy()
-
-            # Get an array mapping each gene in `var_names` to its position in
-            # `genes` (-1 if missing from `genes`)
-            gene_map = var_names\
-                .to_frame()\
-                .join(genes
-                      .to_frame(var_names.name)
-                      .with_columns(_SingleCell_index=pl.int_range(
-                            pl.len(), dtype=pl.Int32)),
-                      on=var_names.name, how='left', maintain_order='left')\
-                .select('_SingleCell_index')\
-                .to_series()
-            gene_map = gene_map.fill_null(-1).to_numpy()
-
-            if color == 'fold_change':
-                groupby_getnnz_csr_for_gene_subset(
-                    indices=X.indices, indptr=X.indptr,
-                    group_indices=group_indices, group_ends=group_ends,
-                    gene_map=gene_map, nnz=detection_count,
-                    num_threads=num_threads)
-            else:
-                total_expression = np.empty((num_cell_types, num_genes))
-                groupby_getnnz_and_total_csr_for_gene_subset(
-                    data=unsigned_view(X.data), indices=X.indices,
-                    indptr=X.indptr, group_indices=group_indices,
-                    group_ends=group_ends, gene_map=gene_map,
-                    nnz=detection_count, total=total_expression,
-                    num_threads=num_threads)
+            groupby_gene_subset_csr(
+                data=unsigned_view(X.data), indices=X.indices, indptr=X.indptr,
+                group_map=group_map, gene_map=gene_map,
+                num_total_genes=X.shape[1],
+                is_sorted=bool(X._has_sorted_indices), nnz=detection_count,
+                total=total_expression, num_threads=num_threads)
         else:
-            group_map = pl.int_range(X.shape[0], dtype=pl.UInt32, eager=True)\
-                .to_frame('_SingleCell_group_indices')\
-                .join(groups
-                      .select('_SingleCell_group_indices',
-                              _SingleCell_index=pl.int_range(pl.len(),
-                                                             dtype=pl.Int32))
-                      .explode('_SingleCell_group_indices',
-                               empty_as_null=False),
-                      on='_SingleCell_group_indices', how='left',
-                      maintain_order='left')\
-                ['_SingleCell_index']
-            has_missing = group_map.null_count() > 0
-            if has_missing:
-                group_map = group_map.fill_null(-1)
-            group_map = group_map.to_numpy()
+            groupby_gene_subset_csc(
+                data=unsigned_view(X.data), indices=X.indices, indptr=X.indptr,
+                group_map=group_map, gene_map=gene_map,
+                is_sorted=bool(X._has_sorted_indices), nnz=detection_count,
+                total=total_expression, num_threads=num_threads)
 
-            # Get an array mapping each gene in `genes` to its position in
-            # `var_names`
-            gene_map = genes\
-                .to_frame(var_names.name)\
-                .join(var_names
-                      .to_frame()
-                      .with_columns(_SingleCell_index=pl.int_range(
-                            pl.len(), dtype=pl.UInt32)),
-                      on=var_names.name, how='left', maintain_order='left')\
-                .select('_SingleCell_index')\
-                .to_series()\
-                .to_numpy()
-            if color == 'fold_change':
-                groupby_getnnz_csc_for_gene_subset(
-                    indices=X.indices, indptr=X.indptr, group_map=group_map,
-                    gene_map=gene_map, has_missing=has_missing,
-                    nnz=detection_count, num_threads=num_threads)
-            else:
-                total_expression = np.empty((num_cell_types, num_genes))
-                groupby_getnnz_and_total_csc_for_gene_subset(
-                    data=unsigned_view(X.data), indices=X.indices,
-                    indptr=X.indptr, group_map=group_map, gene_map=gene_map,
-                    has_missing=has_missing, nnz=detection_count,
-                    total=total_expression, num_threads=num_threads)
-
-        # For each cell type, calculate the detection rate and (if
-        # `color == 'fold_change'`) the fold change of the detection rate
-        total_detection_count = detection_count.sum(axis=0, dtype=np.uint32)
-        detection_rate = np.empty((num_cell_types, num_genes),
-                                  dtype=np.float32)
-        num_cells_per_cell_type = groups['_SingleCell_num_cells'].to_numpy()
-        total_num_cells = num_cells_per_cell_type.sum()
+        # Calculate detection rate and either fold change or mean expression
+        has_null_background = ordered_cell_types[-1] is None
         if color == 'fold_change':
-            fold_change = np.empty((num_cell_types, num_genes),
-                                   dtype=np.float32)
-            get_detection_rate_and_fold_change(
+            num_output_cell_types = num_cell_types - has_null_background
+            detection_rate = \
+                np.empty((num_output_cell_types, num_genes), dtype=np.float32)
+            fold_change = \
+                np.empty((num_output_cell_types, num_genes), dtype=np.float32)
+            compute_markers(
                 detection_count=detection_count,
-                total_detection_count=total_detection_count,
                 num_cells_per_cell_type=num_cells_per_cell_type,
-                total_num_cells=total_num_cells, detection_rate=detection_rate,
-                fold_change=fold_change, num_threads=num_threads)
-        else:
-            get_detection_rate(
-                detection_count=detection_count,
-                total_detection_count=total_detection_count,
-                num_cells_per_cell_type=num_cells_per_cell_type,
-                total_num_cells=total_num_cells, detection_rate=detection_rate,
+                total_num_cells=int(num_cells_per_cell_type.sum()),
+                min_detection_rate=0, min_fold_change=0, pareto=False,
+                drop_last=has_null_background, detection_rate=detection_rate,
+                fold_change=fold_change, is_pareto=None,
                 num_threads=num_threads)
-
-        # If plotting expression, convert total expression to mean expression
-        if color == 'expression':
+        else:
+            if has_null_background:
+                detection_count = detection_count[:-1]
+                total_expression = total_expression[:-1]
+                num_cells_per_cell_type = num_cells_per_cell_type[:-1]
+            detection_rate = (
+                detection_count / num_cells_per_cell_type[:, None])\
+                .astype(np.float32)
             mean_expression = \
                 total_expression / num_cells_per_cell_type[:, None]
 
-        # If `cell_types` or `excluded_cell_types` were specified and we
-        # introduced a `null` background cell type as a result, remove it now
-        if groups['_SingleCell_cell_type'][-1] is None:
-            detection_rate = detection_rate[:-1]
-            if color == 'fold_change':
-                fold_change = fold_change[:-1]
-            else:
-                mean_expression = mean_expression[:-1]
+        if has_null_background:
             if excluded_cell_types is not None:
                 cell_types = cell_types.drop_nulls()
             num_cell_types -= 1
