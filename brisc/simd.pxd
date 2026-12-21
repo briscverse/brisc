@@ -6,7 +6,7 @@ from libc.limits cimport UINT_MAX
 from libc.math cimport nearbyintf
 from libc.string cimport memset
 from libcpp.vector cimport vector
-from .cyutils cimport abs, max_heap_replace_top
+from .cyutils cimport abs, count_trailing_zeros, max_heap_replace_top
 from .numa cimport uninitialized_vector
 from .types cimport unsigned_
 
@@ -17,9 +17,6 @@ from .types cimport unsigned_
 cdef extern from * nogil:
     """
     #include <cstring>
-    #if defined(_MSC_VER)
-    #include <intrin.h>
-    #endif
 
     #if defined(__AVX512BW__) && defined(__AVX512VNNI__)
     #include <immintrin.h>
@@ -183,15 +180,6 @@ cdef extern from * nogil:
     static inline int is_avx512() { return IS_AVX512; }
     static inline int simd_b_max() { return SIMD_B_MAX; }
     static inline int simd_b_off() { return SIMD_B_OFF; }
-    static inline unsigned count_trailing_zeros(unsigned x) {
-    #if defined(_MSC_VER)
-        unsigned long index;
-        _BitScanForward(&index, x);
-        return (unsigned)index;
-    #else
-        return (unsigned)__builtin_ctz(x);
-    #endif
-    }
 
     template<int B>
     static inline unsigned v16_panel_batch(
@@ -238,7 +226,6 @@ cdef extern from * nogil:
     int is_avx512()
     int simd_b_max()
     int simd_b_off()
-    unsigned count_trailing_zeros(unsigned x)
     unsigned v16_panel_8(const unsigned char* panel, const float* scales,
                          const float* norms, const signed char* queries,
                          unsigned padded_dims, unsigned num_quads,

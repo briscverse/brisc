@@ -13560,7 +13560,9 @@ class SingleCell:
         check_type(verbose, 'verbose', bool, 'Boolean')
 
         # Subset the nearest-neighbor indices and SNN graph to cells passing
-        # QC, if `QC_column` is not `None`
+        # QC, if `QC_column` is not `None` and any cell failed QC
+        if QC_column is not None and QC_column.all():
+            QC_column = None
         if QC_column is not None:
             QC_column_NumPy = QC_column.to_numpy()
             if min_cluster_size > 1:
@@ -13579,30 +13581,16 @@ class SingleCell:
 
         # Perform Leiden clustering
         num_cells = snn_graph.shape[0]
-        if num_resolutions == 1:
-            clusters = np.empty(num_cells, dtype=np.uint32)
-            num_final_communities, too_large, self_neighbors = leiden(
-                data=snn_graph.data, indices=snn_graph.indices,
-                indptr=snn_graph.indptr, neighbors=neighbors,
-                final_communities=clusters, resolution=resolution,
-                min_cluster_size=min_cluster_size, seed=seed, verbose=verbose,
-                match_parallel=match_parallel, num_threads=num_threads)
-        else:
-            clusters = np.empty((num_resolutions, num_cells), dtype=np.uint32)
-            num_final_communities = np.empty(num_resolutions, dtype=np.uint32)
-            for resolution_index, resolution in enumerate(resolutions):
-                if verbose:
-                    print(f'\nClustering at resolution = {resolution}:')
-                num_final_communities[resolution_index], too_large, \
-                    self_neighbors = leiden(
-                    data=snn_graph.data, indices=snn_graph.indices,
-                    indptr=snn_graph.indptr, neighbors=neighbors,
-                    final_communities=clusters[resolution_index],
-                    resolution=resolution, min_cluster_size=min_cluster_size,
-                    seed=seed, verbose=verbose, match_parallel=match_parallel,
-                    num_threads=num_threads)
-                if too_large or self_neighbors:
-                    break
+        clusters = np.empty((num_resolutions, num_cells), dtype=np.uint32)
+        num_final_communities = np.empty(num_resolutions, dtype=np.uint32)
+        too_large, self_neighbors = leiden(
+            data=snn_graph.data, indices=snn_graph.indices,
+            indptr=snn_graph.indptr, neighbors=neighbors,
+            final_communities=clusters,
+            resolutions=np.array(resolutions, dtype=np.float32),
+            num_final_communities=num_final_communities,
+            min_cluster_size=min_cluster_size, seed=seed, verbose=verbose,
+            match_parallel=match_parallel, num_threads=num_threads)
 
         # If any nearest-neighbor indices were out of bounds or equal to
         # the cell's own index, raise an error
@@ -13625,8 +13613,8 @@ class SingleCell:
             raise ValueError(error_message)
 
         if num_resolutions == 1:
-            enum = pl.Enum(map(str, range(num_final_communities)))
-            clusters = pl.Series(cluster_column, clusters)\
+            enum = pl.Enum(map(str, range(num_final_communities[0])))
+            clusters = pl.Series(cluster_column, clusters[0])\
                 .cast(pl.Series(dtype=enum).to_physical().dtype)\
                 .cat.to(enum)
             if QC_column is not None:
@@ -13641,7 +13629,9 @@ class SingleCell:
             enums = [pl.Enum(map(str, range(
                         num_final_communities[resolution_index])))
                      for resolution_index in range(num_resolutions)]
-            clusters = pl.DataFrame(clusters.T, schema=names)\
+            clusters = pl.DataFrame({
+                name: clusters[resolution_index]
+                for resolution_index, name in enumerate(names)})\
                 .select(pl.col(name)
                         .cast(pl.Series(dtype=enum).to_physical().dtype)
                         .cat.to(enum)

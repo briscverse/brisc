@@ -64,6 +64,8 @@ cdef extern from * nogil:
     """
     #define atomic_add(x, y) _Pragma("omp atomic") x += y
     #define atomic_and(x, y) _Pragma("omp atomic") x &= y
+    #define atomic_capture_add(v, x, y) \\
+        _Pragma("omp atomic capture") v = x += y
     #define atomic_or(x, y) _Pragma("omp atomic") x |= y
     #define atomic_read(v, x) _Pragma("omp atomic read") v = x
     #define atomic_write(x, y) _Pragma("omp atomic write") x = y
@@ -73,7 +75,9 @@ cdef extern from * nogil:
     void atomic_add(unsigned &x, unsigned y)
     void atomic_add(long long &x, long long y)
     void atomic_and(bint &x, bint y)
+    void atomic_capture_add(unsigned &v, unsigned &x, unsigned y)
     void atomic_or(bint &x, bint y)
+    void atomic_read(unsigned &v, unsigned &x)
     void atomic_read(unsigned long long &v, unsigned long long &x)
     void atomic_write(unsigned long long &x, unsigned long long y)
     void atomic_subtract(unsigned &v, unsigned &x, unsigned y)
@@ -213,6 +217,34 @@ cdef inline double betacf(const double a,
         if abs(delta - 1) < 1e-15:
             break
     return h
+
+
+cdef extern from * nogil:
+    """
+    #if defined(_MSC_VER) && defined(_M_X64)
+    #include <intrin.h>
+    #endif
+
+    static inline unsigned count_trailing_zeros(
+            unsigned long long x) noexcept {
+    #if defined(__GNUC__) || defined(__clang__)
+        return static_cast<unsigned>(__builtin_ctzll(x));
+    #elif defined(_MSC_VER) && defined(_M_X64)
+        unsigned long index;
+        _BitScanForward64(&index, x);
+        return static_cast<unsigned>(index);
+    #else
+        unsigned count = 0;
+        while ((x & 1ULL) == 0) {
+            x >>= 1;
+            count += 1;
+        }
+        return count;
+    #endif
+    }
+    """
+    # Return the number of trailing zero bits in a nonzero 64-bit integer
+    unsigned count_trailing_zeros(unsigned long long x) noexcept
 
 
 cdef int dsyevd(const char jobz,
