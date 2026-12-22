@@ -7,7 +7,7 @@ description: "Read and write .h5ad, Seurat .rds and .h5Seurat, SingleCellExperim
 This tutorial covers interoperability with the wider single-cell ecosystem: reading and writing the major on-disk formats — scverse/Scanpy `.h5ad`, Seurat `.rds`/`.h5Seurat`, Bioconductor SingleCellExperiment `.rds`, and raw 10x Genomics data — and converting between brisc, AnnData, Seurat, and SingleCellExperiment objects in memory, so you can interleave Python and R tools in a single analysis without writing intermediate files to disk.
 
 :::{note}
-Reading, writing, and converting Seurat and SingleCellExperiment data goes through R via [ryp](https://github.com/Wainberg/ryp), which needs the **Seurat** and **SingleCellExperiment** R packages. Install them before running those sections — see [Installation → R packages](../installation.md#r-packages).
+Reading, writing, and converting Seurat and SingleCellExperiment data goes through R via [ryp](https://github.com/Wainberg/ryp), which needs the **Seurat** and **SingleCellExperiment** R packages. (`.h5Seurat` files are the exception: brisc reads and writes them without R.) Converting to AnnData requires **anndata**, and reading and writing `.mtx` files requires **scipy**. For instructions on installing these packages, see [Installation → Optional packages](../installation.md#optional-packages).
 :::
 
 ## Loading from files
@@ -28,17 +28,17 @@ from brisc import SingleCell
 # scverse / Scanpy
 sc = SingleCell('data.h5ad')
 
-# Seurat (requires ryp)
-sc = SingleCell('seurat_obj.rds')
+# Seurat
+sc = SingleCell('seurat_obj.rds')  # requires ryp and scipy
 sc = SingleCell('seurat_obj.h5Seurat')
 
-# Bioconductor SingleCellExperiment (requires ryp)
+# Bioconductor SingleCellExperiment (requires ryp and scipy)
 sc = SingleCell('sce_obj.rds')
 
 # 10x Genomics
 sc = SingleCell('raw_feature_bc_matrix.h5')
 
-# .mtx or .mtx.gz, with barcodes.tsv(.gz) and features.tsv(.gz) in the same directory
+# .mtx or .mtx.gz, with barcodes.tsv(.gz) and features.tsv(.gz) in the same directory (requires scipy)
 sc = SingleCell('matrix.mtx')
 sc = SingleCell('matrix.mtx.gz')
 ```
@@ -153,6 +153,8 @@ sc_data = SingleCell(adata, X=adata.layers['raw_counts'])
 ```
 
 The constructor shares `adata`'s count matrix rather than copying it (the reverse of {meth}`~brisc.SingleCell.to_scanpy`), so edits to one also affect the other; use `SingleCell(adata.copy())` for an independent dataset. A dense `adata.X` is the exception: it is copied to a sparse `csr_array`, with a warning.
+
+If you've subset your AnnData object, copy it first, e.g. `SingleCell(adata[:100].copy())`. Subsetting gives you a view of the original object, which brisc can't load directly.
 
 ### To AnnData
 

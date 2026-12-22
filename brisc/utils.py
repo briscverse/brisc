@@ -1140,6 +1140,30 @@ def ix_symmetric(indexer: np.ndarray) -> \
     return indexer[:, None], indexer[None]
 
 
+@contextmanager
+def optional_dependencies(purpose: str, *packages: str):
+    """
+    Context manager for importing optional dependencies. If any of them isn't
+    installed, raises an error telling the user to install them.
+
+    Args:
+        purpose: what the packages are required for, to start the error message
+                 with (e.g. `'loading .rds files'`)
+        *packages: the names of the package(s) being imported
+    """
+    try:
+        yield
+    except ModuleNotFoundError as e:
+        # Let errors about other packages (e.g. from broken installs) through
+        if e.name is None or e.name.split('.')[0] not in packages:
+            raise
+        names = ' '.join(packages)
+        error_message = (
+            f'{purpose} requires {" and ".join(packages)}; install with '
+            f'`conda install -c conda-forge {names}` or `pip install {names}`')
+        raise ModuleNotFoundError(error_message, name=e.name) from None
+
+
 def parallel_backproject_2d(
         array: np.ndarray,
         mask: np.ndarray[np.dtype[np.bool_]],

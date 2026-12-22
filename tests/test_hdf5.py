@@ -28,8 +28,6 @@ def test_roundtrip(sc_orig, sc_orig_csc, extension, tmp_path):
         if extension == 'h5ad':
             loaded.num_threads = sc_orig.num_threads
             assert loaded == sc_orig
-            anndata = pytest.importorskip('anndata')
-            assert anndata.read_h5ad(path).shape == sc_orig.shape
 
 
 @pytest.mark.parametrize('libver', ['earliest', 'latest'])

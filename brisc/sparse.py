@@ -10,7 +10,8 @@ import operator
 import sys
 from typing import Any
 from .utils import bitview, CASTABLE_DTYPES, import_cython, max_threads, \
-    numa_zeros, parallel_copy, process_num_threads, unsigned_view, sparse_equal
+    numa_zeros, optional_dependencies, parallel_copy, process_num_threads, \
+    unsigned_view, sparse_equal
 import_cython({'cysparse': (
     'check_bounds_only', 'check_bounds_and_negative_indices',
     'check_bounds_and_wrap_around', 'csr_build_column_map',
@@ -168,7 +169,11 @@ class _DeferredSparseMeta(abc.ABCMeta):
             error_message = \
                 f'type object {cls.__name__!r} has no attribute {name!r}'
             raise AttributeError(error_message)
-        _attach_scipy_sparse()
+        try:
+            _attach_scipy_sparse(f'{cls.__name__}.{name}')
+        except ModuleNotFoundError as e:
+            # Raise an `AttributeError` so that `hasattr()` works without SciPy
+            raise AttributeError(str(e)) from None
         if _scipy_state == 'attached':
             return getattr(cls, name)
         sparse = sys.modules['scipy.sparse']
@@ -248,7 +253,8 @@ class cs_matrix(_SparsePlaceholder):
             self._has_sorted_indices = self._has_canonical_format = True
         elif isinstance(arg1, tuple):
             # 2-tuple COO format `(data, (row, col))`
-            _attach_scipy_sparse()
+            _attach_scipy_sparse(
+                f'constructing a {type(self).__name__} from COO format')
             sparse = sys.modules['scipy.sparse']
             scipy_cls = sparse.csr_array if self.format == 'csr' \
                 else sparse.csc_array
@@ -338,7 +344,7 @@ class cs_matrix(_SparsePlaceholder):
         return self.transpose()
 
     def _scipy_call(self, name, *args, **kwargs):
-        _attach_scipy_sparse()
+        _attach_scipy_sparse(f'{type(self).__name__}.{name}()')
         if _scipy_state == 'attached':
             return getattr(super(cs_matrix, self), name)(*args, **kwargs)
         unwrapped = tuple(
@@ -402,10 +408,18 @@ class cs_matrix(_SparsePlaceholder):
         sparse = sys.modules['scipy.sparse']
         scipy_cls = sparse.csr_array if self.format == 'csr' \
             else sparse.csc_array
-        view = scipy_cls((self.data, self.indices, self.indptr),
-                         shape=self._shape)
-        view._has_sorted_indices = self._has_sorted_indices
-        view._has_canonical_format = self._has_canonical_format
+        # Set the arrays after construction, since the constructor scans 64-bit
+        # indices and copies them if they fit in 32 bits
+        view = scipy_cls(self._shape, dtype=self.dtype)
+        view.data, view.indices, view.indptr = \
+            self.data, self.indices, self.indptr
+        # `None` means unknown here, but SciPy would treat it as `False`
+        for flag in '_has_sorted_indices', '_has_canonical_format':
+            value = getattr(self, flag)
+            if value is None:
+                view.__dict__.pop(flag, None)
+            else:
+                setattr(view, flag, value)
         return view
 
     def __getattr__(self, name):
@@ -416,7 +430,11 @@ class cs_matrix(_SparsePlaceholder):
             error_message = \
                 f'{type(self).__name__!r} object has no attribute {name!r}'
             raise AttributeError(error_message)
-        _attach_scipy_sparse()
+        try:
+            _attach_scipy_sparse(f'{type(self).__name__}.{name}')
+        except ModuleNotFoundError as e:
+            # Raise an `AttributeError` so that `hasattr()` works without SciPy
+            raise AttributeError(str(e)) from None
         if _scipy_state == 'attached':
             return getattr(self, name)
         return getattr(self._to_scipy_view(), name)
@@ -1660,13 +1678,14 @@ for _dunder_name in _DEFERRED_DUNDERS:
 del _dunder_name
 
 
-def _attach_scipy_sparse():
+def _attach_scipy_sparse(purpose='this operation'):
     """
     Attach `scipy.sparse._compressed._cs_matrix`, `scipy.sparse.csr_array`,
     and `scipy.sparse.csc_array` into the class hierarchy in place so that
     both existing and future `brisc.sparse` instances become genuine SciPy
     sparse arrays (passing `isinstance(..., scipy.sparse.sparray)` and
-    `scipy.sparse.issparse(...)`).
+    `scipy.sparse.issparse(...)`). If SciPy isn't installed, raise an error
+    saying that `purpose` requires it.
     """
     global _scipy_state, _scipy_hook
     if _scipy_state is not None:
@@ -1676,8 +1695,9 @@ def _attach_scipy_sparse():
         if _scipy_hook in sys.meta_path:
             sys.meta_path.remove(_scipy_hook)
         _scipy_hook = None
-        from scipy import sparse
-        from scipy.sparse._compressed import _cs_matrix
+        with optional_dependencies(purpose, 'scipy'):
+            from scipy import sparse
+            from scipy.sparse._compressed import _cs_matrix
         try:
             cs_matrix.__bases__ = (_cs_matrix,)
             csr_array.__bases__ = (cs_matrix, sparse.csr_array)

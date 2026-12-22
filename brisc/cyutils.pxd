@@ -221,7 +221,7 @@ cdef inline double betacf(const double a,
 
 cdef extern from * nogil:
     """
-    #if defined(_MSC_VER) && defined(_M_X64)
+    #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
     #include <intrin.h>
     #endif
 
@@ -229,7 +229,7 @@ cdef extern from * nogil:
             unsigned long long x) noexcept {
     #if defined(__GNUC__) || defined(__clang__)
         return static_cast<unsigned>(__builtin_ctzll(x));
-    #elif defined(_MSC_VER) && defined(_M_X64)
+    #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
         unsigned long index;
         _BitScanForward64(&index, x);
         return static_cast<unsigned>(index);

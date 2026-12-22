@@ -402,7 +402,7 @@ def _build_api_links():
     return links
 
 # Built lazily on first use (see _get_api_links) to keep Sphinx startup fast —
-# importing single_cell pulls in h5py/numpy/polars/pyarrow/scipy and takes ~2min.
+# importing single_cell pulls in numpy/polars and takes ~2min.
 _api_links = None
 
 def _get_api_links():
@@ -735,8 +735,11 @@ def _semantic_highlight(app, exception=None):
         # `~brisc.pseudobulk.Pseudobulk` → `Pseudobulk`. This also lets the
         # type-alias collapses below match types autodoc rendered with the long
         # qualified names (e.g. the Pseudobulk.DE `group` union → PseudobulkColumn).
+        # Also strip the quotes from types that aren't importable without an
+        # optional dependency: `'sparse.csr_array'` → `csr_array`.
         text = re.sub(
-            r'(<em>)~?(?:\w+\.)+(\w+)(</em>)', r'\1\2\3', text)
+            r"(<em>)(?:'|&#39;)?~?(?:\w+\.)+(\w+)(?:'|&#39;)?(</em>)",
+            r'\1\2\3', text)
         # `Literal[False]` → `False` (any single-argument `Literal[...]`).
         text = re.sub(
             r'<em>Literal</em><em>\[</em><em>([^<]*)</em><em>\](\s*)</em>',

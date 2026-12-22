@@ -9,13 +9,11 @@ import sys
 import warnings
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from itertools import chain, islice
 from pathlib import Path
 from textwrap import fill
-from typing import Any, Callable, Literal, Mapping, NoReturn, Sequence, \
-    TYPE_CHECKING
-if TYPE_CHECKING:
-    from scipy import sparse
+from typing import Any, Callable, Literal, Mapping, NoReturn, Sequence
 from .pseudobulk import Pseudobulk
 from .sparse import csc_array, csr_array
 from .threadpoolctl import brisc_blas, threadpool_limits
@@ -26,11 +24,11 @@ from .utils import array_equal, bincount, cast_to_Enum, check_bounds, \
     check_unique_names, concatenate, filter_columns, generate_palette, \
     get_count_at_least_threshold, getnnz, getnnz_at_least_threshold, \
     ignore_sigint, import_cython, is_in, ix_symmetric, \
-    parallel_backproject_2d, parallel_copy, parallel_split_2d, \
-    parallel_subset_1d, parallel_subset_2d, plural, process_num_threads, \
-    sparse_equal, sparse_major_stack, sparse_minor_stack, subsample, \
-    to_tuple, to_tuple_checked, unsigned_view, INTEGER_DTYPES, \
-    NUMERIC_DTYPES, X_DTYPES
+    optional_dependencies, parallel_backproject_2d, parallel_copy, \
+    parallel_split_2d, parallel_subset_1d, parallel_subset_2d, plural, \
+    process_num_threads, sparse_equal, sparse_major_stack, \
+    sparse_minor_stack, subsample, to_tuple, to_tuple_checked, \
+    unsigned_view, INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
 from .validated_dict import Obsm, Obsp, Uns, Varm, Varp
 import_cython({
     'cyutils': ('cast', 'check_finite', 'numa_zeros', 'split_by_group'),
@@ -81,19 +79,22 @@ class SingleCell:
                  source: str | Path | 'AnnData' | None = None,
                  /,
                  *,
-                 X: sparse.csr_array | sparse.csc_array | sparse.csr_matrix |
-                    sparse.csc_matrix | Literal[False] | None = None,
+                 X: 'sparse.csr_array' | 'sparse.csc_array' |
+                    'sparse.csr_matrix' | 'sparse.csc_matrix' |
+                    Literal[False] | None = None,
                  obs: pl.DataFrame | None = None,
                  var: pl.DataFrame | None = None,
                  obsm: dict[str, np.ndarray | pl.DataFrame] |
                        Literal[False] | None = None,
                  varm: dict[str, np.ndarray | pl.DataFrame] |
                        Literal[False] | None = None,
-                 obsp: dict[str, sparse.csr_array | sparse.csc_array |
-                                 sparse.csr_matrix | sparse.csc_matrix] |
+                 obsp: dict[str, 'sparse.csr_array' | 'sparse.csc_array' |
+                                 'sparse.csr_matrix' |
+                                 'sparse.csc_matrix'] |
                        Literal[False] | None = None,
-                 varp: dict[str, sparse.csr_array | sparse.csc_array |
-                                 sparse.csr_matrix | sparse.csc_matrix] |
+                 varp: dict[str, 'sparse.csr_array' | 'sparse.csc_array' |
+                                 'sparse.csr_matrix' |
+                                 'sparse.csc_matrix'] |
                        Literal[False] | None = None,
                  uns: UnsDict | Literal[False] | None = None,
                  X_key: str | None = None,
@@ -293,7 +294,8 @@ class SingleCell:
             automatically converted to sparse matrices.
 
         Note:
-            Reading and writing `.rds` files requires the ryp Python-R bridge.
+            Reading and writing `.rds` files requires the ryp Python-R bridge
+            and scipy; reading and writing `.mtx` files requires scipy.
             To create a SingleCell dataset from an in-memory Seurat or
             SingleCellExperiment object in the ryp R workspace, use
             `from_seurat()` or `from_sce()`.
@@ -357,6 +359,11 @@ class SingleCell:
                     'memory first with source.to_memory() or pass the .h5ad '
                     'filename directly to SingleCell()')
                 raise ValueError(error_message)
+            if source.is_view:
+                error_message = (
+                    'this AnnData object is a view of another AnnData object, '
+                    'which is not supported; copy it first with source.copy()')
+                raise ValueError(error_message)
             for prop, prop_name in (
                     (obs, 'obs'), (var, 'var'), (obsm, 'obsm'),
                     (obsp, 'obsp'), (uns, 'uns'), (X_key, 'X_key'),
@@ -394,7 +401,7 @@ class SingleCell:
                         X = source._raw._X
                         using_raw = True
                     else:
-                        X = getattr(source, '_X', None)
+                        X = source.X
                 if isinstance(X, np.ndarray):
                     X_string = f"layers['UMIs']" if has_layers_UMIs else \
                         f'raw.X' if has_raw_X else 'X'
@@ -1232,7 +1239,8 @@ class SingleCell:
                             f'when loading a 10 .mtx or .mtx.gz file, '
                             f'{prop_name} must be None')
                         raise ValueError(error_message)
-                from scipy.io import _fast_matrix_market, mmread
+                with optional_dependencies('loading 10x .mtx files', 'scipy'):
+                    from scipy.io import _fast_matrix_market, mmread
 
                 # Load `obs` and `var`
                 obs_df = pl.read_csv(barcode_file, has_header=False,
@@ -1261,7 +1269,11 @@ class SingleCell:
                     original_num_threads = _fast_matrix_market.PARALLELISM
                     try:
                         _fast_matrix_market.PARALLELISM = num_threads
-                        self.X = csr_array(mmread(source).T.tocsr())
+                        # SciPy 1.18+ warns that `mmread()` will return a
+                        # `coo_array` by default
+                        with warnings.catch_warnings():
+                            warnings.simplefilter('ignore', DeprecationWarning)
+                            self.X = csr_array(mmread(source).T.tocsr())
                     finally:
                         _fast_matrix_market.PARALLELISM = original_num_threads
                 elif X is False:
@@ -1290,7 +1302,10 @@ class SingleCell:
                             f'when loading a .rds file, {prop_name} must '
                             f'be None')
                         raise ValueError(error_message)
-                from ryp import r, to_py, to_r
+                with optional_dependencies('loading .rds files', 'ryp',
+                                           'scipy'):
+                    import scipy.sparse  # needed by ryp's `to_py()`
+                    from ryp import r, to_py
                 r(f'.SingleCell.object = readRDS({source!r})')
                 try:
                     if X_key is None:
@@ -1420,8 +1435,8 @@ class SingleCell:
         return self._X
 
     @X.setter
-    def X(self, X: sparse.csr_array | sparse.csc_array | sparse.csr_matrix |
-                   sparse.csc_matrix) -> None:
+    def X(self, X: 'sparse.csr_array' | 'sparse.csc_array' |
+                   'sparse.csr_matrix' | 'sparse.csc_matrix') -> None:
         sparse = sys.modules.get('scipy.sparse')
         if isinstance(X, (csr_array, csc_array)):
             pass
@@ -1574,8 +1589,9 @@ class SingleCell:
 
     @obsp.setter
     def obsp(self,
-             obsp: dict[str, sparse.csr_array | sparse.csc_array |
-                             sparse.csr_matrix | sparse.csc_matrix]) -> None:
+             obsp: dict[str, 'sparse.csr_array' | 'sparse.csc_array' |
+                             'sparse.csr_matrix' | 'sparse.csc_matrix']) -> \
+            None:
         check_type(obsp, 'obsp', dict, 'a dictionary')
         self._obsp = Obsp(obsp, length=len(self._obs))
 
@@ -1591,8 +1607,9 @@ class SingleCell:
 
     @varp.setter
     def varp(self,
-             varp: dict[str, sparse.csr_array | sparse.csc_array |
-                             sparse.csr_matrix | sparse.csc_matrix]) -> None:
+             varp: dict[str, 'sparse.csr_array' | 'sparse.csc_array' |
+                             'sparse.csr_matrix' | 'sparse.csc_matrix']) -> \
+            None:
         check_type(varp, 'varp', dict, 'a dictionary')
         self._varp = Varp(varp, length=len(self._var))
 
@@ -1917,14 +1934,28 @@ class SingleCell:
             elif isinstance(array, pd.arrays.ArrowExtensionArray):
                 columns.append(pl.from_arrow(array._pa_array).alias(name))
             elif isinstance(array, masked_types):
-                columns.append(
-                    pl.from_arrow(array.__arrow_array__()).alias(name)
-                    if array._mask.any() else pl.Series(name, array._data))
+                series = pl.Series(name, array._data)
+                if array._mask.any():
+                    series = series.set(pl.Series(array._mask), None)
+                columns.append(series)
             elif isinstance(dtype, np.dtype) and \
                     dtype.kind in ('b', 'i', 'u', 'f') and dtype.isnative:
                 columns.append(pl.Series(name, array.to_numpy(copy=False)))
             else:
-                columns.append(pl.from_pandas(pd.Series(array, name=name)))
+                series = pd.Series(array, name=name)
+                try:
+                    columns.append(pl.from_pandas(series))
+                except ImportError:
+                    # polars needs pyarrow for strings, among other types
+                    warning_message = (
+                        'converting string columns from pandas to polars is '
+                        'slow without pyarrow; install pyarrow to speed it up')
+                    warnings.warn(warning_message,
+                                  pd.errors.PerformanceWarning)
+                    series = pl.Series(name, series.astype(object).where(
+                        series.notna(), None).to_list())
+                    columns.append(series.cast(pl.String)
+                                   if series.dtype == pl.Null else series)
         return pl.DataFrame(columns)
 
     @staticmethod
@@ -4284,7 +4315,8 @@ class SingleCell:
                             f'{ancillary_filename!r} already exists; set '
                             f'overwrite=True to overwrite')
                         raise FileExistsError(error_message)
-            from scipy.io import _fast_matrix_market, mmwrite
+            with optional_dependencies('saving to 10x .mtx files', 'scipy'):
+                from scipy.io import _fast_matrix_market, mmwrite
             mtx_counts = csr_array(
                 (np.array([], dtype=np.float64),
                  np.array([], dtype=np.int32),
@@ -4297,12 +4329,14 @@ class SingleCell:
                     self._var.select('id', 'name')
             else:
                 mtx_var = self._var.select(self._var.columns[0])
+            # SciPy < 1.16 doesn't recognize our classes as sparse arrays
+            mtx_counts = mtx_counts.T._to_scipy_view()
             # `mmwrite()` uses all available cores by default
             original_num_threads = _fast_matrix_market.PARALLELISM
             try:
                 _fast_matrix_market.PARALLELISM = num_threads
                 if is_mtx:
-                    mmwrite(filename_expanduser, mtx_counts.T)
+                    mmwrite(filename_expanduser, mtx_counts)
                     mtx_obs.write_csv(barcode_filename, include_header=False,
                                       separator='\t')
                     mtx_var.write_csv(feature_filename, include_header=False,
@@ -4310,7 +4344,7 @@ class SingleCell:
                 else:
                     import gzip
                     with gzip.open(filename_expanduser, 'wb') as f:
-                        mmwrite(f, mtx_counts.T)
+                        mmwrite(f, mtx_counts)
                     with gzip.open(barcode_filename, 'wb') as f:
                         mtx_obs.write_csv(f, include_header=False,
                                           separator='\t')
@@ -4328,7 +4362,9 @@ class SingleCell:
             finally:
                 _fast_matrix_market.PARALLELISM = original_num_threads
         else:
-            from ryp import r
+            with optional_dependencies('saving to .rds files', 'ryp', 'scipy'):
+                import scipy.sparse  # needed by ryp's `to_r()`
+                from ryp import r
             sc = self.set_num_threads(num_threads)
             if not preserve_strings:
                 # Convert string columns with duplicate values to Enum
@@ -4693,10 +4729,11 @@ class SingleCell:
     def _to_pandas(df: pl.DataFrame,
                    index: 'pd.Index | None' = None) -> 'pd.DataFrame':
         """
-        Convert a polars DataFrame to a pandas DataFrame, using
-        `ArrowStringArray` for string columns on pandas >= 2, direct code views
-        for null-free `Enum` columns, and plain NumPy arrays for null-free
-        numeric/Boolean columns.
+        Convert a polars DataFrame to a pandas DataFrame, using string arrays
+        for string columns (`ArrowStringArray` if pyarrow is installed) on
+        AnnData >= 0.12.7 and object arrays on older versions, Categoricals for
+        `Enum` and `Categorical` columns, masked arrays for integer/Boolean
+        columns with nulls, and plain NumPy arrays for other columns.
 
         Args:
             df: the polars DataFrame to convert
@@ -4707,39 +4744,51 @@ class SingleCell:
             The converted pandas DataFrame.
         """
         import pandas as pd
-        import pyarrow as pa
-        use_arrow_string = int(pd.__version__.split('.')[0]) >= 2
-        type_mapping = {
-            pa.int8(): pd.Int8Dtype(), pa.int16(): pd.Int16Dtype(),
-            pa.int32(): pd.Int32Dtype(), pa.int64(): pd.Int64Dtype(),
-            pa.uint8(): pd.UInt8Dtype(), pa.uint16(): pd.UInt16Dtype(),
-            pa.uint32(): pd.UInt32Dtype(), pa.uint64(): pd.UInt64Dtype(),
-            pa.bool_(): pd.BooleanDtype()}
+        from importlib.metadata import version
+        from packaging.version import Version
+        # AnnData < 0.12.7 can't save `ArrowStringArray`
+        use_string_array = Version(version('anndata')) >= Version('0.12.7')
         columns = {}
         for column in df.columns:
             series = df[column]
             dtype = series.dtype
-            if dtype == pl.Enum and series.null_count() == 0:
+            if dtype in (pl.Enum, pl.Categorical):
+                ordered = dtype == pl.Enum
+                if not ordered:
+                    # Order categories by first appearance
+                    dtype = pl.Enum(series.drop_nulls()
+                                    .unique(maintain_order=True)
+                                    .cast(pl.String))
+                    series = series.cast(dtype)
                 categories = dtype.categories.to_list()
-                physical = series.to_physical().to_numpy()
                 code_dtype = \
-                    np.int8 if len(categories) <= 128 else \
-                    np.int16 if len(categories) <= 32_768 else np.int32
-                codes = physical.view(code_dtype) \
-                    if physical.dtype.itemsize == \
-                    np.dtype(code_dtype).itemsize else \
-                    physical.astype(code_dtype)
+                    pl.Int8 if len(categories) <= 128 else \
+                    pl.Int16 if len(categories) <= 32_768 else pl.Int32
+                codes = series.to_physical().cast(code_dtype).fill_null(-1)
                 columns[column] = pd.Categorical.from_codes(
-                    codes, categories=categories, ordered=True)
-            elif dtype == pl.String and use_arrow_string:
-                columns[column] = pd.arrays.ArrowStringArray(
-                    series.to_arrow())
-            elif series.null_count() == 0 and \
-                    dtype not in (pl.String, pl.Enum, pl.Categorical):
-                columns[column] = series.to_numpy()
+                    codes.to_numpy(), categories=categories, ordered=ordered)
+            elif dtype == pl.String and use_string_array:
+                try:
+                    columns[column] = pd.arrays.ArrowStringArray(
+                        series.to_arrow())
+                except ImportError:
+                    warning_message = (
+                        'converting string columns from polars to pandas is '
+                        'slow without pyarrow; install pyarrow to speed it up')
+                    warnings.warn(warning_message,
+                                  pd.errors.PerformanceWarning)
+                    columns[column] = pd.array(series.to_numpy(),
+                                               dtype='string[python]')
+            elif series.null_count() and dtype == pl.Boolean:
+                columns[column] = pd.arrays.BooleanArray(
+                    series.fill_null(False).to_numpy(writable=True),
+                    series.is_null().to_numpy(writable=True))
+            elif series.null_count() and dtype.is_integer():
+                columns[column] = pd.arrays.IntegerArray(
+                    series.fill_null(0).to_numpy(writable=True),
+                    series.is_null().to_numpy(writable=True))
             else:
-                columns[column] = series.to_pandas(
-                    types_mapper=type_mapping.get)
+                columns[column] = series.to_numpy()
         if index is None:
             index = pd.Index(columns.pop(df.columns[0]), name=df.columns[0])
         if not columns:
@@ -4776,8 +4825,16 @@ class SingleCell:
             will also modify the original SingleCell dataset. If this behavior
             is undesirable, explicitly copy the dataset before converting with
             `sc.copy().to_scanpy()`.
+
+        Note:
+            String columns will have the pandas data type `string`, not
+            `object` (except on AnnData versions older than 0.12.7, which can't
+            save `string` columns). On pandas versions older than 3, AnnData
+            will only save `string` columns if you run
+            `anndata.settings.allow_write_nullable_strings = True` first.
         """
-        with ignore_sigint():
+        with ignore_sigint(), \
+                optional_dependencies('converting to Scanpy', 'anndata'):
             import anndata as ad
             from importlib.metadata import version
             from packaging.version import Version
@@ -4815,18 +4872,28 @@ class SingleCell:
             key: SingleCell._to_pandas(value, var.index)
                  if isinstance(value, pl.DataFrame) else value
             for key, value in self._varm.items()}
-        if self._X is None:
-            X = None
-        elif Version(version('anndata')) < Version('0.11.0'):
-            from scipy import sparse
-            X = sparse.csr_matrix(self._X) if isinstance(self._X, csr_array) \
-                else sparse.csc_matrix(self._X)
-        else:
-            X = self._X
-        with ad.settings.override(check_uniqueness=False):
+        old_anndata = Version(version('anndata')) < Version('0.11.0')
+
+        def to_scipy(array):
+            # Convert to SciPy's own sparse classes, without copying: AnnData
+            # can't save subclasses of them, since it looks up how to save each
+            # object based on its exact type
+            array = array._to_scipy_view()
+            if old_anndata:
+                from scipy import sparse
+                array = sparse.csr_matrix(array) if array.format == 'csr' \
+                    else sparse.csc_matrix(array)
+            return array
+
+        with nullcontext() if old_anndata else \
+                ad.settings.override(check_uniqueness=False):
             return ad.AnnData(
-                X=X, obs=obs, var=var, obsm=obsm, varm=varm,
-                obsp=dict(self._obsp), varp=dict(self._varp),
+                X=None if self._X is None else to_scipy(self._X),
+                obs=obs, var=var, obsm=obsm, varm=varm,
+                obsp={key: to_scipy(value)
+                      for key, value in self._obsp.items()},
+                varp={key: to_scipy(value)
+                      for key, value in self._varp.items()},
                 uns=Uns._copy_uns(self._uns))
 
     @staticmethod
@@ -5044,7 +5111,9 @@ class SingleCell:
         Returns:
             The corresponding SingleCell dataset.
         """
-        from ryp import to_py
+        with optional_dependencies('converting from Seurat', 'ryp', 'scipy'):
+            import scipy.sparse  # needed by ryp's `to_py()`
+            from ryp import to_py
         check_type(seurat_object_name, 'seurat_object_name', str, 'a string')
         check_R_variable_name(seurat_object_name, 'seurat_object_name')
         if assay is not None:
@@ -5073,7 +5142,7 @@ class SingleCell:
                           num_threads=num_threads)
 
     def _to_dgCMatrix_dtypes(self, X: csr_array | csc_array) -> \
-            csr_array | csc_array:
+            'sparse.csr_array' | 'sparse.csc_array':
         """
         Cast a sparse array to the dtypes of R's sparse matrix class
         (dgCMatrix): float64 data and int32 indices and indptr. Shares
@@ -5083,10 +5152,9 @@ class SingleCell:
             X: the sparse array
 
         Returns:
-            The cast sparse array.
+            The cast sparse array, as one of SciPy's own sparse arrays, since
+            ryp doesn't recognize our classes on SciPy < 1.16.
         """
-        # ryp only recognizes sparse arrays once SciPy has been imported
-        import scipy.sparse
         # Make a new sparse array to avoid mutating `X`'s `num_threads`
         X = type(X)(X)
         X._num_threads = self._num_threads
@@ -5097,7 +5165,7 @@ class SingleCell:
             cast(X.indices, indices, X._num_threads)
             cast(X.indptr, indptr, X._num_threads)
             X = type(X)((X.data, indices, indptr), shape=X.shape)
-        return X
+        return X._to_scipy_view()
 
     def _to_R_dtype(self,
                     value: np.ndarray,
@@ -5246,7 +5314,10 @@ class SingleCell:
                     f'2,147,483,647 (INT32_MAX), the maximum supported in R')
                 raise ValueError(error_message)
 
-        from ryp import r, to_r
+        with optional_dependencies('converting to Seurat', 'ryp', 'scipy'):
+            # ryp only recognizes sparse arrays once SciPy has been imported
+            import scipy.sparse
+            from ryp import r, to_r
         r('suppressPackageStartupMessages(library(Seurat))')
         check_type(seurat_object_name, 'seurat_object_name', str, 'a string')
         check_R_variable_name(seurat_object_name, 'seurat_object_name')
@@ -5584,7 +5655,10 @@ class SingleCell:
         Returns:
             The corresponding SingleCell dataset.
         """
-        from ryp import r, to_py
+        with optional_dependencies('converting from SingleCellExperiment',
+                                   'ryp', 'scipy'):
+            import scipy.sparse  # needed by ryp's `to_py()`
+            from ryp import r, to_py
         r('suppressPackageStartupMessages(library(SingleCellExperiment))')
         check_type(sce_object_name, 'sce_object_name', str, 'a string')
         check_R_variable_name(sce_object_name, 'sce_object_name')
@@ -5706,7 +5780,11 @@ class SingleCell:
                     f'2,147,483,647 (INT32_MAX), the maximum supported in R')
                 raise ValueError(error_message)
 
-        from ryp import r, to_r
+        with optional_dependencies('converting to SingleCellExperiment', 'ryp',
+                                   'scipy'):
+            # ryp only recognizes sparse arrays once SciPy has been imported
+            import scipy.sparse
+            from ryp import r, to_r
         r('suppressPackageStartupMessages(library(SingleCellExperiment))')
         check_type(sce_object_name, 'sce_object_name', str, 'a string')
         check_R_variable_name(sce_object_name, 'sce_object_name')
@@ -7585,12 +7663,12 @@ class SingleCell:
                           num_threads=self._num_threads)
 
     def with_obsp(self,
-                  obsp: dict[str, sparse.csr_array | sparse.csc_array |
-                                  sparse.csr_matrix |
-                                  sparse.csc_matrix] | None = None,
+                  obsp: dict[str, 'sparse.csr_array' | 'sparse.csc_array' |
+                                  'sparse.csr_matrix' |
+                                  'sparse.csc_matrix'] | None = None,
                   /,
-                  **more_obsp: sparse.csr_array | sparse.csc_array |
-                               sparse.csr_matrix | sparse.csc_matrix) -> \
+                  **more_obsp: 'sparse.csr_array' | 'sparse.csc_array' |
+                               'sparse.csr_matrix' | 'sparse.csc_matrix') -> \
             SingleCell:
         """
         Adds one or more keys to `obsp`, overwriting existing keys with the
@@ -7627,12 +7705,12 @@ class SingleCell:
                           uns=self._uns, num_threads=self._num_threads)
 
     def with_varp(self,
-                  varp: dict[str, sparse.csr_array | sparse.csc_array |
-                                  sparse.csr_matrix |
-                                  sparse.csc_matrix] | None = None,
+                  varp: dict[str, 'sparse.csr_array' | 'sparse.csc_array' |
+                                  'sparse.csr_matrix' |
+                                  'sparse.csc_matrix'] | None = None,
                   /,
-                  **more_varp: sparse.csr_array | sparse.csc_array |
-                               sparse.csr_matrix | sparse.csc_matrix) -> \
+                  **more_varp: 'sparse.csr_array' | 'sparse.csc_array' |
+                               'sparse.csr_matrix' | 'sparse.csc_matrix') -> \
             SingleCell:
         """
         Adds one or more keys to `varp`, overwriting existing keys with the
@@ -12507,7 +12585,7 @@ class SingleCell:
                          not affect the returned SingleCell dataset's
                          `num_threads`; this will always be the same as the
                          original dataset's `num_threads`. `num_threads` will
-                         be capped to 64 when running with Scipy linked against
+                         be capped to 64 when running with NumPy linked against
                          OpenBLAS (see warning below).
 
         Returns:
@@ -12526,12 +12604,12 @@ class SingleCell:
             array of the same shape as `obsm[neighbors_key]`.
 
         Warning:
-            If you installed Scipy via pip, it will be linked against OpenBLAS,
+            If you installed NumPy via pip, it will be linked against OpenBLAS,
             and `neighbors()` will be limited to 64 threads due to the
-            limitations of OpenBLAS. To use more than 64 threads, install Scipy
+            limitations of OpenBLAS. To use more than 64 threads, install NumPy
             linked against MKL BLAS. This is done automatically when installing
             brisc via conda, but you can also do it manually via
-            `conda install "libblas=*=*mkl" scipy`.
+            `conda install "libblas=*=*mkl" numpy`.
         """
         # Check that `neighbors_key` and `distances_key` are distinct strings
         check_type(neighbors_key, 'neighbors_key', str, 'a string')
@@ -13400,7 +13478,7 @@ class SingleCell:
                          not affect the returned SingleCell dataset's
                          `num_threads`; this will always be the same as the
                          original dataset's `num_threads`. `num_threads` will
-                         be capped to 64 when running with Scipy linked against
+                         be capped to 64 when running with NumPy linked against
                          OpenBLAS (see warning below).
 
         Returns:
@@ -13411,12 +13489,12 @@ class SingleCell:
             `obsm[Harmony_key]`.
 
         Warning:
-            If you installed Scipy via pip, it will be linked against OpenBLAS,
+            If you installed NumPy via pip, it will be linked against OpenBLAS,
             and `harmonize()` will be limited to 64 threads due to the
-            limitations of OpenBLAS. To use more than 64 threads, install Scipy
+            limitations of OpenBLAS. To use more than 64 threads, install NumPy
             linked against MKL BLAS. This is done automatically when installing
             brisc via conda, but you can also do it manually via
-            `conda install "libblas=*=*mkl" scipy`.
+            `conda install "libblas=*=*mkl" numpy`.
         """
         # If `others` was specified, check that all elements of `others` are
         # SingleCell datasets
@@ -13896,7 +13974,7 @@ class SingleCell:
                          not affect the returned SingleCell dataset's
                          `num_threads`; this will always be the same as the
                          original dataset's `num_threads`. `num_threads` will
-                         be capped to 64 when running with Scipy linked against
+                         be capped to 64 when running with NumPy linked against
                          OpenBLAS (see warning below).
 
         Returns:
@@ -13908,12 +13986,12 @@ class SingleCell:
             containing the second-most likely cell type and its confidence.
 
         Warning:
-            If you installed Scipy via pip, it will be linked against OpenBLAS,
+            If you installed NumPy via pip, it will be linked against OpenBLAS,
             and `label_transfer_from()` will be limited to 64 threads due to
             the limitations of OpenBLAS. To use more than 64 threads, install
-            Scipy linked against MKL BLAS. This is done automatically when
+            NumPy linked against MKL BLAS. This is done automatically when
             installing brisc via conda, but you can also do it manually via
-            `conda install "libblas=*=*mkl" scipy`.
+            `conda install "libblas=*=*mkl" numpy`.
         """
         # Check that `other` is a SingleCell dataset
         check_type(other, 'other', SingleCell, 'a SingleCell dataset')

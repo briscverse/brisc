@@ -3,10 +3,7 @@ import numpy as np
 import polars as pl
 import sys
 from collections.abc import Iterable
-from typing import Any, TYPE_CHECKING
-if TYPE_CHECKING:
-    from scipy import sparse
-    from typing import Self  # only available in Python 3.11+
+from typing import Any, Self
 from .sparse import csr_array, csc_array
 from .utils import array_equal, check_type, sparse_equal, INTEGER_DTYPES, \
     X_DTYPES
@@ -224,8 +221,8 @@ class Varm(LengthValidatedDict):
 class Obsp(LengthValidatedDict):
     def _validate(self,
                   key: str,
-                  value: sparse.csr_array | sparse.csc_array |
-                         sparse.csr_matrix | sparse.csc_matrix) -> \
+                  value: 'sparse.csr_array' | 'sparse.csc_array' |
+                         'sparse.csr_matrix' | 'sparse.csc_matrix') -> \
             csr_array | csc_array:
         if not isinstance(key, str):
             error_message = (
@@ -259,8 +256,8 @@ class Obsp(LengthValidatedDict):
 class Varp(LengthValidatedDict):
     def _validate(self,
                   key: str,
-                  value: sparse.csr_array | sparse.csc_array |
-                         sparse.csr_matrix | sparse.csc_matrix) -> \
+                  value: 'sparse.csr_array' | 'sparse.csc_array' |
+                         'sparse.csr_matrix' | 'sparse.csc_matrix') -> \
             csr_array | csc_array:
         if not isinstance(key, str):
             error_message = (

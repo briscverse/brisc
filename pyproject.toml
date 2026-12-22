@@ -13,17 +13,9 @@ authors = [
     {name = "Michael Wainberg", email = "m.wainberg@utoronto.ca"}
 ]
 dependencies = [
-    "anndata",
     "matplotlib>=3.6.0",
-    "numpy>=1.17.0",
-    "pandas",
+    "numpy>=1.26.1",
     "polars>=1.43.0",
-    "pyarrow>=0.17.0",
-    "ryp",
-    # SciPy >= 1.16.0 defines `_spbase` via `SparseABC(abc.ABC)`, which matches
-    # the object layout needed for deferred `__bases__` subclassing in
-    # `brisc/sparse.py` (older SciPy falls back to zero-copy delegation)
-    "scipy>=1.16.0",
 ]
 
 [project.optional-dependencies]
@@ -84,7 +76,7 @@ for subdir, dest in [("osx-arm64", "openmp"), ("osx-64", "openmp_x86_64")]:
 """
 
 [tool.cibuildwheel.windows]
-archs = ["AMD64"]
+archs = ["auto64"]  # AMD64 or ARM64, whichever the machine is
 # Prepend System32 to PATH so delvewheel picks up MSVC's own DLLs instead of
 # third-party versions with the same name
 repair-wheel-command = "delvewheel repair --add-path C:\\Windows\\System32 -w {dest_dir} {wheel}"
