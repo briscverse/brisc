@@ -11,18 +11,19 @@ from textwrap import fill
 from typing import Any, Callable, ItemsView, KeysView, Literal, Mapping, \
     NoReturn, Sequence, ValuesView
 from .de import DE, _check_cell_types_for_save
+from .formula import create_design_matrix, get_variables, parse_contrast, \
+    parse_formula, CONTRASTS, DesignMatrix
 from .threadpoolctl import threadpool_limits
 from .type_aliases import Indexer, Scalar, SingleCellColumn, PseudobulkColumn
-from .utils import array_equal, bonferroni, cast_to_Enum, check_bounds, \
-    check_dtype, check_seed, check_type, check_types, check_unique_names, \
-    concatenate, fdr, import_cython, is_in, max_threads, parallel_copy, \
-    parallel_subset_2d, plural, process_num_threads, subsample, to_tuple, \
-    to_tuple_checked, unsigned_view, FLOAT_DTYPES, INTEGER_DTYPES, \
-    NUMERIC_DTYPES, X_DTYPES
+from .utils import array_equal, cast_to_Enum, check_bounds, check_dtype, \
+    check_seed, check_type, check_types, check_unique_names, concatenate, \
+    import_cython, is_in, max_threads, parallel_copy, parallel_subset_2d, \
+    plural, process_num_threads, subsample, to_tuple, to_tuple_checked, \
+    unsigned_view, FLOAT_DTYPES, INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
 from .validated_dict import Obs, Var, X_
 import_cython({'cyutils': ('has_all_zero_columns', 'stdtrit'),
-               'norm_factors': 'calc_norm_factors',
-               'rblas': 'patch_r_dnrm2'})
+               'limma_voom': ('limma_voom', 'qr', 'regress_out'),
+               'norm_factors': 'calc_norm_factors'})
 
 
 class Pseudobulk:
@@ -4691,45 +4692,6 @@ class Pseudobulk:
                           num_threads=self._num_threads)
 
     @staticmethod
-    def _get_unique_variables(formulas: str | Iterable[str]) -> list[str]:
-        """
-        Get a list of the unique variables referenced in one or more R
-        formulas. Include backtick-quoted variable names that contain spaces
-        or other characters that would otherwise be invalid in R variables.
-        Do not include R functions (e.g. `exp(x1)` adds `'x1'` to the list, but
-        not `exp`) or numbers.
-
-        Args:
-            formulas: one or more R formulas, represented as Python strings
-
-        Returns:
-            A list of the unique variables in `formula`, in order of first
-            appearance.
-        """
-        if isinstance(formulas, str):
-            formulas = [formulas]
-        else:
-            formulas = list(formulas)
-        if not formulas:
-            return []
-        from ryp import r, to_py, to_r
-        formulas_with_tilde = [
-            formula if formula.lstrip().startswith('~') else f'~ {formula}'
-            for formula in formulas]
-        try:
-            to_r(pl.Series(formulas_with_tilde), '.Pseudobulk.formulas')
-            r('.Pseudobulk.vars = unique(unlist(lapply(.Pseudobulk.formulas, '
-              'function(f) all.vars(as.formula(f)))))')
-            r('if (is.null(.Pseudobulk.vars)) '
-              '.Pseudobulk.vars = character(0)')
-            unique_variables = to_py('.Pseudobulk.vars',
-                                     squeeze=False).to_list()
-        finally:
-            r('rm(list = Filter(exists, '
-              'c(".Pseudobulk.formulas", ".Pseudobulk.vars")))')
-        return unique_variables
-
-    @staticmethod
     def _process_formula_variables(formula: str,
                                    cell_type: str,
                                    obs: pl.DataFrame) -> list[str]:
@@ -4748,7 +4710,7 @@ class Pseudobulk:
             appearance.
         """
         unique_formula_variables = \
-            Pseudobulk._get_unique_variables(formula)
+            get_variables(parse_formula(formula), obs.columns)
         valid_dtypes = \
             NUMERIC_DTYPES + (pl.String, pl.Enum, pl.Categorical, pl.Boolean)
         for variable in unique_formula_variables:
@@ -4772,49 +4734,41 @@ class Pseudobulk:
     def _create_design_matrix(formula: str,
                               cell_type: str,
                               obs: pl.DataFrame,
-                              obs_names: pl.Series,
                               obs_columns: list[str],
                               categorical_columns: str | tuple[str] | None,
                               ordinal_columns: str | tuple[str] | None,
-                              prefix: str,
-                              strict: bool) -> bool:
+                              unordered_contrasts: str,
+                              ordered_contrasts: str,
+                              strict: bool) -> tuple[
+                                  DesignMatrix,
+                                  np.ndarray[np.dtype[np.float64]],
+                                  np.ndarray[np.dtype[np.float64]]] | None:
         """
         Create a design matrix from a formula. Used by `de()` and
         `regress_out()`.
-
-        Adds variables called `f'{prefix}.formula'`, `f'{prefix}.obs'`, and
-        `f'{prefix}.design.matrix'` to the ryp R workspace, which need to be
-        deleted by the calling function.
 
         Args:
             formula: the formula to construct the design matrix from
             cell_type: the cell type the formula is for
             obs: the `obs` for this cell type
-            obs_names: the `obs_names` for this cell type
-            obs_columns: the columns of `obs` that need to be converted to R
+            obs_columns: the columns of `obs` referenced in `formula`
             categorical_columns: one or more names of integer columns of `obs`
                                  to treat as categorical (i.e. convert to
                                  unordered factors)
             ordinal_columns: one or more names of integer, String, Categorical,
                              or Enum columns of `obs` to treat as ordinal (i.e.
                              convert to ordered factors)
-            prefix: a prefix to use for the three variables to be added to the
-                    ryp R workspace
-            strict: whether to raise an error if the design matrix is
-                    rank-deficient
+            unordered_contrasts: how to encode unordered factors
+            ordered_contrasts: how to encode ordered factors
+            strict: whether to raise an error if the design matrix does not
+                    have more rows than columns or is rank-deficient
 
         Returns:
-            Whether the design matrix has more rows than columns. When
-            `strict=True`, an error will be raised instead of returning
-            `False`.
+            A tuple of the design matrix and the `Q` and `R` matrices from its
+            QR decomposition, all column-major. Or, `None` if `strict=False`
+            and the design matrix does not have more rows than columns or is
+            rank-deficient.
         """
-        from ryp import r, to_py, to_r, \
-            _bytestring_to_character_vector, _rlib, _RMemory
-
-        # Convert the formula to R
-        to_r(formula, f'{prefix}.formula')
-        r(f'{prefix}.formula = as.formula({prefix}.formula)')
-
         # Check that all columns in `categorical_columns` are integer columns
         # of `obs` and are referenced in `formula`
         if categorical_columns is None:
@@ -4881,6 +4835,7 @@ class Pseudobulk:
                 raise ValueError(error_message)
 
         # Subset `obs` to just the columns we need
+        num_samples = len(obs)
         obs = obs.select(*obs_columns)
 
         # Check that these columns do not contain any `null` values
@@ -4907,11 +4862,10 @@ class Pseudobulk:
              column in categorical_columns)]
         ordered_columns = list(ordinal_columns)
 
-        # Convert all factor columns to Enum, so that `to_r()` converts them to
-        # ordered factors; we strip the `'ordered'` class from the unordered
-        # ones below. Columns that are already Enum are left untouched, to
-        # preserve their existing level order (which matters for ordinal Enum
-        # columns); other columns get sorted unique values as their levels.
+        # Convert all factor columns to Enum. Columns that are already Enum are
+        # left untouched, to preserve their existing level order (which matters
+        # for ordinal Enum columns); other columns get sorted unique values as
+        # their levels.
         #
         # Integer columns in `categorical_columns` or `ordinal_columns` are
         # also cast to Enum, with the categories being the integers cast to
@@ -4945,58 +4899,18 @@ class Pseudobulk:
                     expressions.append(pl.col(column).cast(enum))
             obs = obs.with_columns(expressions)
 
-        # Cast 64-bit integer columns (and UInt32 columns with values >
-        # 2,147,483,647) to Float64, since `to_r()` maps 64-bit integers to R's
-        # integer64 class (which `model.matrix()` does not recognize) and wraps
-        # UInt32 values > 2,147,483,647 to signed 32-bit integers. This does
-        # not affect integer columns in `categorical_columns` or
-        # `ordinal_columns`, which have already become Enums by this point.
-        columns_to_float = [
-            column for column in obs.columns
-            if obs[column].dtype in (pl.Int64, pl.UInt64) or
-            (obs[column].dtype == pl.UInt32 and
-             len(obs) > 0 and obs[column].max() > 2_147_483_647)]
-        if columns_to_float:
-            obs = obs.cast({column: pl.Float64 for column in columns_to_float})
-
-        # Convert the selected columns of `obs` to R
-        obs_name = f'{prefix}.obs'
-        to_r(obs, obs_name, rownames=obs_names)
-
-        # Convert the unordered-factor columns from ordered to unordered
-        # factors by removing the `'ordered'` class and leaving only the
-        # `'factor'` class. This has to be done through the R C API to be
-        # in-place.
-        if unordered_columns:
-            R_obs = _rlib.Rf_findVar(_rlib.Rf_install(obs_name.encode()),
-                                     _rlib.R_GlobalEnv)
-            with _RMemory(_rlib) as rmemory:
-                new_class = \
-                    _bytestring_to_character_vector(b'factor', rmemory)
-                for column in unordered_columns:
-                    column_index = obs.columns.index(column)
-                    R_column = _rlib.VECTOR_ELT(R_obs, column_index)
-                    _rlib.Rf_setAttrib(R_column, _rlib.R_ClassSymbol,
-                                       new_class)
-
         # Create the design matrix
-        r(f'{prefix}.design.matrix = model.matrix('
-          f'{prefix}.formula, {prefix}.obs)')
-
-        # Remove all-zero columns; these can arise from Enum columns with empty
-        # categories, or combinations of variables in an interaction term with
-        # zero frequency. Keep the `assign` attribute, which we will need
-        # later.
-        r(f'''{prefix}.design.matrix <- (function(X) {{
-              keep <- colSums(X != 0) > 0
-              X2 <- X[, keep, drop = FALSE]
-              attr(X2, "assign") <- attr(X, "assign")[keep]
-              X2
-            }})({prefix}.design.matrix)''')
+        try:
+            design_matrix = create_design_matrix(
+                parse_formula(formula), obs, num_samples, ordered_columns,
+                unordered_contrasts, ordered_contrasts)
+        except (TypeError, ValueError) as e:
+            error_message = \
+                f'invalid formula {formula!r} for cell type {cell_type!r}: {e}'
+            raise type(e)(error_message) from e
 
         # Check that the design matrix has more rows than columns
-        height = to_py(f'nrow({prefix}.design.matrix)')
-        width = to_py(f'ncol({prefix}.design.matrix)')
+        width, height = design_matrix.values.shape
         if width >= height:
             if strict:
                 error_message = (
@@ -5008,7 +4922,7 @@ class Pseudobulk:
                     f'cell type with e.g. excluded_cell_types={cell_type!r}.')
                 raise ValueError(error_message)
             else:
-                return False
+                return None
 
         # Check that the design matrix is non-empty (which can happen e.g. if
         # the user specifies `formula='~0'`)
@@ -5016,111 +4930,22 @@ class Pseudobulk:
             error_message = 'the design matrix is empty'
             raise ValueError(error_message)
 
-        return True
-
-    @staticmethod
-    def _regress_out(X: np.ndarray[np.dtype[np.integer | np.floating]],
-                     obs: pl.DataFrame,
-                     cell_type: str,
-                     cell_type_index: int,
-                     formula: str,
-                     categorical_columns: str | tuple[str] | None,
-                     ordinal_columns: str | tuple[str] | None,
-                     error_if_int: bool,
-                     verbose: bool) -> np.ndarray[np.dtype[np.integer |
-                                                           np.floating]]:
-        """
-        Regress out covariates from `obs` for a single cell type. Used by
-        `regress_out()`.
-
-        Args:
-            X: the `X` for this cell type
-            obs: the `obs` for this cell type
-            cell_type: the cell type covariates will be regressed out for
-            cell_type_index: the integer index of the cell type in `cell_types`
-            formula: a string representation of an R formula specifying the
-                     design matrix to regress out in terms of columns of `obs`,
-                     e.g. `'~ disease_status + age + sex'`. Will be converted
-                     into an R formula object with R's
-                     [`as.formula()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/formula.html)
-                     function and then expanded into a design matrix with R's
-                     [`model.matrix()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/model.matrix.html)
-                     function. Must begin with a tilde (`~`). May also be a
-                     dictionary mapping cell-type names to formulas; each cell
-                     type in this Pseudobulk dataset must be present.
-            categorical_columns: one or more names of integer columns of `obs`
-                                 to treat as categorical (i.e. convert to
-                                 unordered factors)
-            ordinal_columns: one or more names of integer, String, Categorical,
-                             or Enum columns of `obs` to treat as ordinal (i.e.
-                             convert to ordered factors)
-            error_if_int: if `True`, raise an error if `self.X.dtype` is
-                          integer (indicating the user may not have run
-                          `log_cpm()` yet)
-            verbose: whether to print out details of the regressing-out process
-
-        Returns:
-            `X` with covariates regressed out.
-        """
-        # Import ryp
-        from ryp import r, to_py
-
-        # If `error_if_int=True`, raise an error if `X` has an integer dtype
-        if error_if_int and np.issubdtype(X.dtype, np.integer):
-            error_message = (
-                f'X[{cell_type!r}] has data type {str(X.dtype)!r}, an integer '
-                f'data type; did you forget to run log_cpm() before '
-                f'regress_out()?')
-            raise ValueError(error_message)
-
-        # Check that all variables referenced by `formula` are Categorical,
-        # Enum, Boolean, integer, or floating-point columns of `obs`. Make a
-        # set of these variables.
-        if verbose:
-            print(f'[{cell_type}] Validating formula...')
-        obs_columns = \
-            Pseudobulk._process_formula_variables(formula, cell_type, obs)
-
-        # Make a unique prefix for all R variables for this cell type, to
-        # avoid name conflicts with other cell types when multithreading
-        # and with other R objects the user might have defined in the ryp R
-        # workspace
-        prefix = f'.Pseudobulk.{cell_type_index}'
-
-        # Create the design matrix
-        try:
-            if verbose:
-                print(f'[{cell_type}] Creating design matrix...')
-            obs_names = obs[:, 0]
-            if obs_names.dtype in INTEGER_DTYPES:
-                obs_names = obs_names.cast(pl.String)
-            Pseudobulk._create_design_matrix(formula, cell_type, obs,
-                                             obs_names, obs_columns,
-                                             categorical_columns,
-                                             ordinal_columns, prefix,
-                                             strict=True)
-            design_matrix = to_py(f'{prefix}.design.matrix', format='numpy')
-        finally:
-            r(f'rm(list = Filter(exists, c("{prefix}.obs", '
-              f'"{prefix}.formula", "{prefix}.design.matrix")))')
-
-        # Regress out the design matrix; silence warnings with `rcond=None`
-        if verbose:
-            print(f'[{cell_type}] Regressing out...')
-        beta, _, rank, _ = np.linalg.lstsq(design_matrix, X, rcond=None)
-
         # Check that the design matrix is full-rank
-        if rank < design_matrix.shape[1]:
-            error_message = (
-                f'the design matrix is rank-deficient for cell type '
-                f'{cell_type!r} (rank {rank} with {design_matrix.shape[1]} '
-                f'columns); some of your covariates are linear '
-                f'combinations of other covariates')
-            raise ValueError(error_message)
+        Q = np.empty((width, height))
+        R = np.empty((width, width))
+        rank = qr(design_matrix.values, Q, R)
+        if rank < width:
+            if strict:
+                error_message = (
+                    f'the design matrix is rank-deficient for cell type '
+                    f'{cell_type!r} (rank {rank:,} with {width:,} columns); '
+                    f'some of your covariates are linear combinations of '
+                    f'other covariates')
+                raise ValueError(error_message)
+            else:
+                return None
 
-        # Calculate the residuals
-        residuals = X - design_matrix @ beta
-        return residuals
+        return design_matrix, Q, R
 
     def regress_out(self,
                     formula: str | dict[str, str],
@@ -5132,10 +4957,13 @@ class Pseudobulk:
                     ordinal_columns: str | Iterable[str] | None |
                                      dict[str, str | Iterable[str] |
                                      None] = None,
+                    unordered_contrasts: str = 'contr.treatment',
+                    ordered_contrasts: str = 'contr.poly',
                     cell_types: str | Iterable[str] | None = None,
                     excluded_cell_types: str | Iterable[str] | None = None,
                     error_if_int: bool = True,
-                    verbose: bool = False) -> Pseudobulk:
+                    verbose: bool = False,
+                    num_threads: int | np.integer | None = None) -> Pseudobulk:
         """
         Regress out covariates from `obs`. Must be run after `log_cpm()`.
 
@@ -5145,9 +4973,9 @@ class Pseudobulk:
         `'library_size'` is a column of `obs` that can be added by running
         `library_size()` before this function.*
 
-        The design matrix is constructed via the
+        The design matrix is constructed in the same way as R's
         [`model.matrix()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/model.matrix.html)
-        R function. String, Categorical, and Enum columns of `obs` referenced
+        function. String, Categorical, and Enum columns of `obs` referenced
         in `formula` are converted to unordered factors, which by default are
         one-hot encoded into `N - 1` columns of the design matrix, where `N` is
         the number of unique values (`contr.treatment` in R). Use the
@@ -5156,30 +4984,42 @@ class Pseudobulk:
         argument to treat specific integer columns as unordered factors (i.e.
         categorical variables).
 
-        The way that ordered and unordered factors are encoded can also be
-        changed globally. For example, to use Helmert contrasts for ordered
-        factors:
+        The way that unordered and ordered factors are encoded can also be
+        changed with the `unordered_contrasts` and `ordered_contrasts`
+        arguments. To change the encoding of just one variable, use `C()`, e.g.
+        `'~ C(disease_status, contr.sum) + age'`, as in R.
 
-        ```
-        from ryp import r
-        r('options(contrasts=c(unordered="contr.treatment", '
-          '                    ordered="contr.helmert"))')
-        ```
+        Formulas are evaluated without R, so they can only use the following
+        subset of R's syntax and functions:
 
-        To view the current value of the `contrasts` option, use:
+        - Formula operators: `+`, `-`, `*`, `/`, `:`, `^`, `%in%`, `0`, and `1`
+        - Arithmetic, comparison and logical operators: `+`, `-`, `*`, `/`,
+          `^`, `%%`, `%/%`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `%in%`, `&`, `|`,
+          `!`, and `xor()`. Like in R, arithmetic must be inside a function
+          call such as `I()`, e.g. `'~ I(age / 10)'`.
+        - Math: `abs()`, `ceiling()`, `exp()`, `expm1()`, `floor()`, `log()`,
+          `log10()`, `log1p()`, `log2()`, `round()`, `sign()`, `signif()`,
+          `sqrt()`, `trunc()`, and trigonometric and hyperbolic functions
+        - Summaries: `length()`, `max()`, `mean()`, `median()`, `min()`,
+          `pmax()`, `pmin()`, `quantile()`, `rank()`, `sd()`, `sum()`, and
+          `var()`
+        - Transformations: `bs()`, `cut()`, `ifelse()`, `ns()`, `poly()`, and
+          `scale()`
+        - Factors: `as.factor()`, `as.ordered()`, `C()`, `factor()`,
+          `interaction()`, `ordered()`, `relevel()`, `contr.helmert()`,
+          `contr.poly()`, `contr.SAS()`, `contr.sum()`, and `contr.treatment()`
+        - Other: `as.character()`, `as.integer()`, `as.logical()`,
+          `as.numeric()`, `c()`, `cbind()`, `I()`, `identity()`, `paste()`,
+          `paste0()`, `rep()`, `rev()`, and `seq()`
 
-        ```r
-        from ryp import r
-        r('getOption("contrasts")')
-        ```
+        For anything else, add a column to `obs` with `with_columns_obs()` and
+        reference it in the formula.
 
         Args:
             formula: a string representation of an R formula specifying the
                      design matrix to regress out in terms of columns of `obs`,
-                     e.g. `'~ disease_status + age + sex'`. Will be converted
-                     into an R formula object with R's
-                     [`as.formula()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/formula.html)
-                     function and then expanded into a design matrix with R's
+                     e.g. `'~ disease_status + age + sex'`. Will be expanded
+                     into a design matrix in the same way as R's
                      [`model.matrix()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/model.matrix.html)
                      function. Must begin with a tilde (`~`). May also be a
                      dictionary mapping cell-type names to formulas; each cell
@@ -5199,6 +5039,18 @@ class Pseudobulk:
                              degree (linear, quadratic, cubic, etc.) calculated
                              from these equally spaced levels (`contr.poly` in
                              R).
+            unordered_contrasts: how to encode unordered factors in the design
+                                 matrix; must be `'contr.treatment'` (compare
+                                 each level to the first), `'contr.SAS'`
+                                 (compare each level to the last),
+                                 `'contr.sum'` (compare each level to the mean
+                                 of all levels), `'contr.helmert'` (compare
+                                 each level to the mean of the previous
+                                 levels), or `'contr.poly'` (polynomial terms
+                                 of increasing degree)
+            ordered_contrasts: how to encode ordered factors in the design
+                               matrix; has the same options as
+                               `unordered_contrasts`
             cell_types: one or more cell types to regress the covariates out
                         of; if `None`, regress covariates out of all cell
                         types. Mutually exclusive with `excluded_cell_types`.
@@ -5209,12 +5061,19 @@ class Pseudobulk:
                           integer (indicating the user may not have run
                           `log_cpm()` yet)
             verbose: whether to print out details of the regressing-out process
+            num_threads: the number of threads to use when regressing out. Set
+                         `num_threads=-1` to use all available cores, as
+                         determined by
+                         [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
+                         By default (`num_threads=None`), use
+                         `self.num_threads` cores. Does not affect the
+                         returned Pseudobulk dataset's `num_threads`; this will
+                         always be the same as the original dataset's
+                         `num_threads`.
 
         Returns:
             A new Pseudobulk dataset with covariates regressed out.
         """
-        from ryp import r
-
         # Get the list of cell types to regress out covariates for
         cell_types, cell_type_description = \
             self._process_cell_types(cell_types, excluded_cell_types,
@@ -5239,10 +5098,9 @@ class Pseudobulk:
                         f'formula[{key!r}] must start with a tilde (~)'
                     raise ValueError(error_message)
                 try:
-                    r(f'invisible(as.formula({value!r}))')
-                except RuntimeError as e:
-                    error_message = \
-                        f'formula[{key!r}] is not a valid R formula'
+                    parse_formula(value)
+                except ValueError as e:
+                    error_message = f'formula[{key!r}] is invalid: {e}'
                     raise ValueError(error_message) from e
             if tuple(formula) != cell_types:
                 error_message = (
@@ -5256,9 +5114,9 @@ class Pseudobulk:
                 error_message = 'formula must start with a tilde (~)'
                 raise ValueError(error_message)
             try:
-                r(f'invisible(as.formula({formula!r}))')
-            except RuntimeError as e:
-                error_message = 'formula is not a valid R formula'
+                parse_formula(formula)
+            except ValueError as e:
+                error_message = f'formula is invalid: {e}'
                 raise ValueError(error_message) from e
 
         # Check that `categorical_columns` is one or more strings or `None`, or
@@ -5321,26 +5179,70 @@ class Pseudobulk:
                 ordinal_columns = to_tuple_checked(
                     ordinal_columns, 'ordinal_columns', str, 'strings')
 
+        # Check that `unordered_contrasts` and `ordered_contrasts` are valid
+        for contrasts_, name in (
+                (unordered_contrasts, 'unordered_contrasts'),
+                (ordered_contrasts, 'ordered_contrasts')):
+            check_type(contrasts_, name, str, 'a string')
+            if contrasts_ not in CONTRASTS:
+                error_message = (
+                    f'{name} is {contrasts_!r}, but must be one of '
+                    f'{", ".join(map(repr, CONTRASTS))}')
+                raise ValueError(error_message)
+
         # Check that `error_if_int` and `verbose` are Boolean
         check_type(error_if_int, 'error_if_int', bool, 'Boolean')
         check_type(verbose, 'verbose', bool, 'Boolean')
 
+        # Check that `num_threads` is a positive integer, -1 or `None`; if
+        # `None`, set to `self.num_threads`, and if -1, set to `os.cpu_count()`
+        num_threads = process_num_threads(num_threads,
+                                          default=self._num_threads)
+
         # Compute residuals for each cell type
+        residuals = {}
         with threadpool_limits(1):
-            residuals = {
-                cell_type: Pseudobulk._regress_out(
-                    X=self._X[cell_type], obs=self._obs[cell_type],
-                    cell_type=cell_type, cell_type_index=cell_type_index,
-                    formula=formulas[cell_type] if formula_is_dict else
-                            formula,
-                    categorical_columns=all_categorical_columns[cell_type]
-                                        if categorical_columns_is_dict else
-                                        categorical_columns,
-                    ordinal_columns=all_ordinal_columns[cell_type]
-                                    if ordinal_columns_is_dict else
-                                    ordinal_columns,
-                    error_if_int=error_if_int, verbose=verbose)
-                    for cell_type_index, cell_type in enumerate(cell_types)}
+            for cell_type in cell_types:
+                X = self._X[cell_type]
+                obs = self._obs[cell_type]
+                cell_type_formula = \
+                    formulas[cell_type] if formula_is_dict else formula
+
+                # If `error_if_int=True`, raise an error if `X` has an integer
+                # dtype
+                if error_if_int and np.issubdtype(X.dtype, np.integer):
+                    error_message = (
+                        f'X[{cell_type!r}] has data type {str(X.dtype)!r}, an '
+                        f'integer data type; did you forget to run log_cpm() '
+                        f'before regress_out()?')
+                    raise ValueError(error_message)
+
+                # Check that all variables referenced by the formula are
+                # Categorical, Enum, Boolean, integer, or floating-point
+                # columns of `obs`. Make a set of these variables.
+                if verbose:
+                    print(f'[{cell_type}] Validating formula...')
+                obs_columns = Pseudobulk._process_formula_variables(
+                    cell_type_formula, cell_type, obs)
+
+                # Create the design matrix
+                if verbose:
+                    print(f'[{cell_type}] Creating design matrix...')
+                _, Q, _ = Pseudobulk._create_design_matrix(
+                    cell_type_formula, cell_type, obs, obs_columns,
+                    all_categorical_columns[cell_type]
+                    if categorical_columns_is_dict else categorical_columns,
+                    all_ordinal_columns[cell_type]
+                    if ordinal_columns_is_dict else ordinal_columns,
+                    unordered_contrasts, ordered_contrasts, strict=True)
+
+                # Regress out the design matrix
+                if verbose:
+                    print(f'[{cell_type}] Regressing out...')
+                if X.dtype != np.float32:
+                    X = X.astype(np.float64, copy=False)
+                residuals[cell_type] = np.empty(X.shape)
+                regress_out(X, Q, residuals[cell_type], num_threads)
 
         # Return a new Pseudobulk dataset with the residuals
         return Pseudobulk(
@@ -5348,199 +5250,11 @@ class Pseudobulk:
                for cell_type in self._X},
             obs=self._obs, var=self._var, num_threads=self._num_threads)
 
-    # A slightly reformatted version of the voomByGroup source code from
-    # github.com/YOU-k/voomByGroup/blob/main/voomByGroup.R, which is available
-    # under the MIT license. Copyright (c) 2023 Yue You. Also added
-    # `drop=FALSE` to the `countsi` subsetting to avoid an error with length-1
-    # groups.
-    _voomByGroup_source_code = r'''
-    voomByGroup <- function (counts, group = NULL, design = NULL,
-                             lib.size = NULL, dynamic = NULL,
-                             normalize.method = "none", span = 0.5,
-                             save.plot = FALSE, print = TRUE, plot = c("none",
-                             "all", "separate", "combine"),
-                             col.lines = NULL, pos.legend = c("inside",
-                             "outside", "none"), fix.y.axis = FALSE, ...) {
-      out <- list()
-      if (is(counts, "DGEList")) {
-        out$genes <- counts$genes
-        out$targets <- counts$samples
-        if(is.null(group))
-          group <- counts$samples$group
-        if (is.null(lib.size))
-          lib.size <- with(counts$samples, lib.size * norm.factors)
-        counts <- counts$counts
-      }
-      else {
-        isExpressionSet <-
-          suppressPackageStartupMessages(is(counts, "ExpressionSet"))
-        if (isExpressionSet) {
-          if (length(Biobase::fData(counts)))
-            out$genes <- Biobase::fData(counts)
-          if (length(Biobase::pData(counts)))
-            out$targets <- Biobase::pData(counts)
-          counts <- Biobase::exprs(counts)
-        }
-        else {
-          counts <- as.matrix(counts)
-        }
-      }
-      if (nrow(counts) < 2L)
-        stop("Need at least two genes to fit a mean-variance trend")
-      # Library size
-      if(is.null(lib.size))
-        lib.size <- colSums(counts)
-      # Group
-      if(is.null(group))
-        group <- rep("Group1", ncol(counts))
-      group <- as.factor(group)
-      intgroup <- as.integer(group)
-      levgroup <- levels(group)
-      ngroups <- length(levgroup)
-      # Design matrix
-      if (is.null(design)) {
-        design <- matrix(1L, ncol(counts), 1)
-        rownames(design) <- colnames(counts)
-        colnames(design) <- "GrandMean"
-      }
-      # Dynamic
-      if (is.null(dynamic)) {
-        dynamic <- rep(FALSE, ngroups)
-      }
-      # voom by group
-      if(print)
-        cat("Group:\n")
-      E <- w <- counts
-      xy <- line <- as.list(rep(NA, ngroups))
-      names(xy) <- names(line) <- levgroup
-      for (lev in 1L:ngroups) {
-        if(print)
-          cat(lev, levgroup[lev], "\n")
-        i <- intgroup == lev
-        countsi <- counts[, i, drop = FALSE]
-        libsizei <- lib.size[i]
-        designi <- design[i, , drop = FALSE]
-        QR <- qr(designi)
-        if(QR$rank<ncol(designi))
-          designi <- designi[,QR$pivot[1L:QR$rank], drop = FALSE]
-        if(ncol(designi)==ncol(countsi))
-          designi <- matrix(1L, ncol(countsi), 1)
-        voomi <- voom(counts = countsi, design = designi, lib.size = libsizei,
-                      normalize.method = normalize.method, span = span,
-                      plot = FALSE, save.plot = TRUE, ...)
-        E[, i] <- voomi$E
-        w[, i] <- voomi$weights
-        xy[[lev]] <- voomi$voom.xy
-        line[[lev]] <- voomi$voom.line
-      }
-      #voom overall
-      if (TRUE %in% dynamic){
-        voom_all <- voom(counts = counts, design = design, lib.size = lib.size,
-                         normalize.method = normalize.method, span = span,
-                         plot = FALSE, save.plot = TRUE, ...)
-        E_all <- voom_all$E
-        w_all <- voom_all$weights
-        xy_all <- voom_all$voom.xy
-        line_all <- voom_all$voom.line
-        dge <- DGEList(counts)
-        disp <- estimateCommonDisp(dge)
-        disp_all <- disp$common
-      }
-      # Plot, can be "both", "none", "separate", or "combine"
-      plot <- plot[1]
-      if(plot!="none"){
-        disp.group <- c()
-        for (lev in levgroup) {
-          dge.sub <- DGEList(counts[,group == lev])
-          disp <- estimateCommonDisp(dge.sub)
-          disp.group[lev] <- disp$common
-        }
-        if(plot %in% c("all", "separate")){
-          if (fix.y.axis == TRUE) {
-            yrange <- sapply(levgroup, function(lev){
-              c(min(xy[[lev]]$y), max(xy[[lev]]$y))
-            }, simplify = TRUE)
-            yrange <- c(min(yrange[1,]) - 0.1, max(yrange[2,]) + 0.1)
-          }
-          for (lev in 1L:ngroups) {
-            if (fix.y.axis == TRUE){
-              plot(xy[[lev]], xlab = "log2( count size + 0.5 )",
-                   ylab = "Sqrt( standard deviation )", pch = 16, cex = 0.25,
-                   ylim = yrange)
-            } else {
-              plot(xy[[lev]], xlab = "log2( count size + 0.5 )",
-                   ylab = "Sqrt( standard deviation )", pch = 16, cex = 0.25)
-            }
-            title(paste("voom: Mean-variance trend,", levgroup[lev]))
-            lines(line[[lev]], col = "red")
-            legend("topleft", bty="n", paste("BCV:",
-              round(sqrt(disp.group[lev]), 3)), text.col="red")
-          }
-        }
-
-        if(plot %in% c("all", "combine")){
-          if(is.null(col.lines))
-            col.lines <- 1L:ngroups
-          if(length(col.lines)<ngroups)
-            col.lines <- rep(col.lines, ngroups)
-          xrange <- unlist(lapply(line, `[[`, "x"))
-          xrange <- c(min(xrange)-0.3, max(xrange)+0.3)
-          yrange <- unlist(lapply(line, `[[`, "y"))
-          yrange <- c(min(yrange)-0.1, max(yrange)+0.3)
-          plot(1L,1L, type="n", ylim=yrange, xlim=xrange,
-               xlab = "log2( count size + 0.5 )",
-               ylab = "Sqrt( standard deviation )")
-          title("voom: Mean-variance trend")
-          if (TRUE %in% dynamic){
-            for (dy in which(dynamic)){
-              line[[dy]] <- line_all
-              disp.group[dy] <- disp_all
-              levgroup[dy] <- paste0(levgroup[dy]," (all)")
-            }
-          }
-          for (lev in 1L:ngroups)
-            lines(line[[lev]], col=col.lines[lev], lwd=2)
-          pos.legend <- pos.legend[1]
-          disp.order <- order(disp.group, decreasing = TRUE)
-          text.legend <-
-            paste(levgroup, ", BCV: ", round(sqrt(disp.group), 3), sep="")
-          if(pos.legend %in% c("inside", "outside")){
-            if(pos.legend=="outside"){
-              plot(1,1, type="n", yaxt="n", xaxt="n", ylab="", xlab="",
-                   frame.plot=FALSE)
-              legend("topleft", text.col=col.lines[disp.order],
-                     text.legend[disp.order], bty="n")
-            } else {
-              legend("topright", text.col=col.lines[disp.order],
-                     text.legend[disp.order], bty="n")
-            }
-          }
-        }
-      }
-      # Output
-      if (TRUE %in% dynamic){
-        E[,intgroup %in% which(dynamic)] <-
-          E_all[,intgroup %in% which(dynamic)]
-        w[,intgroup %in% which(dynamic)] <-
-          w_all[,intgroup %in% which(dynamic)]
-      }
-      out$E <- E
-      out$weights <- w
-      out$design <- design
-      if(save.plot){
-        out$voom.line <- line
-        out$voom.xy <- xy
-      }
-      new("EList", out)
-    }
-    '''
-
     @staticmethod
     def _de(X: np.ndarray[np.dtype[np.integer | np.floating]],
             obs: pl.DataFrame,
             var: pl.DataFrame,
             cell_type: str,
-            cell_type_index: int,
             formula: str,
             coefficient: str | int | np.integer |
                          Iterable[str | int | np.integer] | None,
@@ -5548,12 +5262,16 @@ class Pseudobulk:
             group: Literal[False] | pl.Series | None,
             categorical_columns: str | tuple[str] | None,
             ordinal_columns: str | tuple[str] | None,
+            unordered_contrasts: str,
+            ordered_contrasts: str,
             library_size: pl.Series,
             strict: bool,
             robust: bool,
             return_voom_info: bool,
-            verbose: bool) -> pl.DataFrame | \
-                              tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+            verbose: bool,
+            num_threads: int) -> pl.DataFrame | \
+                                 tuple[pl.DataFrame, pl.DataFrame,
+                                       pl.DataFrame] | None:
         """
         Compute differential expression for a single cell type. Used by `de()`.
 
@@ -5562,13 +5280,10 @@ class Pseudobulk:
             obs: the cell type's `obs`
             var: the cell type's `var`
             cell_type: the cell type DE will be calculated for
-            cell_type_index: the integer index of the cell type in `cell_types`
             formula: a string representation of an R formula specifying the DE
                      design in terms of columns of `obs`, e.g.
-                     `'~ disease_status + age + sex'`. Will be converted into
-                     an R formula object with R's
-                     [`as.formula()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/formula.html)
-                     function and then expanded into a design matrix with R's
+                     `'~ disease_status + age + sex'`. Will be expanded into a
+                     design matrix in the same way as R's
                      [`model.matrix()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/model.matrix.html)
                      function. Must begin with a tilde (`~`).
             coefficient: the name or 0-based index of a coefficient in the
@@ -5623,6 +5338,8 @@ class Pseudobulk:
             ordinal_columns: one or more names of integer, String, Categorical,
                              or Enum columns of `obs` to treat as ordinal (i.e.
                              convert to ordered factors)
+            unordered_contrasts: how to encode unordered factors
+            ordered_contrasts: how to encode ordered factors
             library_size: a floating-point polars Series containing each
                           sample's library size
             strict: whether to raise an error if the design matrix does not
@@ -5639,6 +5356,7 @@ class Pseudobulk:
                               for reduced runtime if you do not need to use the
                               voom weights or generate voom plots
             verbose: whether to print out details of the DE estimation
+            num_threads: the number of threads to use
 
         Returns:
             A DataFrame of the DE results for this cell type. Or, if
@@ -5646,641 +5364,485 @@ class Pseudobulk:
             results, the voom weights, and the voom plot info for this cell
             type.
         """
-        # Import ryp and limma, and source voomByGroup code
-        from ryp import r, to_py, to_r
-        r('suppressPackageStartupMessages(library(limma))')
-        r(Pseudobulk._voomByGroup_source_code)
-
-        # MKL 2026.2's dnrm2, which R's QR decomposition (and thus limma)
-        # uses, gives results that depend on the alignment of its input in
-        # memory, so redirect R's dnrm2 calls to a deterministic implementation
-        patch_r_dnrm2()
-
         # Check that all variables referenced by `formula` are Categorical,
         # Enum, Boolean, integer, or floating-point columns of `obs`. Make a
-        # set of these variables so we can subset to them before converting
-        # `obs` to R.
+        # set of these variables.
         if verbose:
             print(f'\n[{cell_type}] Validating formula...')
         obs_columns = \
             Pseudobulk._process_formula_variables(formula, cell_type, obs)
 
-        # Make a unique prefix for all R variables for this cell type, to
-        # avoid name conflicts with other cell types when multithreading
-        # and with other R objects the user might have defined in the ryp R
-        # workspace
-        prefix = f'.Pseudobulk.{cell_type_index}'
-        try:
-            # Get obs and var names
-            obs_names = obs[:, 0]
-            if obs_names.dtype in INTEGER_DTYPES:
-                obs_names = obs_names.cast(pl.String)
-            var_names = var[:, 0]
-            if var_names.dtype in INTEGER_DTYPES:
-                var_names = var_names.cast(pl.String)
-
-            # Create the design matrix; return if `strict=False` and there are
-            # not strictly more rows than columns. (Don't need to explicitly
-            # check for `strict=False`, since if `strict=True`,
-            # `_create_design_matrix()` will raise an error internally.)
+        # Create the design matrix; return if `strict=False` and there are not
+        # strictly more rows than columns, or the design matrix is
+        # rank-deficient. (Don't need to explicitly check for `strict=False`,
+        # since if `strict=True`, `_create_design_matrix()` will raise an error
+        # internally.)
+        if verbose:
+            print(f'[{cell_type}] Creating design matrix...')
+        result = Pseudobulk._create_design_matrix(
+            formula, cell_type, obs, obs_columns, categorical_columns,
+            ordinal_columns, unordered_contrasts, ordered_contrasts, strict)
+        if result is None:
             if verbose:
-                print(f'[{cell_type}] Creating design matrix...')
-            more_rows_than_columns = Pseudobulk._create_design_matrix(
-                formula, cell_type, obs, obs_names, obs_columns,
-                categorical_columns, ordinal_columns, prefix, strict)
-            if not more_rows_than_columns:
-                if verbose:
-                    print(f'[{cell_type}] Design matrix does not have more '
-                          f'rows than columns; skipping DE')
-                return None
-            design_matrix_columns = to_py(f'colnames({prefix}.design.matrix)',
-                                          squeeze=False)
+                print(f'[{cell_type}] Design matrix is rank-deficient or does '
+                      f'not have more rows than columns; skipping DE')
+            return None
+        design_matrix, Q, R = result
+        design_matrix_columns = design_matrix.columns
+        width = len(design_matrix_columns)
 
-            # Check that the design matrix is full-rank
-            rank = to_py(f'qr({prefix}.design.matrix)$rank')
-            width = len(design_matrix_columns)
-            if rank < width:
-                if strict:
-                    error_message = (
-                        f'the design matrix is rank-deficient for cell type '
-                        f'{cell_type!r} (rank {rank:,} with {width:,} '
-                        f'columns); some of your covariates are linear '
-                        f'combinations of other covariates')
-                    raise ValueError(error_message)
+        # If `contrasts` was specified, validate `contrasts`; otherwise,
+        # validate `coefficient`
+        if contrasts is None:
+            if verbose:
+                print(f'[{cell_type}] Validating coefficient...')
+
+            # If `coefficient` was not specified, default to the first
+            # non-intercept term of the formula; this will usually be a
+            # single column unless the term is a factor with three or more
+            # levels, in which case each non-reference level will be
+            # tested separately against the reference level. Use the
+            # design matrix's `assign` attribute, which maps each column
+            # to the 1-based index of its term (0 for the intercept), to
+            # find these columns. If the formula has no non-intercept
+            # terms, fall back to column 1 if the design matrix has an
+            # intercept or column 0 if it does not, so the out-of-bounds
+            # check below reports the problem.
+            if coefficient is None:
+                first_term = min(filter(None, design_matrix.assign),
+                                 default=None)
+                if first_term is not None:
+                    coefficient = tuple(
+                        column for column, term_index in
+                        zip(design_matrix_columns, design_matrix.assign)
+                        if term_index == first_term)
                 else:
-                    if verbose:
-                        print(f'[{cell_type}] Design matrix is '
-                              f'rank-deficient; skipping DE')
-                    return None
+                    coefficient = (1,) \
+                        if '(Intercept)' in design_matrix_columns else (0,)
 
-            # If `contrasts` was specified, validate `contrasts`; otherwise,
-            # validate `coefficient`
-            if contrasts is None:
-                if verbose:
-                    print(f'[{cell_type}] Validating coefficient...')
-
-                # If `coefficient` was not specified, default to the first
-                # non-intercept term of the formula; this will usually be a
-                # single column unless the term is a factor with three or more
-                # levels, in which case each non-reference level will be
-                # tested separately against the reference level. Use the
-                # design matrix's `assign` attribute, which maps each column
-                # to the 1-based index of its term (0 for the intercept), to
-                # find these columns. If the formula has no non-intercept
-                # terms, fall back to column 1 if the design matrix has an
-                # intercept or column 0 if it does not, so the out-of-bounds
-                # check below reports the problem.
-                if coefficient is None:
-                    assign = to_py(f'attr({prefix}.design.matrix, "assign")',
-                                   squeeze=False)
-                    non_intercept_terms = assign.filter(assign != 0)
-                    if len(non_intercept_terms) > 0:
-                        coefficient = tuple(design_matrix_columns.filter(
-                            assign == non_intercept_terms.min()))
-                    else:
-                        coefficient = (1,) \
-                            if '(Intercept)' in design_matrix_columns else (0,)
-
-                # Check that all string entries of `coefficient` are names of
-                # columns of the design matrix
-                for coef in coefficient:
-                    if isinstance(coef, str) and \
-                            coef not in design_matrix_columns:
-                        error_message = (
-                            f'coefficient {coef!r} is not a column of the '
-                            f'design matrix for cell type {cell_type!r}. The '
-                            f'design matrix has ')
-                        if len(design_matrix_columns) == 1:
-                            error_message += \
-                                f'one column: {design_matrix_columns[0]!r}'
-                        else:
-                            all_but_last = ', '.join(
-                                f'{column!r}'
-                                for column in design_matrix_columns[:-1])
-                            error_message += (
-                                f'{len(design_matrix_columns):,} columns: '
-                                f'{all_but_last} and '
-                                f'{design_matrix_columns[-1]!r}')
-                        error_message += '.'
-                        raise ValueError(error_message)
-
-                # Extract the name of the design matrix column corresponding to
-                # each integer in `coefficient`; make sure none of the integers
-                # are out of bounds. Raise an error if a column is referenced
-                # more than once, e.g. if an integer and a name refer to the
-                # same column.
-                for coef in coefficient:
-                    if isinstance(coef, (int, np.integer)) and \
-                            not -width <= coef < width:
-                        contains_string = 'is' \
-                            if len(coefficient) == 1 else 'contains the number'
-                        error_message = (
-                            f'coefficient {contains_string} {coef}, which is '
-                            f'out of bounds for the design matrix of cell '
-                            f'type {cell_type!r}; since it has {width:,} '
-                            f'{plural("column", width)}, integer coefficients '
-                            f'must be between {-width:,} and {width - 1:,}, '
-                            f'inclusive')
-                        raise ValueError(error_message)
-                coefficient = [design_matrix_columns[int(coef)]
-                               if isinstance(coef, (int, np.integer)) else coef
-                               for coef in coefficient]
-                if len(set(coefficient)) < len(coefficient):
-                    duplicate = next(
-                        coef for index, coef in enumerate(coefficient)
-                        if coef in coefficient[:index])
+            # Check that all string entries of `coefficient` are names of
+            # columns of the design matrix
+            for coef in coefficient:
+                if isinstance(coef, str) and \
+                        coef not in design_matrix_columns:
                     error_message = (
-                        f'coefficient refers to the design matrix column '
-                        f'{duplicate!r} more than once for cell type '
-                        f'{cell_type!r}')
+                        f'coefficient {coef!r} is not a column of the '
+                        f'design matrix for cell type {cell_type!r}. The '
+                        f'design matrix has ')
+                    if len(design_matrix_columns) == 1:
+                        error_message += \
+                            f'one column: {design_matrix_columns[0]!r}'
+                    else:
+                        all_but_last = ', '.join(
+                            f'{column!r}'
+                            for column in design_matrix_columns[:-1])
+                        error_message += (
+                            f'{len(design_matrix_columns):,} columns: '
+                            f'{all_but_last} and '
+                            f'{design_matrix_columns[-1]!r}')
+                    error_message += '.'
                     raise ValueError(error_message)
 
-                # Convert `coefficient` to R
-                to_r(pl.Series(coefficient), f'{prefix}.coef')
-            else:
-                if verbose:
-                    print(f'[{cell_type}] Validating contrasts...')
+            # Extract the name of the design matrix column corresponding to
+            # each integer in `coefficient`; make sure none of the integers
+            # are out of bounds. Raise an error if a column is referenced
+            # more than once, e.g. if an integer and a name refer to the
+            # same column.
+            for coef in coefficient:
+                if isinstance(coef, (int, np.integer)) and \
+                        not -width <= coef < width:
+                    contains_string = 'is' \
+                        if len(coefficient) == 1 else 'contains the number'
+                    error_message = (
+                        f'coefficient {contains_string} {coef}, which is '
+                        f'out of bounds for the design matrix of cell '
+                        f'type {cell_type!r}; since it has {width:,} '
+                        f'{plural("column", width)}, integer coefficients '
+                        f'must be between {-width:,} and {width - 1:,}, '
+                        f'inclusive')
+                    raise ValueError(error_message)
+            coefficient = [design_matrix_columns[int(coef)]
+                           if isinstance(coef, (int, np.integer)) else coef
+                           for coef in coefficient]
+            if len(set(coefficient)) < len(coefficient):
+                duplicate = next(
+                    coef for index, coef in enumerate(coefficient)
+                    if coef in coefficient[:index])
+                error_message = (
+                    f'coefficient refers to the design matrix column '
+                    f'{duplicate!r} more than once for cell type '
+                    f'{cell_type!r}')
+                raise ValueError(error_message)
 
-                # Find the design matrix columns referenced in each contrast.
-                # Column names can contain spaces and characters like `+` and
-                # `-` (e.g. `'CD8+ T-cells'`), so rather than tokenizing, match
-                # the column names themselves. Match longest first, so that
-                # columns that are substrings of other columns don't match
-                # early. Use negative lookbehind/lookahead to forbid matches
-                # that split a valid R identifier (`[\w.]` characters) in two:
-                # otherwise, a column called `'24h'` would match inside
-                # `'CD24high'`. Backticks are optional, but backtick-quoted
-                # names are matched as a whole and taken literally, so that
-                # e.g. `` `a`-`b` `` means `a` minus `b` even if `a-b` is also
-                # a column. Anything left over besides numbers, arithmetic
-                # operators, parentheses, and whitespace is an unknown
-                # variable.
-                valid_dtypes = INTEGER_DTYPES + (
-                    pl.String, pl.Enum, pl.Categorical, pl.Boolean)
-                design_matrix_columns_set = set(design_matrix_columns)
-                column_regex = lambda columns: [
-                    rf'(?<![\w.](?=[\w.])){re.escape(column)}'
-                    rf'(?!(?<=[\w.])[\w.])'
-                    for column in sorted(columns, key=len, reverse=True)]
-                # Match design-matrix columns containing literal backticks
-                # (e.g. from backticked factor names in R) before matching
-                # generic backtick-quoted names, and all other columns after
-                column_pattern = re.compile('|'.join([
-                    *column_regex(c for c in design_matrix_columns
-                                  if '`' in c),
-                    '`[^`]*`',
-                    *column_regex(c for c in design_matrix_columns
-                                  if '`' not in c)]))
-                match_to_column = lambda match: match \
-                    if match in design_matrix_columns_set else match.strip('`')
-                unique_contrast_variables = set()
-                for contrast in contrasts.values():
-                    variables = [match_to_column(match) for match in
-                                 column_pattern.findall(contrast)]
-                    unique_contrast_variables.update(variables)
-                    # Unknown backtick-quoted names, then unknown bare names
-                    variable = next((variable for variable in variables
-                                     if variable not in
-                                     design_matrix_columns_set),
-                                    None)
-                    if variable is None:
-                        leftover_tokens = re.findall(
-                            r'(?:\d+\.?\d*|\.\d+)[eE][+-]?\d+|[^\s+\-*/()]+',
-                            column_pattern.sub(' ', contrast))
-                        variable = next(
-                            (token for token in leftover_tokens
-                             if not re.fullmatch(
-                                 r'(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?L?',
-                                 token)),
-                            None)
-                    if variable is not None:
-                        error_message = (
-                            f'a contrast contains the variable {variable!r}, '
-                            f'which is not the name of a column of the design '
-                            f'matrix for cell type {cell_type!r}. The design '
-                            f'matrix has ')
-                        if len(design_matrix_columns) == 1:
-                            error_message += \
-                                f'one column: {design_matrix_columns[0]!r}'
-                        else:
-                            all_but_last = ', '.join(
-                                f'{column!r}'
-                                for column in design_matrix_columns[:-1])
-                            error_message += (
-                                f'{len(design_matrix_columns):,} columns '
-                                f'{all_but_last} and '
-                                f'{design_matrix_columns[-1]!r}')
-                        error_message += '.'
-                        raise ValueError(error_message)
+            # Represent each coefficient as a contrast
+            contrast_matrix = np.zeros((len(coefficient), width))
+            for index, coef in enumerate(coefficient):
+                contrast_matrix[index, design_matrix_columns.index(coef)] = 1
+        else:
+            if verbose:
+                print(f'[{cell_type}] Validating contrasts...')
 
-                # Validate that each contrast is syntactically valid R by
-                # substituting each design-matrix column name with a harmless
-                # placeholder R identifier (e.g. 'v0'), so R's `as.formula()`
-                # can check syntax even for unquoted column names containing
-                # spaces or special characters
-                dummy_names = {
-                    column: f'v{column_index}'
-                    for column_index, column in
-                    enumerate(design_matrix_columns)}
-                for contrast_name, contrast in contrasts.items():
-                    dummy_contrast = column_pattern.sub(
-                        lambda match: dummy_names[
-                            match_to_column(match.group(0))],
-                        contrast)
-                    to_r(f'~ {dummy_contrast}', f'{prefix}.contrast.check')
-                    try:
-                        r(f'invisible(as.formula({prefix}.contrast.check))')
-                    except RuntimeError as e:
-                        error_message = (
-                            f'contrasts[{contrast_name!r}] is not a valid R '
-                            f'formula for cell type {cell_type!r}')
-                        raise ValueError(error_message) from e
-            if group is None or contrasts is not None:
-                # Get the list of columns of `obs` referenced in `coefficient`
-                # or `contrasts`. This can be done by:
-                # 1. Getting the columns of the design matrix referenced in
-                #    `coefficient` or `contrasts`. For `coefficient`, this is
-                #    just the entries of `coefficient` themselves. For
-                #    `contrasts`, this is the `unique_contrast_variables`
-                #    variable we defined above.
-                referenced_design_matrix_columns = coefficient \
-                    if contrasts is None else unique_contrast_variables
+            # Find the design matrix columns referenced in each contrast.
+            # Column names can contain spaces and characters like `+` and
+            # `-` (e.g. `'CD8+ T-cells'`), so rather than tokenizing, match
+            # the column names themselves. Match longest first, so that
+            # columns that are substrings of other columns don't match
+            # early. Use negative lookbehind/lookahead to forbid matches
+            # that split a valid R identifier (`[\w.]` characters) in two:
+            # otherwise, a column called `'24h'` would match inside
+            # `'CD24high'`. Backticks are optional, but backtick-quoted
+            # names are matched as a whole and taken literally, so that
+            # e.g. `` `a`-`b` `` means `a` minus `b` even if `a-b` is also
+            # a column. Anything left over besides numbers, arithmetic
+            # operators, parentheses, and whitespace is an unknown
+            # variable.
+            valid_dtypes = INTEGER_DTYPES + (
+                pl.String, pl.Enum, pl.Categorical, pl.Boolean)
+            design_matrix_columns_set = set(design_matrix_columns)
+            column_regex = lambda columns: [
+                rf'(?<![\w.](?=[\w.])){re.escape(column)}'
+                rf'(?!(?<=[\w.])[\w.])'
+                for column in sorted(columns, key=len, reverse=True)]
+            # Match design-matrix columns containing literal backticks
+            # (e.g. from backticked factor names in R) before matching
+            # generic backtick-quoted names, and all other columns after
+            column_pattern = re.compile('|'.join([
+                *column_regex(c for c in design_matrix_columns
+                              if '`' in c),
+                '`[^`]*`',
+                *column_regex(c for c in design_matrix_columns
+                              if '`' not in c)]))
+            match_to_column = lambda match: match \
+                if match in design_matrix_columns_set else match.strip('`')
+            unique_contrast_variables = set()
+            for contrast in contrasts.values():
+                variables = [match_to_column(match) for match in
+                             column_pattern.findall(contrast)]
+                unique_contrast_variables.update(variables)
+                # Unknown backtick-quoted names, then unknown bare names
+                variable = next((variable for variable in variables
+                                 if variable not in
+                                 design_matrix_columns_set),
+                                None)
+                if variable is None:
+                    leftover_tokens = re.findall(
+                        r'(?:\d+\.?\d*|\.\d+)[eE][+-]?\d+|[^\s+\-*/()]+',
+                        column_pattern.sub(' ', contrast))
+                    variable = next(
+                        (token for token in leftover_tokens
+                         if not re.fullmatch(
+                             r'(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?L?',
+                             token)),
+                        None)
+                if variable is not None:
+                    error_message = (
+                        f'a contrast contains the variable {variable!r}, '
+                        f'which is not the name of a column of the design '
+                        f'matrix for cell type {cell_type!r}. The design '
+                        f'matrix has ')
+                    if len(design_matrix_columns) == 1:
+                        error_message += \
+                            f'one column: {design_matrix_columns[0]!r}'
+                    else:
+                        all_but_last = ', '.join(
+                            f'{column!r}'
+                            for column in design_matrix_columns[:-1])
+                        error_message += (
+                            f'{len(design_matrix_columns):,} columns '
+                            f'{all_but_last} and '
+                            f'{design_matrix_columns[-1]!r}')
+                    error_message += '.'
+                    raise ValueError(error_message)
 
-                # 2. Mapping each column of the design matrix listed in
-                #    `coefficient` or `contrasts` back to the integer index of
-                #    the term in `formula` it was derived from, using the
-                #    design matrix's `assign` attribute. This is 0-based, where
-                #    0 indicates the intercept.
-                assign = to_py(f'attr({prefix}.design.matrix, "assign")',
-                               squeeze=False)
-                referenced_term_indices = assign\
-                    .filter(design_matrix_columns
-                            .is_in(referenced_design_matrix_columns))
+            # Parse each contrast, after substituting each design-matrix column
+            # name with a placeholder R identifier (e.g. 'v0'), so that it can
+            # be parsed even for unquoted column names containing spaces or
+            # special characters
+            dummy_names = {
+                column: f'v{column_index}' for column_index, column in
+                enumerate(design_matrix_columns)}
+            contrast_matrix = np.empty((len(contrasts), width))
+            for index, (contrast_name, contrast) in \
+                    enumerate(contrasts.items()):
+                dummy_contrast = column_pattern.sub(
+                    lambda match: dummy_names[match_to_column(match.group(0))],
+                    contrast)
+                try:
+                    contrast_matrix[index] = \
+                        parse_contrast(dummy_contrast, width)
+                except ValueError as e:
+                    # Remove the error's position, since it's relative to
+                    # `dummy_contrast`
+                    reason = str(e).split(' at position ')[0]
+                    error_message = (
+                        f'contrasts[{contrast_name!r}], {contrast!r}, is '
+                        f'invalid for cell type {cell_type!r}: {reason}')
+                    raise ValueError(error_message) from e
+        if group is None or contrasts is not None:
+            # Get the list of columns of `obs` referenced in `coefficient`
+            # or `contrasts`. This can be done by:
+            # 1. Getting the columns of the design matrix referenced in
+            #    `coefficient` or `contrasts`. For `coefficient`, this is
+            #    just the entries of `coefficient` themselves. For
+            #    `contrasts`, this is the `unique_contrast_variables`
+            #    variable we defined above.
+            referenced_design_matrix_columns = coefficient \
+                if contrasts is None else unique_contrast_variables
 
-                # 3. Using R's `terms()` function to expand the formula into
-                #    a list of its component terms. This does not include the
-                #    intercept.
-                term_labels = \
-                    to_py(f'attr(terms({prefix}.formula), "term.labels")',
-                          squeeze=False)
+            # 2. Mapping each column of the design matrix listed in
+            #    `coefficient` or `contrasts` back to the integer index of the
+            #    term in `formula` it was derived from, using the design
+            #    matrix's `assign` attribute. This is 1-based, where 0
+            #    indicates the intercept; we don't care about references to the
+            #    intercept, since we are looking for columns of obs referenced
+            #    in the formula, and the intercept is not a column of obs.
+            # 3. Getting the unique variables in these terms. These are the
+            #    columns of `obs` referenced in `coefficient` or `contrasts`.
+            referenced_columns = list(dict.fromkeys(
+                variable for column, term_index in
+                zip(design_matrix_columns, design_matrix.assign)
+                if column in referenced_design_matrix_columns and
+                term_index != 0
+                for variable in design_matrix.term_variables[term_index - 1]))
 
-                # 4. Pulling out the terms corresponding to the indices from
-                #    step 2, to get the terms of `formula` referenced in
-                #    `coefficient` or `contrasts`. Since
-                #    `referenced_term_indices` includes the intercept but
-                #    `term_labels` does not, there's an off-by-one issue. To
-                #    fix it, remove any 0s present in `referenced_term_indices`
-                #    (we don't care about references to the intercept, since we
-                #    are looking for columns of obs referenced in the formula,
-                #    and the intercept is not a column of obs), then subtract 1
-                #    from `referenced_term_indices`.
-                referenced_terms = term_labels[referenced_term_indices.filter(
-                    referenced_term_indices != 0) - 1]
+        # If `contrasts` was specified, check that all columns of `obs`
+        # referenced in `contrasts` are categorical, now that we know which
+        # columns are referenced
+        if contrasts is not None:
+            for column in referenced_columns:
+                base_type = obs[column].dtype.base_type()
+                if base_type not in valid_dtypes:
+                    error_message = (
+                        f'all columns of obs referenced in contrasts must '
+                        f'be String, Categorical, Enum, Boolean, or '
+                        f'integer, but a contrast references the column '
+                        f'obs[{cell_type!r}][{column!r}], which has data '
+                        f'type {base_type!r}')
+                    raise TypeError(error_message)
+                if ordinal_columns is not None and \
+                        column in ordinal_columns:
+                    error_message = (
+                        f'a contrast references the column '
+                        f'obs[{cell_type!r}][{column!r}], but it is '
+                        f'specified in ordinal_columns and so is treated '
+                        f'as ordinal rather than categorical; all columns '
+                        f'referenced in contrasts must be categorical')
+                    raise TypeError(error_message)
+                if base_type in INTEGER_DTYPES and \
+                        (categorical_columns is None or
+                         column not in categorical_columns):
+                    error_message = (
+                        f'a contrast references the column '
+                        f'obs[{cell_type!r}][{column!r}] with data type '
+                        f'{base_type!r}, but all columns referenced in '
+                        f'contrasts must be categorical and integer '
+                        f'columns are not treated as categorical unless '
+                        f'specified in categorical_columns; did you '
+                        f'forget to add {column!r} to '
+                        f'categorical_columns?')
+                    raise TypeError(error_message)
 
-                # 5. Getting the unique variables in these terms. These are the
-                #    columns of `obs` referenced in `coefficient` or
-                #    `contrasts`.
-                referenced_columns = \
-                    Pseudobulk._get_unique_variables(referenced_terms)
-
-            # If `contrasts` was specified, check that all columns of `obs`
-            # referenced in `contrasts` are categorical, now that we know which
-            # columns are referenced
+        # If `group=None`, group on the unique combinations of values of
+        # the categorical columns of `obs` referenced in `coefficient` or
+        # `contrasts`
+        if group is None:
+            if verbose:
+                print(f'[{cell_type}] Defining groups...')
             if contrasts is not None:
-                for column in referenced_columns:
-                    base_type = obs[column].dtype.base_type()
-                    if base_type not in valid_dtypes:
-                        error_message = (
-                            f'all columns of obs referenced in contrasts must '
-                            f'be String, Categorical, Enum, Boolean, or '
-                            f'integer, but a contrast references the column '
-                            f'obs[{cell_type!r}][{column!r}], which has data '
-                            f'type {base_type!r}')
-                        raise TypeError(error_message)
-                    if ordinal_columns is not None and \
-                            column in ordinal_columns:
-                        error_message = (
-                            f'a contrast references the column '
-                            f'obs[{cell_type!r}][{column!r}], but it is '
-                            f'specified in ordinal_columns and so is treated '
-                            f'as ordinal rather than categorical; all columns '
-                            f'referenced in contrasts must be categorical')
-                        raise TypeError(error_message)
-                    if base_type in INTEGER_DTYPES and \
-                            (categorical_columns is None or
-                             column not in categorical_columns):
-                        error_message = (
-                            f'a contrast references the column '
-                            f'obs[{cell_type!r}][{column!r}] with data type '
-                            f'{base_type!r}, but all columns referenced in '
-                            f'contrasts must be categorical and integer '
-                            f'columns are not treated as categorical unless '
-                            f'specified in categorical_columns; did you '
-                            f'forget to add {column!r} to '
-                            f'categorical_columns?')
-                        raise TypeError(error_message)
+                # If using `contrasts`, always use voomByGroup, and group
+                # on the unique combinations of the columns referenced in
+                # the contrasts (recall that we already checked that they
+                # are categorical)
+                group_columns = referenced_columns
+            else:
+                # If using `coefficient`, group on the unique combinations
+                # of the categorical columns referenced in the
+                # coefficients. If no columns are categorical, use voom
+                # instead of voomByGroup.
+                categorical_selector = \
+                    pl.selectors.by_dtype(pl.String, pl.Categorical,
+                                          pl.Enum, pl.Boolean)
+                if categorical_columns is not None:
+                    categorical_selector |= \
+                        pl.selectors.by_name(categorical_columns)
+                if ordinal_columns is not None:
+                    categorical_selector -= \
+                        pl.selectors.by_name(ordinal_columns)
+                group_columns = pl.selectors.expand_selector(
+                    obs,
+                    pl.selectors.by_name(referenced_columns) &
+                    categorical_selector)
+            if len(group_columns) > 0:
+                # Create a descriptive name for each combination of values
+                # in the `group_columns`
+                group = obs\
+                    .select(pl.format(', '.join(
+                        f'{column} = {{}}' for column in group_columns),
+                        *group_columns))\
+                    .to_series()
+                levels = group.unique().sort()
 
-            # If `group=None`, group on the unique combinations of values of
-            # the categorical columns of `obs` referenced in `coefficient` or
-            # `contrasts`
-            if group is None:
-                if verbose:
-                    print(f'[{cell_type}] Defining groups...')
-                if contrasts is not None:
-                    # If using `contrasts`, always use voomByGroup, and group
-                    # on the unique combinations of the columns referenced in
-                    # the contrasts (recall that we already checked that they
-                    # are categorical)
-                    group_columns = referenced_columns
-                else:
-                    # If using `coefficient`, group on the unique combinations
-                    # of the categorical columns referenced in the
-                    # coefficients. If no columns are categorical, use voom
-                    # instead of voomByGroup.
-                    categorical_selector = \
-                        pl.selectors.by_dtype(pl.String, pl.Categorical,
-                                              pl.Enum, pl.Boolean)
-                    if categorical_columns is not None:
-                        categorical_selector |= \
-                            pl.selectors.by_name(categorical_columns)
-                    if ordinal_columns is not None:
-                        categorical_selector -= \
-                            pl.selectors.by_name(ordinal_columns)
-                    group_columns = pl.selectors.expand_selector(
-                        obs,
-                        pl.selectors.by_name(referenced_columns) &
-                        categorical_selector)
-                if len(group_columns) > 0:
-                    # Create a descriptive name for each combination of values
-                    # in the `group_columns`
-                    group = obs\
-                        .select(pl.format(', '.join(
-                            f'{column} = {{}}' for column in group_columns),
-                            *group_columns))\
-                        .to_series()
-                    levels = group.unique().sort()
-
-                    # If there's only one group (i.e. every sample has the same
-                    # value of `group_columns`), disable grouping
-                    single_group = len(levels) == 1
-                    if single_group:
-                        group = None
-                    else:
-                        group = group.cast(pl.Enum(levels))
-
-                    # If `verbose=True`, print whether and how we're grouping
-                    if verbose:
-                        if len(group_columns) == 1:
-                            group_column_description = f'{group_columns[0]!r}'
-                        elif len(group_columns) == 2:
-                            group_column_description = \
-                                f'{group_columns[0]!r} and ' \
-                                f'{group_columns[1]!r}'
-                        else:
-                            group_column_description = \
-                                ', '.join(map(repr, group_columns[:-1])) + \
-                                f', and {group_columns[-1]!r}'
-                        if single_group:
-                            if len(group_columns) == 1:
-                                print(f'[{cell_type}] Not grouping since the '
-                                      f'group column '
-                                      f'{group_column_description} has the '
-                                      f'same value for every sample')
-                            else:
-                                print(f'[{cell_type}] Not grouping since the '
-                                      f'group columns '
-                                      f'{group_column_description} have the '
-                                      f'same values for every sample')
-                        else:
-                            print(f'[{cell_type}] Grouping on the '
-                                  f'{group_column_description} '
-                                  f'{plural("column", len(group_columns))} of '
-                                  f'obs.')
-                else:
-                    if verbose:
-                        print(f'[{cell_type}] Not grouping since coefficient '
-                              f'does not reference any categorical variables.')
+                # If there's only one group (i.e. every sample has the same
+                # value of `group_columns`), disable grouping
+                single_group = len(levels) == 1
+                if single_group:
                     group = None
-
-            # If grouping, check that all groups have at least two samples
-            grouping = group is not None and group is not False
-            if grouping:
-                group_counts = group.alias('_Pseudobulk_group')\
-                    .value_counts(name='_Pseudobulk_count')\
-                    .sort('_Pseudobulk_count')
-                if group_counts['_Pseudobulk_count'][0] == 1:
-                    error_message = (
-                        f'all groups must have at least two samples, but '
-                        f'group {group_counts[0, 0]!r} has only one '
-                        f'sample for cell type {cell_type}')
-                    raise ValueError(error_message)
-
-            # Convert the expression matrix and library sizes to R. Cast 64-bit
-            # integer matrices (and uint32 matrices with values >
-            # 2,147,483,647) to float64 since R does not natively support
-            # 64-bit or unsigned 32-bit integers.
-            if verbose:
-                if grouping:
-                    print(f'[{cell_type}] Converting the expression matrix, '
-                          f'library sizes and groups to R...')
                 else:
-                    print(f'[{cell_type}] Converting the expression matrix '
-                          f'and library sizes to R...')
-            if X.dtype in (np.int64, np.uint64) or (
-                    X.dtype == np.uint32 and X.size > 0 and
-                    X.max() > 2_147_483_647):
-                X = X.astype(np.float64)
-            to_r(X.T, f'{prefix}.X.T', rownames=var_names, colnames=obs_names)
-            to_r(library_size, f'{prefix}.library.size', rownames=obs_names)
-            to_r(group, f'{prefix}.group')
+                    group = group.cast(pl.Enum(levels))
 
-            # Run voom
-            to_r(return_voom_info, f'{prefix}.save.plot')
-            if grouping:
+                # If `verbose=True`, print whether and how we're grouping
                 if verbose:
-                    print(f'[{cell_type}] Running voomByGroup...')
-                r(f'{prefix}.voom.result = suppressMessages(voomByGroup('
-                  f'{prefix}.X.T, {prefix}.group, {prefix}.design.matrix, '
-                  f'{prefix}.library.size, save.plot={prefix}.save.plot, '
-                  f'print=FALSE))')
+                    if len(group_columns) == 1:
+                        group_column_description = f'{group_columns[0]!r}'
+                    elif len(group_columns) == 2:
+                        group_column_description = \
+                            f'{group_columns[0]!r} and ' \
+                            f'{group_columns[1]!r}'
+                    else:
+                        group_column_description = \
+                            ', '.join(map(repr, group_columns[:-1])) + \
+                            f', and {group_columns[-1]!r}'
+                    if single_group:
+                        if len(group_columns) == 1:
+                            print(f'[{cell_type}] Not grouping since the '
+                                  f'group column '
+                                  f'{group_column_description} has the '
+                                  f'same value for every sample')
+                        else:
+                            print(f'[{cell_type}] Not grouping since the '
+                                  f'group columns '
+                                  f'{group_column_description} have the '
+                                  f'same values for every sample')
+                    else:
+                        print(f'[{cell_type}] Grouping on the '
+                              f'{group_column_description} '
+                              f'{plural("column", len(group_columns))} of '
+                              f'obs.')
             else:
                 if verbose:
-                    print(f'[{cell_type}] Running voom...')
-                r(f'{prefix}.voom.result = suppressMessages(voom('
-                  f'{prefix}.X.T, {prefix}.design.matrix, '
-                  f'{prefix}.library.size, save.plot={prefix}.save.plot))')
-                r(f'dimnames({prefix}.voom.result$weights) = '
-                  f'dimnames({prefix}.voom.result$E)')
-            if return_voom_info:
-                voom_weights = \
-                    to_py(f'{prefix}.voom.result$weights', index='gene')
-                if grouping:
-                    voom_plot_data = var_names.to_frame('gene')
-                    group_names = to_py(
-                        f'names({prefix}.voom.result$voom.xy)', squeeze=False)
-                    for group_index, group_name in enumerate(group_names, 1):
-                        group_genes = to_py(
-                            f'names({prefix}.voom.result$voom.xy'
-                            f'[[{group_index}]]$x)', squeeze=False)
-                        if var_names.dtype != pl.String:
-                            group_genes = group_genes.cast(var_names.dtype)
-                        group_voom_plot_data = pl.DataFrame({
-                            'gene': group_genes} | {
-                            f'{prop}_{dim}_{group_name}': to_py(
-                                f'{prefix}.voom.result$voom.{prop}'
-                                f'[[{group_index}]]${dim}', index=False,
-                                squeeze=False)
-                            for prop in ('xy', 'line')
-                            for dim in ('x', 'y')})
-                        voom_plot_data = voom_plot_data\
-                            .join(group_voom_plot_data, on='gene', how='left',
-                                  maintain_order='left')
-                else:
-                    voom_plot_data = pl.DataFrame({
-                        'gene': to_py(
-                            f'names({prefix}.voom.result$voom.xy$x)',
-                            squeeze=False)} | {
-                        f'{prop}_{dim}': to_py(
-                            f'{prefix}.voom.result$voom.{prop}${dim}',
-                            index=False, squeeze=False)
-                        for prop in ('xy', 'line') for dim in ('x', 'y')})
+                    print(f'[{cell_type}] Not grouping since coefficient '
+                          f'does not reference any categorical variables.')
+                group = None
 
-            # Run `lmFit()`
-            if verbose:
-                print(f'[{cell_type}] Running lmFit...')
-            r(f'{prefix}.lmFit.result = lmFit('
-              f'{prefix}.voom.result, {prefix}.design.matrix)')
-            # Handle contrasts, if specified
-            if contrasts is not None:
-                if verbose:
-                    print(f'[{cell_type}] Making contrasts...')
-                # limma's `makeContrasts()` requires the contrast levels to be
-                # syntactically valid names in R. But the user specified the
-                # contrasts using the original column names (which may not be
-                # valid R names), and we want the final result to be in terms
-                # of them too. This requires manually escaping the column names
-                # within each contrast, then running `makeContrasts()`, then
-                # converting back to the original column names.
+        # If grouping, check that all groups have at least two samples
+        grouping = group is not None and group is not False
+        if grouping:
+            group_counts = group.alias('_Pseudobulk_group')\
+                .value_counts(name='_Pseudobulk_count')\
+                .sort('_Pseudobulk_count')
+            if group_counts['_Pseudobulk_count'][0] == 1:
+                error_message = (
+                    f'all groups must have at least two samples, but '
+                    f'group {group_counts[0, 0]!r} has only one '
+                    f'sample for cell type {cell_type}')
+                raise ValueError(error_message)
 
-                # Store the original design matrix column names, then escape
-                # them with `make.names()`
-                r(f'{prefix}.original = colnames({prefix}.design.matrix)')
-                r(f'{prefix}.escaped = make.names({prefix}.original)')
-                r(f'colnames({prefix}.design.matrix) = {prefix}.escaped')
+        # Check that there are enough genes to fit a mean-variance trend, and
+        # that there are no negative or missing counts
+        num_samples, num_genes = X.shape
+        if num_genes < 2:
+            error_message = (
+                f'at least two genes are required to calculate DE, but '
+                f'X[{cell_type!r}] has {num_genes}')
+            raise ValueError(error_message)
+        if not np.issubdtype(X.dtype, np.unsignedinteger) and \
+                not X.min() >= 0:
+            error_message = (
+                f'X[{cell_type!r}] contains negative or NaN counts, but DE '
+                f'requires raw counts')
+            raise ValueError(error_message)
 
-                # Convert the original and escaped column names back to Python.
-                # Check for name collisions. Make sure no original column name
-                # is numeric (which may lead to ambiguity, e.g. what does
-                # `2 * X1 - X2` mean when `2` is a column name?). Map original
-                # to escaped column names.
-                original = to_py(f'{prefix}.original', squeeze=False)
-                escaped = to_py(f'{prefix}.escaped', squeeze=False)
-                seen = {}
-                for orig, esc in zip(original, escaped):
-                    try:
-                        float(orig)
-                    except ValueError:
-                        pass
-                    else:
-                        error_message = (
-                            f'[{cell_type}] column name {orig!r} is numeric, '
-                            f'which is disallowed when using contrasts '
-                            f'because it risks causing ambiguity; rename or '
-                            f'drop it')
-                        raise ValueError(error_message)
-                    if esc in seen:
-                        error_message = (
-                            f'[{cell_type}] {seen[esc]!r} and {orig!r} both '
-                            f'map to the same R identifier {esc!r} according '
-                            f'to make.names(), which is disallowed when using '
-                            f'contrasts; rename or drop one to avoid this '
-                            f'name collision')
-                        raise ValueError(error_message)
-                    seen[esc] = orig
-                original_to_escaped = dict(zip(original, escaped))
+        # Map each sample to the integer index of its group, in sorted order
+        if grouping:
+            group_levels = group.unique().sort()
+            group_ids = (group.rank('dense') - 1).to_numpy()
+            group_names = group_levels.cast(pl.String)
+            if group.dtype == pl.Boolean:
+                group_names = group_names.str.to_uppercase()
+            suffixes = [f'_{group_name}' for group_name in group_names]
+        else:
+            group_ids = None
+            suffixes = ['']
 
-                # Escape the column names within each contrast by mapping them
-                # through the `original_to_escaped` mapping, using the same
-                # regex we used above to find the columns referenced in each
-                # contrast (`original` is the same list of column names as
-                # `design_matrix_columns`)
-                escaped_contrasts = [
-                    column_pattern.sub(
-                        lambda match: original_to_escaped[
-                            match_to_column(match.group(0))],
-                        contrast)
-                    for contrast in contrasts.values()]
+        # Run voom (or voomByGroup), `lmFit()`, `contrasts.fit()` and
+        # `eBayes()`
+        if verbose:
+            print(f'[{cell_type}] Running '
+                  f'{"voomByGroup" if grouping else "voom"} and limma...')
+        num_groups = len(suffixes)
+        logFC, SE, p, Bonferroni, FDR = \
+            np.empty((5, len(contrast_matrix), num_genes))
+        AveExpr, df_total, t_critical = np.empty((3, num_genes))
+        trend_x, trend_y, line_x, line_y = \
+            np.empty((4, num_groups, num_genes))
+        nonzero = np.empty((num_groups, num_genes), dtype=np.uint8)
+        weights = np.empty((num_samples, num_genes)) \
+            if return_voom_info else None
+        status = limma_voom(
+            X=unsigned_view(X),
+            library_size=library_size.cast(pl.Float64).to_numpy(),
+            design_matrix=design_matrix.values, full_Q=Q, R=R,
+            contrasts=contrast_matrix, group_ids=group_ids, robust=robust,
+            log_fold_changes=logFC, standard_errors=SE, p_values=p,
+            bonferroni=Bonferroni, fdr=FDR, average_expression=AveExpr,
+            total_dfs=df_total, trend_x=trend_x, trend_y=trend_y,
+            nonzero=nonzero, line_x=line_x, line_y=line_y,
+            voom_weights=weights, num_threads=num_threads)
+        if status != 0:
+            error_message = {
+                1: f"cannot calculate voom weights for cell type "
+                   f"{cell_type!r}, since the fitted mean-variance trend is 0 "
+                   f"for some genes, or all of a group's counts are 0; "
+                   f"filter out lowly expressed genes, e.g. with qc()",
+                2: f'the weighted linear model for at least one gene is '
+                   f'numerically singular for cell type {cell_type!r}; some '
+                   f'of your covariates may be nearly linear combinations of '
+                   f'other covariates',
+                3: f'cannot use robust=True for cell type {cell_type!r}, '
+                   f'since most genes have a residual variance of 0'}[status]
+            raise ValueError(error_message)
 
-                # Convert the escaped contrasts to R
-                to_r(pl.Series(escaped_contrasts), f'{prefix}.contrasts')
+        # Make a table of the DE results
+        if verbose:
+            print(f'[{cell_type}] Collating results...')
+        stdtrit(df_total, 0.975, t_critical)
+        margin_error = SE * t_critical
+        LCI = logFC - margin_error
+        UCI = logFC + margin_error
+        gene = var[:, 0].cast(pl.String).alias('gene')
+        DE_results = pl.concat([
+            pl.DataFrame({
+                'coefficient': coef, 'gene': gene, 'logFC': logFC[index],
+                'SE': SE[index], 'LCI': LCI[index], 'UCI': UCI[index],
+                'AveExpr': AveExpr, 'p': p[index],
+                'Bonferroni': Bonferroni[index], 'FDR': FDR[index]})
+            for index, coef in enumerate(
+                contrasts if contrasts is not None else coefficient)])
 
-                # Make contrasts, using the escaped column names as the levels
-                # (to match the escaping we just applied to the contrasts
-                # themselves)
-                r(f'{prefix}.contrasts = makeContrasts('
-                  f'contrasts={prefix}.contrasts, levels={prefix}.escaped)')
+        if return_voom_info:
+            voom_weights = pl.DataFrame({'gene': gene} | dict(zip(
+                obs[:, 0].cast(pl.String), weights)))
 
-                # Rename the design matrix colnames (and the contrast rownames)
-                # to the original design matrix colnames
-                r(f'rownames({prefix}.contrasts) = {prefix}.original')
-                r(f'colnames({prefix}.design.matrix) = {prefix}.original')
-
-                # Set the colnames of the contrasts to `contrasts.keys()`, so
-                # they display as those names in the output DE table
-                to_r(pl.Series(contrasts.keys()), f'{prefix}.coef')
-                r(f'colnames({prefix}.contrasts) = {prefix}.coef')
-
-                # Fit contrasts
-                if verbose:
-                    print(f'[{cell_type}] Fitting contrasts...')
-                r(f'{prefix}.lmFit.result = contrasts.fit('
-                  f'{prefix}.lmFit.result, {prefix}.contrasts)')
-
-            # Run `eBayes()`
-            if verbose:
-                print(f'[{cell_type}] Running eBayes...')
-            to_r(robust, f'{prefix}.robust')
-            r(f'{prefix}.eBayes.result = eBayes('
-              f'{prefix}.lmFit.result, trend=FALSE, robust={prefix}.robust)')
-
-            # Make a table of the DE results
-            if verbose:
-                print(f'[{cell_type}] Collating results...')
-            gene = to_py(f'rownames({prefix}.eBayes.result)')
-            logFC = to_py(f'{prefix}.eBayes.result$coefficients['
-                          f',{prefix}.coef, drop=FALSE]', index=False)
-            SE = to_py(f'{prefix}.eBayes.result$s2.post').sqrt() * \
-                 to_py(f'{prefix}.eBayes.result$stdev.unscaled['
-                          f',{prefix}.coef, drop=FALSE]', index=False)
-            df_total = np.ascontiguousarray(
-                to_py(f'{prefix}.eBayes.result$df.total'), dtype=np.float64)
-            t_critical = np.empty(len(df_total), dtype=np.float64)
-            stdtrit(df_total, 0.975, t_critical)
-            margin_error = SE * t_critical
-            LCI = logFC - margin_error
-            UCI = logFC + margin_error
-            AveExpr = to_py(f'{prefix}.eBayes.result$Amean', index=False)
-            p = to_py(f'{prefix}.eBayes.result$p.value['
-                      f',{prefix}.coef, drop=FALSE]', index=False)
-            DE_results = pl.concat([
-                pl.DataFrame({
-                    'coefficient': coef, 'gene': gene, 'logFC': logFC[coef],
-                    'SE': SE[coef], 'LCI': LCI[coef], 'UCI': UCI[coef],
-                    'AveExpr': AveExpr, 'p': p[coef]})
-                .with_columns(Bonferroni=bonferroni(pl.col.p),
-                              FDR=fdr(pl.col.p))
-                for coef in (
-                    contrasts if contrasts is not None else coefficient)])
-        finally:
-            r(f'rm(list = Filter(exists, c("{prefix}.obs", '
-              f'"{prefix}.formula", "{prefix}.design.matrix", '
-              f'"{prefix}.library.size", "{prefix}.X.T", "{prefix}.group", '
-              f'"{prefix}.voom.result", "{prefix}.lmFit.result", '
-              f'"{prefix}.contrasts", "{prefix}.contrast.check", '
-              f'"{prefix}.original", '
-              f'"{prefix}.escaped", "{prefix}.robust", '
-              f'"{prefix}.eBayes.result", "{prefix}.coef", '
-              f'"{prefix}.save.plot")))')
+            # Exclude all-zero genes from the voom plot data, or for
+            # voomByGroup, set them to `null` in the groups where they are
+            # all-zero
+            voom_plot_data = [gene]
+            for index, suffix in enumerate(suffixes):
+                mask = nonzero[index].view(bool)
+                num_nonzero = np.count_nonzero(mask)
+                for name, values in (
+                        ('xy_x', trend_x), ('xy_y', trend_y),
+                        ('line_x', line_x), ('line_y', line_y)):
+                    values = values[index]
+                    if name.startswith('line') and num_nonzero < num_genes:
+                        values[mask] = values[:num_nonzero].copy()
+                    values = pl.lit(pl.Series(values))
+                    if num_nonzero < num_genes:
+                        values = pl.when(pl.Series(mask)).then(values)
+                    voom_plot_data.append(values.alias(f'{name}{suffix}'))
+            voom_plot_data = pl.select(voom_plot_data)
+            if not grouping:
+                voom_plot_data = voom_plot_data.filter(pl.Series(mask))
         return (DE_results, voom_weights, voom_plot_data) \
             if return_voom_info else DE_results
 
@@ -6302,6 +5864,8 @@ class Pseudobulk:
                                 dict[str, str | Iterable[str] | None] = None,
            ordinal_columns: str | Iterable[str] | None |
                             dict[str, str | Iterable[str] | None] = None,
+           unordered_contrasts: str = 'contr.treatment',
+           ordered_contrasts: str = 'contr.poly',
            cell_types: str | Iterable[str] | None = None,
            excluded_cell_types: str | Iterable[str] | None = None,
            library_size_column: PseudobulkColumn = 'library_size',
@@ -6309,7 +5873,8 @@ class Pseudobulk:
            robust: bool = False,
            return_voom_info: bool = True,
            allow_float: bool = False,
-           verbose: bool = False) -> DE:
+           verbose: bool = False,
+           num_threads: int | np.integer | None = None) -> DE:
         """
         Perform differential expression (DE) on a Pseudobulk dataset with
         limma-voom. The DE design is specified via an R formula string that
@@ -6335,9 +5900,9 @@ class Pseudobulk:
         healthy controls. The unique values of `coefficient` are used as the
         groups. This can be changed via the `group` argument.
 
-        The design matrix is constructed via the
+        The design matrix is constructed in the same way as R's
         [`model.matrix()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/model.matrix.html)
-        R function. String, Categorical, and Enum columns of `obs` referenced
+        function. String, Categorical, and Enum columns of `obs` referenced
         in `formula` are converted to unordered factors, which by default are
         one-hot encoded into `N - 1` columns of the design matrix, where `N` is
         the number of unique values (`contr.treatment` in R). Use the
@@ -6346,30 +5911,42 @@ class Pseudobulk:
         argument to treat specific integer columns as unordered factors (i.e.
         categorical variables).
 
-        The way that ordered and unordered factors are encoded can also be
-        changed globally. For example, to use Helmert contrasts for ordered
-        factors:
+        The way that unordered and ordered factors are encoded can also be
+        changed with the `unordered_contrasts` and `ordered_contrasts`
+        arguments. To change the encoding of just one variable, use `C()`, e.g.
+        `'~ C(disease_status, contr.sum) + age'`, as in R.
 
-        ```
-        from ryp import r
-        r('options(contrasts=c(unordered="contr.treatment", '
-          '                    ordered="contr.helmert"))')
-        ```
+        Formulas are evaluated without R, so they can only use the following
+        subset of R's syntax and functions:
 
-        To view the current value of the `contrasts` option, use:
+        - Formula operators: `+`, `-`, `*`, `/`, `:`, `^`, `%in%`, `0`, and `1`
+        - Arithmetic, comparison and logical operators: `+`, `-`, `*`, `/`,
+          `^`, `%%`, `%/%`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `%in%`, `&`, `|`,
+          `!`, and `xor()`. Like in R, arithmetic must be inside a function
+          call such as `I()`, e.g. `'~ I(age / 10)'`.
+        - Math: `abs()`, `ceiling()`, `exp()`, `expm1()`, `floor()`, `log()`,
+          `log10()`, `log1p()`, `log2()`, `round()`, `sign()`, `signif()`,
+          `sqrt()`, `trunc()`, and trigonometric and hyperbolic functions
+        - Summaries: `length()`, `max()`, `mean()`, `median()`, `min()`,
+          `pmax()`, `pmin()`, `quantile()`, `rank()`, `sd()`, `sum()`, and
+          `var()`
+        - Transformations: `bs()`, `cut()`, `ifelse()`, `ns()`, `poly()`, and
+          `scale()`
+        - Factors: `as.factor()`, `as.ordered()`, `C()`, `factor()`,
+          `interaction()`, `ordered()`, `relevel()`, `contr.helmert()`,
+          `contr.poly()`, `contr.SAS()`, `contr.sum()`, and `contr.treatment()`
+        - Other: `as.character()`, `as.integer()`, `as.logical()`,
+          `as.numeric()`, `c()`, `cbind()`, `I()`, `identity()`, `paste()`,
+          `paste0()`, `rep()`, `rev()`, and `seq()`
 
-        ```r
-        from ryp import r
-        r('getOption("contrasts")')
-        ```
+        For anything else, add a column to `obs` with `with_columns_obs()` and
+        reference it in the formula.
 
         Args:
             formula: a string representation of an R formula specifying the DE
                      design in terms of columns of `obs`, e.g.
-                     `'~ disease_status + age + sex'`. Will be converted into
-                     an R formula object with R's
-                     [`as.formula()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/formula.html)
-                     function and then expanded into a design matrix with R's
+                     `'~ disease_status + age + sex'`. Will be expanded into a
+                     design matrix in the same way as R's
                      [`model.matrix()`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/model.matrix.html)
                      function. Must begin with a tilde (`~`).
                      May also be a dictionary mapping cell-type names to
@@ -6442,6 +6019,18 @@ class Pseudobulk:
                              degree (linear, quadratic, cubic, etc.) calculated
                              from these equally spaced levels (`contr.poly` in
                              R).
+            unordered_contrasts: how to encode unordered factors in the design
+                                 matrix; must be `'contr.treatment'` (compare
+                                 each level to the first), `'contr.SAS'`
+                                 (compare each level to the last),
+                                 `'contr.sum'` (compare each level to the mean
+                                 of all levels), `'contr.helmert'` (compare
+                                 each level to the mean of the previous
+                                 levels), or `'contr.poly'` (polynomial terms
+                                 of increasing degree)
+            ordered_contrasts: how to encode ordered factors in the design
+                               matrix; has the same options as
+                               `unordered_contrasts`
             cell_types: one or more cell types to test for DE; if `None`, test
                         all cell types. If specified and using dictionaries for
                         `formula`, `coefficient`, `contrasts`, or `group`, the
@@ -6482,6 +6071,12 @@ class Pseudobulk:
                          `log_cpm()` already); if `True`, disable this sanity
                          check
             verbose: whether to print out details of the DE estimation
+            num_threads: the number of threads to use when estimating DE. Set
+                         `num_threads=-1` to use all available cores, as
+                         determined by
+                         [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
+                         By default (`num_threads=None`), use
+                         `self.num_threads` cores.
 
         Returns:
             A DE object with a `table` attribute containing a polars DataFrame
@@ -6525,8 +6120,6 @@ class Pseudobulk:
             You can then explicitly contrast them:
             `contrasts={'Drug A': 'treatmentDrugA - treatmentControl'}`.
         """
-        from ryp import r
-
         # Get the list of cell types to compute DE for
         cell_types, cell_type_description = \
             self._process_cell_types(cell_types, excluded_cell_types,
@@ -6551,10 +6144,9 @@ class Pseudobulk:
                         f'formula[{key!r}] must start with a tilde (~)'
                     raise ValueError(error_message)
                 try:
-                    r(f'invisible(as.formula({value!r}))')
-                except RuntimeError as e:
-                    error_message = \
-                        f'formula[{key!r}] is not a valid R formula'
+                    parse_formula(value)
+                except ValueError as e:
+                    error_message = f'formula[{key!r}] is invalid: {e}'
                     raise ValueError(error_message) from e
             if tuple(formula) != cell_types:
                 error_message = (
@@ -6568,9 +6160,9 @@ class Pseudobulk:
                 error_message = 'formula must start with a tilde (~)'
                 raise ValueError(error_message)
             try:
-                r(f'invisible(as.formula({formula!r}))')
-            except RuntimeError as e:
-                error_message = 'formula is not a valid R formula'
+                parse_formula(formula)
+            except ValueError as e:
+                error_message = f'formula is invalid: {e}'
                 raise ValueError(error_message) from e
 
         # Check that `coefficient` is one or more strings or integers, or a
@@ -6884,6 +6476,22 @@ class Pseudobulk:
         check_type(allow_float, 'allow_float', bool, 'Boolean')
         check_type(verbose, 'verbose', bool, 'Boolean')
 
+        # Check that `unordered_contrasts` and `ordered_contrasts` are valid
+        for contrasts_, name in (
+                (unordered_contrasts, 'unordered_contrasts'),
+                (ordered_contrasts, 'ordered_contrasts')):
+            check_type(contrasts_, name, str, 'a string')
+            if contrasts_ not in CONTRASTS:
+                error_message = (
+                    f'{name} is {contrasts_!r}, but must be one of '
+                    f'{", ".join(map(repr, CONTRASTS))}')
+                raise ValueError(error_message)
+
+        # Check that `num_threads` is a positive integer, -1 or `None`; if
+        # `None`, set to `self.num_threads`, and if -1, set to `os.cpu_count()`
+        num_threads = process_num_threads(num_threads,
+                                          default=self._num_threads)
+
         # If `allow_float=False`, raise an error if `X` is floating-point for
         # any cell type
         if not allow_float:
@@ -6906,13 +6514,12 @@ class Pseudobulk:
             if return_voom_info:
                 voom_weights = {}
                 voom_plot_data = {}
-            for cell_type_index, cell_type in enumerate(cell_types):
+            for cell_type in cell_types:
                 results = self._de(
                     X=self._X[cell_type],
                     obs=self._obs[cell_type],
                     var=self._var[cell_type],
                     cell_type=cell_type,
-                    cell_type_index=cell_type_index,
                     formula=formulas[cell_type]
                             if formula_is_dict else formula,
                     coefficient=coefficients[cell_type]
@@ -6926,11 +6533,14 @@ class Pseudobulk:
                     ordinal_columns=all_ordinal_columns[cell_type]
                                     if ordinal_columns_is_dict else
                                     ordinal_columns,
+                    unordered_contrasts=unordered_contrasts,
+                    ordered_contrasts=ordered_contrasts,
                     library_size=library_sizes[cell_type],
                     strict=strict,
                     robust=robust,
                     return_voom_info=return_voom_info,
-                    verbose=verbose)
+                    verbose=verbose,
+                    num_threads=num_threads)
                 if results is None:
                     continue
                 if return_voom_info:

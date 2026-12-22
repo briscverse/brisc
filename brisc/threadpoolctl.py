@@ -591,12 +591,15 @@ def _lookup_fortran_symbol(dynlib, name):
 def _resolve_blas_and_lapack():
     """
     Locate NumPy's loaded BLAS/LAPACK shared libraries and resolve the C
-    function pointers for `sgemm` and `dsyevd`.
+    function pointers for the BLAS/LAPACK functions that brisc calls.
 
-    Returns `(blas_name, sgemm_addr, sgemm_ilp64, dsyevd_addr, dsyevd_ilp64)`.
+    Returns `(blas_name, sgemm_addr, sgemm_ilp64, dgemm_addr, dgemm_ilp64,
+    ...)`, with functions in the order of the arguments to `init_blas()`.
     """
     # Ensure NumPy's BLAS and LAPACK libraries are loaded
     import numpy.linalg._umath_linalg
+    results = dict.fromkeys(
+        ('sgemm', 'dgemm', 'dpotrf', 'dsyevd', 'dsyrk', 'dtrsm'))
     finder = _LibraryFinder()
     blas = [library for library in finder.lib_controllers
             if library.user_api == 'blas']
@@ -614,29 +617,24 @@ def _resolve_blas_and_lapack():
          if library.name == 'accelerate'],
         blas)
 
-    blas_name = None
-    sgemm_library = None
-    sgemm_result = None
-    for candidates in groups:
-        for library in candidates:
-            result = _lookup_fortran_symbol(library.dynlib, 'sgemm')
-            if result is not None:
-                blas_name = library.name
-                sgemm_library = library
-                sgemm_result = result
-                break
-        if sgemm_result is not None:
-            break
+    def resolve(dynlib):
+        # Look up the functions we haven't found yet in `dynlib`; return
+        # whether we've now found all of them
+        for name, result in results.items():
+            if result is None:
+                results[name] = _lookup_fortran_symbol(dynlib, name)
+        return None not in results.values()
 
-    dsyevd_result = None
-    if sgemm_library is not None:
-        dsyevd_result = _lookup_fortran_symbol(sgemm_library.dynlib, 'dsyevd')
+    library = next((library for candidates in groups for library in candidates
+                    if _lookup_fortran_symbol(library.dynlib, 'sgemm')), None)
+    blas_name = None if library is None else library.name
+    resolved = library is not None and resolve(library.dynlib)
 
     # Search remaining loaded BLAS/LAPACK libraries (needed e.g. for conda
     # BLIS where LAPACK is in a separate `liblapack`, or macOS Accelerate
     # where `libLAPACK.dylib` is separate from `libBLAS.dylib`, or reference
     # `libblas` / `liblapack`)
-    if sgemm_result is None or dsyevd_result is None:
+    if not resolved:
         fallback_prefixes = (
             'liblapack', 'lapack', 'libblas', 'blas', 'libmkl', 'mkl_rt',
             'libopenblas', 'libscipy_openblas', 'openblas', 'libflexiblas',
@@ -649,32 +647,21 @@ def _resolve_blas_and_lapack():
                 dynlib = ctypes.CDLL(filepath, mode=_RTLD_NOLOAD)
             except OSError:
                 continue
-            if sgemm_result is None:
-                sgemm_result = _lookup_fortran_symbol(dynlib, 'sgemm')
-            if dsyevd_result is None:
-                dsyevd_result = _lookup_fortran_symbol(dynlib, 'dsyevd')
-            if sgemm_result is not None and dsyevd_result is not None:
+            resolved = resolve(dynlib)
+            if resolved:
                 break
 
-    if (sgemm_result is None or dsyevd_result is None) and \
-            sys.platform != 'win32':
-        process_lib = ctypes.CDLL(None, mode=_RTLD_NOLOAD)
-        if sgemm_result is None:
-            sgemm_result = _lookup_fortran_symbol(process_lib, 'sgemm')
-        if dsyevd_result is None:
-            dsyevd_result = _lookup_fortran_symbol(process_lib, 'dsyevd')
+    if not resolved and sys.platform != 'win32':
+        resolved = resolve(ctypes.CDLL(None, mode=_RTLD_NOLOAD))
 
-    if sgemm_result is None or dsyevd_result is None:
-        missing = [name for name, res in (('sgemm', sgemm_result),
-                                          ('dsyevd', dsyevd_result))
-                   if res is None]
+    if not resolved:
+        missing = [name for name, result in results.items() if result is None]
         error_message = (
             f'could not resolve {", ".join(missing)} from NumPy\'s loaded '
             f'BLAS/LAPACK libraries')
         raise RuntimeError(error_message)
 
-    return blas_name, sgemm_result[0], sgemm_result[1], \
-        dsyevd_result[0], dsyevd_result[1]
+    return blas_name, *itertools.chain.from_iterable(results.values())
 
 
 def brisc_blas():

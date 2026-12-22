@@ -41,6 +41,20 @@ ctypedef void (*sgemm_ilp64_t)(
     const long long*, const float*, const float*, const long long*,
     const float*, const long long*, const float*, float*,
     const long long*, size_t, size_t) noexcept nogil
+ctypedef void (*dgemm_lp64_t)(
+    const char*, const char*, const int*, const int*, const int*,
+    const double*, const double*, const int*, const double*, const int*,
+    const double*, double*, const int*, size_t, size_t) noexcept nogil
+ctypedef void (*dgemm_ilp64_t)(
+    const char*, const char*, const long long*, const long long*,
+    const long long*, const double*, const double*, const long long*,
+    const double*, const long long*, const double*, double*, const long long*,
+    size_t, size_t) noexcept nogil
+ctypedef void (*dpotrf_lp64_t)(
+    const char*, const int*, double*, const int*, int*, size_t) noexcept nogil
+ctypedef void (*dpotrf_ilp64_t)(
+    const char*, const long long*, double*, const long long*, long long*,
+    size_t) noexcept nogil
 ctypedef void (*dsyevd_lp64_t)(
     const char*, const char*, const int*, double*, const int*, double*,
     double*, const int*, int*, const int*, int*, size_t, size_t) \
@@ -49,13 +63,37 @@ ctypedef void (*dsyevd_ilp64_t)(
     const char*, const char*, const long long*, double*,
     const long long*, double*, double*, const long long*, long long*,
     const long long*, long long*, size_t, size_t) noexcept nogil
+ctypedef void (*dsyrk_lp64_t)(
+    const char*, const char*, const int*, const int*, const double*,
+    const double*, const int*, const double*, double*, const int*, size_t,
+    size_t) noexcept nogil
+ctypedef void (*dsyrk_ilp64_t)(
+    const char*, const char*, const long long*, const long long*,
+    const double*, const double*, const long long*, const double*, double*,
+    const long long*, size_t, size_t) noexcept nogil
+ctypedef void (*dtrsm_lp64_t)(
+    const char*, const char*, const char*, const char*, const int*, const int*,
+    const double*, const double*, const int*, double*, const int*, size_t,
+    size_t, size_t, size_t) noexcept nogil
+ctypedef void (*dtrsm_ilp64_t)(
+    const char*, const char*, const char*, const char*, const long long*,
+    const long long*, const double*, const double*, const long long*, double*,
+    const long long*, size_t, size_t, size_t, size_t) noexcept nogil
 
 
 # BLAS/LAPACK function pointers resolved from NumPy's loaded libraries
 cdef void* sgemm_ptr = NULL
 cdef bint sgemm_ilp64 = False
+cdef void* dgemm_ptr = NULL
+cdef bint dgemm_ilp64 = False
+cdef void* dpotrf_ptr = NULL
+cdef bint dpotrf_ilp64 = False
 cdef void* dsyevd_ptr = NULL
 cdef bint dsyevd_ilp64 = False
+cdef void* dsyrk_ptr = NULL
+cdef bint dsyrk_ilp64 = False
+cdef void* dtrsm_ptr = NULL
+cdef bint dtrsm_ilp64 = False
 
 
 # State for `SigintChecker`, shared by all instances
@@ -963,6 +1001,53 @@ def csr_vstack_subset_cols_indptr(list arrays,
     parallel_cumsum(indptr, num_threads)
 
 
+cdef void dgemm(const char transa,
+                const char transb,
+                const int m,
+                const int n,
+                const int k,
+                const double alpha,
+                const double* a,
+                const int lda,
+                const double* b,
+                const int ldb,
+                const double beta,
+                double* c,
+                const int ldc) noexcept nogil:
+    cdef long long m64, n64, k64, lda64, ldb64, ldc64
+
+    if dgemm_ilp64:
+        m64 = m
+        n64 = n
+        k64 = k
+        lda64 = lda
+        ldb64 = ldb
+        ldc64 = ldc
+        (<dgemm_ilp64_t> dgemm_ptr)(
+            &transa, &transb, &m64, &n64, &k64, &alpha, a, &lda64, b, &ldb64,
+            &beta, c, &ldc64, 1, 1)
+        return
+    (<dgemm_lp64_t> dgemm_ptr)(
+        &transa, &transb, &m, &n, &k, &alpha, a, &lda, b, &ldb, &beta, c,
+        &ldc, 1, 1)
+
+
+cdef int dpotrf(const char uplo,
+                const int n,
+                double* a,
+                const int lda) noexcept nogil:
+    cdef int info = 0
+    cdef long long n64, lda64, info64 = 0
+
+    if dpotrf_ilp64:
+        n64 = n
+        lda64 = lda
+        (<dpotrf_ilp64_t> dpotrf_ptr)(&uplo, &n64, a, &lda64, &info64, 1)
+        return <int> info64
+    (<dpotrf_lp64_t> dpotrf_ptr)(&uplo, &n, a, &lda, &info, 1)
+    return info
+
+
 cdef int dsyevd(const char jobz,
                 const char uplo,
                 const int n,
@@ -991,6 +1076,58 @@ cdef int dsyevd(const char jobz,
     if liwork == -1:
         iwork[0] = (<int*> iwork)[0]
     return info
+
+
+cdef void dsyrk(const char uplo,
+                const char trans,
+                const int n,
+                const int k,
+                const double alpha,
+                const double* a,
+                const int lda,
+                const double beta,
+                double* c,
+                const int ldc) noexcept nogil:
+    cdef long long n64, k64, lda64, ldc64
+
+    if dsyrk_ilp64:
+        n64 = n
+        k64 = k
+        lda64 = lda
+        ldc64 = ldc
+        (<dsyrk_ilp64_t> dsyrk_ptr)(
+            &uplo, &trans, &n64, &k64, &alpha, a, &lda64, &beta, c, &ldc64, 1,
+            1)
+        return
+    (<dsyrk_lp64_t> dsyrk_ptr)(
+        &uplo, &trans, &n, &k, &alpha, a, &lda, &beta, c, &ldc, 1, 1)
+
+
+cdef void dtrsm(const char side,
+                const char uplo,
+                const char transa,
+                const char diag,
+                const int m,
+                const int n,
+                const double alpha,
+                const double* a,
+                const int lda,
+                double* b,
+                const int ldb) noexcept nogil:
+    cdef long long m64, n64, lda64, ldb64
+
+    if dtrsm_ilp64:
+        m64 = m
+        n64 = n
+        lda64 = lda
+        ldb64 = ldb
+        (<dtrsm_ilp64_t> dtrsm_ptr)(
+            &side, &uplo, &transa, &diag, &m64, &n64, &alpha, a, &lda64, b,
+            &ldb64, 1, 1, 1, 1)
+        return
+    (<dtrsm_lp64_t> dtrsm_ptr)(
+        &side, &uplo, &transa, &diag, &m, &n, &alpha, a, &lda, b, &ldb, 1, 1,
+        1, 1)
 
 
 def get_count_at_least_threshold_csr(const unsigned_numeric[::1] data,
@@ -1180,13 +1317,31 @@ def has_duplicates(const unsigned long long[::1] values,
 
 def init_blas(const unsigned long long sgemm_address,
               const bint sgemm_is_ilp64,
+              const unsigned long long dgemm_address,
+              const bint dgemm_is_ilp64,
+              const unsigned long long dpotrf_address,
+              const bint dpotrf_is_ilp64,
               const unsigned long long dsyevd_address,
-              const bint dsyevd_is_ilp64):
-    global sgemm_ptr, sgemm_ilp64, dsyevd_ptr, dsyevd_ilp64
+              const bint dsyevd_is_ilp64,
+              const unsigned long long dsyrk_address,
+              const bint dsyrk_is_ilp64,
+              const unsigned long long dtrsm_address,
+              const bint dtrsm_is_ilp64):
+    global sgemm_ptr, sgemm_ilp64, dgemm_ptr, dgemm_ilp64, dpotrf_ptr, \
+        dpotrf_ilp64, dsyevd_ptr, dsyevd_ilp64, dsyrk_ptr, dsyrk_ilp64, \
+        dtrsm_ptr, dtrsm_ilp64
     sgemm_ptr = <void*> sgemm_address
     sgemm_ilp64 = sgemm_is_ilp64
+    dgemm_ptr = <void*> dgemm_address
+    dgemm_ilp64 = dgemm_is_ilp64
+    dpotrf_ptr = <void*> dpotrf_address
+    dpotrf_ilp64 = dpotrf_is_ilp64
     dsyevd_ptr = <void*> dsyevd_address
     dsyevd_ilp64 = dsyevd_is_ilp64
+    dsyrk_ptr = <void*> dsyrk_address
+    dsyrk_ilp64 = dsyrk_is_ilp64
+    dtrsm_ptr = <void*> dtrsm_address
+    dtrsm_ilp64 = dtrsm_is_ilp64
 
 
 cdef class NumaBuffer:
@@ -1620,6 +1775,9 @@ def stdtrit(const double[::1] df,
 
     for i in range(n):
         d = df[i]
+        if i > 0 and d == df[i - 1]:
+            output[i] = output[i - 1]
+            continue
         # Bitwise Inf/NaN check (safe under -Ofast / -ffinite-math-only);
         # limma's `eBayes()` can set `df.total` to Inf (or NaN for degenerate
         # genes)
@@ -1676,11 +1834,14 @@ def stdtrit(const double[::1] df,
             if denom > 0:
                 step /= denom
             x_new = x - step
-            if not (lo < x_new < hi):
-                x_new = 0.5 * (lo + hi)
-            if abs(x_new - x) <= 1e-15 * x:
+            if abs(step) <= 1e-10 * x:
+                # Halley's method converges cubically, so `x_new` is accurate
+                # to machine precision. Check this before the bracket, since
+                # rounding error can put `x_new` slightly outside it.
                 x = x_new
                 break
+            if not (lo < x_new < hi):
+                x_new = 0.5 * (lo + hi)
             x = x_new
 
         output[i] = sign * sqrt(d * (1 - x) / x)

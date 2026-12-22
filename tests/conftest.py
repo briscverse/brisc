@@ -1,7 +1,6 @@
 """Shared fixtures for the brisc test suite."""
 import os
 from pathlib import Path
-import shutil
 import urllib.request
 import pytest
 
@@ -119,13 +118,3 @@ def sc_snn(sc_neighbors):
 @pytest.fixture(scope="session")
 def sc_snn_col(sc_neighbors_col):
     return sc_neighbors_col.shared_neighbors(num_threads=1)
-
-
-@pytest.fixture(scope="session")
-def require_r():
-    # R is installed in CI, so a broken ryp/limma should fail loudly, not skip.
-    if shutil.which("R") is None and shutil.which("Rscript") is None:
-        pytest.skip("R not installed")
-    import ryp
-    ryp.r("suppressMessages(library(limma))")
-    return True

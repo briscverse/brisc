@@ -243,20 +243,6 @@ def unsigned_view(arr: np.ndarray) -> np.ndarray:
     return bitview(arr) if arr.dtype.kind == 'i' else arr
 
 
-def bonferroni(pvalues: pl.Expr) -> pl.Expr:
-    """
-    Performs Bonferroni correction on a polars expression of p-values.
-
-    Args:
-        pvalues: a polars expression; may contain missing data
-
-    Returns:
-        A polars expression of Bonferroni-corrected p-values.
-    """
-    return (pvalues * (pvalues.len() - pvalues.null_count()))\
-        .clip(upper_bound=1)
-
-
 def cast_to_Enum(series: pl.Series, enum_type: pl.Enum) -> pl.Series:
     """
     Cast a polars Enum or Categorical Series to a new Enum type. All values
@@ -712,25 +698,6 @@ def concatenate(arrays: Sequence[np.ndarray] | Sequence[np.ndarray],
                         num_threads=num_threads)
     concatenate_dense(arrays, output, num_threads)
     return output
-
-
-def fdr(pvalues: pl.Expr) -> pl.Expr:
-    """
-    Performs FDR correction on a polars expression of p-values.
-
-    Args:
-        pvalues: a polars expression; may contain missing data
-
-    Returns:
-        A polars expression of FDR q-values.
-    """
-    num_null = pvalues.null_count().cast(pl.Int64)
-    num_non_null = pvalues.len() - pvalues.null_count()
-    reverse_order = pvalues.arg_sort(descending=True, nulls_last=True)
-    return (pvalues.gather(reverse_order) /
-            (pl.int_range(num_non_null, -num_null, -1) / num_non_null))\
-        .cum_min()\
-        .gather(reverse_order.arg_sort())
 
 
 def filter_columns(df: pl.DataFrame,

@@ -4,11 +4,7 @@ description: "Pseudobulk differential expression in brisc: sum each sample's cou
 
 # Differential Expression
 
-This tutorial covers pseudobulk differential expression: summing each sample's counts across all cells of the same cell type, then testing genes for expression differences between conditions with [limma-voom](https://genomebiology.biomedcentral.com/articles/10.1186/gb-2014-15-2-r29). It uses the same ~10 million cell cytokine stimulation dataset as the other tutorials, comparing IFN-gamma-stimulated cells against phosphate-buffered saline (PBS) controls within each cell type. Download it from the [Basic Workflow](basic_workflow.md#dataset) tutorial — the full object, or a subsampled version to follow along on a laptop.
-
-:::{note}
-brisc runs differential expression through **limma**, an R package that isn't installed with brisc by default. Install it before running this tutorial — see [Installation → R packages](../installation.md#r-packages).
-:::
+This tutorial covers pseudobulk differential expression: summing each sample's counts across all cells of the same cell type, then testing genes for expression differences between conditions with brisc's optimized implementation of [limma-voom](https://genomebiology.biomedcentral.com/articles/10.1186/gb-2014-15-2-r29). It uses the same ~10 million cell cytokine stimulation dataset as the other tutorials, comparing IFN-gamma-stimulated cells against phosphate-buffered saline (PBS) controls within each cell type. Download it from the [Basic Workflow](basic_workflow.md#dataset) tutorial — the full object, or a subsampled version to follow along on a laptop.
 
 ## Loading and quality control
 
@@ -183,13 +179,7 @@ By default, R applies the treatment coding above ([`contr.treatment`](https://st
 - `ordinal_columns` — specifies columns whose levels have an order, like dose, timepoint, or severity. Instead of an indicator per category, R fits a trend across the levels ([`contr.poly`](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/contrast.html)): a linear term (`column_name.L`), a quadratic term (`column_name.Q`), and so on, assuming the levels are evenly spaced. For example, a steady dose response shows up in `column_name.L`.
 - `categorical_columns` — specifies integer columns to treat as categorical (treatment-coded) instead of numeric.
 
-To change the coding globally instead, set R's `contrasts` option before calling `de` — to any of [R's contrast-coding schemes](https://stats.oarc.ucla.edu/r/library/r-library-contrast-coding-systems-for-categorical-variables/) (Helmert, sum-to-zero, and so on):
-
-```python
-from ryp import r
-r('options(contrasts = c(unordered = "contr.treatment", '
-  'ordered = "contr.helmert"))')
-```
+To change the coding instead, set the `unordered_contrasts` and `ordered_contrasts` arguments to any of [R's contrast-coding schemes](https://stats.oarc.ucla.edu/r/library/r-library-contrast-coding-systems-for-categorical-variables/) (`'contr.treatment'`, `'contr.sum'`, `'contr.helmert'`, `'contr.poly'`, or `'contr.SAS'`), or change the coding of a single column inside the formula with e.g. `C(donor, contr.sum)`.
 :::
 
 :::{dropdown} Other DE options

@@ -23,26 +23,11 @@ conda is recommended because it sets up the fast MKL BLAS and some of the R pack
 
 ## R packages
 
-brisc's R integration is optional — you need it only for differential expression or for working with Seurat and SingleCellExperiment objects. Skip this section if you do neither.
+brisc's R integration is optional — you need it only for working with Seurat and SingleCellExperiment objects. Skip this section if you don't use them.
 
-It runs through [ryp](https://github.com/Wainberg/ryp), which bridges Python and R via R's arrow package, so arrow is always required. Each feature then adds one package: limma for differential expression, and Seurat or SingleCellExperiment for the corresponding objects.
+It runs through [ryp](https://github.com/Wainberg/ryp), which bridges Python and R via R's arrow package, so arrow is always required. Working with Seurat or SingleCellExperiment objects also requires the corresponding package.
 
 conda handles this for you — `conda install -c conda-forge brisc` installs R, arrow, and Seurat. With pip you do it yourself: install R using [CRAN's per-platform instructions](https://cran.r-project.org), then run `install.packages(c("arrow", "Seurat"))` in an R session.
-
-For differential expression, install limma:
-
-::::{tab-set}
-:::{tab-item} conda (Linux/macOS)
-```bash
-conda install -c bioconda bioconductor-limma
-```
-:::
-:::{tab-item} BiocManager (all platforms)
-```bash
-R -e "if (!require('BiocManager', quietly = TRUE)) install.packages('BiocManager'); BiocManager::install('limma')"
-```
-:::
-::::
 
 For SingleCellExperiment data, install it:
 

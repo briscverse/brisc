@@ -247,6 +247,27 @@ cdef extern from * nogil:
     unsigned count_trailing_zeros(unsigned long long x) noexcept
 
 
+cdef void dgemm(const char transa,
+                const char transb,
+                const int m,
+                const int n,
+                const int k,
+                const double alpha,
+                const double* a,
+                const int lda,
+                const double* b,
+                const int ldb,
+                const double beta,
+                double* c,
+                const int ldc) noexcept nogil
+
+
+cdef int dpotrf(const char uplo,
+                const int n,
+                double* a,
+                const int lda) noexcept nogil
+
+
 cdef int dsyevd(const char jobz,
                 const char uplo,
                 const int n,
@@ -257,6 +278,31 @@ cdef int dsyevd(const char jobz,
                 const int lwork,
                 long long* iwork,
                 const int liwork) noexcept nogil
+
+
+cdef void dsyrk(const char uplo,
+                const char trans,
+                const int n,
+                const int k,
+                const double alpha,
+                const double* a,
+                const int lda,
+                const double beta,
+                double* c,
+                const int ldc) noexcept nogil
+
+
+cdef void dtrsm(const char side,
+                const char uplo,
+                const char transa,
+                const char diag,
+                const int m,
+                const int n,
+                const double alpha,
+                const double* a,
+                const int lda,
+                double* b,
+                const int ldb) noexcept nogil
 
 
 cdef inline (unsigned, unsigned) get_thread_offset(

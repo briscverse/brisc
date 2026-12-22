@@ -1,4 +1,4 @@
-"""Pseudobulk.qc(), library_size(), de() (needs R + limma)."""
+"""Pseudobulk.qc(), library_size(), de()."""
 import pytest
 
 
@@ -24,15 +24,15 @@ def test_library_size(pseudobulk_qc, golden_library_size, num_threads):
 # so pseudobulk by sample and contrast stimulation vs control.
 @pytest.mark.parametrize("group", [None, "treatment"],
                          ids=["ungrouped", "grouped"])
-def test_pseudobulk_qc_library_size_de(sc_qc_col, require_r, group):
-    # de() is single-threaded (no num_threads).
+def test_pseudobulk_qc_library_size_de(sc_qc_col, group):
     res = {}
     for num_threads in (1, 2):
         pb = sc_qc_col.pseudobulk("sample", "cell_type", verbose=False,
                                   num_threads=num_threads)
         pb = pb.qc("treatment", verbose=False)\
                .library_size(num_threads=num_threads)
-        res[num_threads] = pb.de("~treatment", group=group, verbose=False)
+        res[num_threads] = pb.de("~treatment", group=group,
+                                 num_threads=num_threads, verbose=False)
 
     for de in res.values():
         assert not de.table.is_empty()

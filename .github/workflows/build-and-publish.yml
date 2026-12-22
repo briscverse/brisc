@@ -146,11 +146,8 @@ jobs:
               options(repos = c(CRAN = "https://cloud.r-project.org"))
               lib <- Sys.getenv("R_LIBS_USER")
               install.packages(
-                c("arrow", "BiocManager"), lib = lib, type = "binary")
-              BiocManager::install(
-                "limma", lib = lib, type = "binary",
-                update = FALSE, ask = FALSE)
-              library(arrow); library(limma)
+                "arrow", lib = lib, type = "binary")
+              library(arrow)
             ' > "$RUNNER_TEMP/r-install.log" 2>&1 &
             r_pid=$!
           fi
@@ -160,9 +157,7 @@ jobs:
             ${BLAS_SPEC:+"$BLAS_SPEC"}
           )
           if [ "$RUNNER_OS" != Windows ]; then
-            conda_pkgs+=(
-              pytest polars pyarrow ryp -c bioconda bioconductor-limma
-            )
+            conda_pkgs+=(pytest polars pyarrow ryp)
           fi
           micromamba create -y -n brisc -c conda-forge "${conda_pkgs[@]}"
           micromamba activate brisc
