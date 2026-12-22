@@ -1,7 +1,5 @@
 from __future__ import annotations
 import ctypes
-import h5py
-import mmap
 import numpy as np
 import os
 import polars as pl
@@ -10,6 +8,7 @@ import shutil
 import sys
 import warnings
 from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 from itertools import chain, islice
 from pathlib import Path
 from textwrap import fill
@@ -29,9 +28,9 @@ from .utils import array_equal, bincount, cast_to_Enum, check_bounds, \
     ignore_sigint, import_cython, is_in, ix_symmetric, \
     parallel_backproject_2d, parallel_copy, parallel_split_2d, \
     parallel_subset_1d, parallel_subset_2d, plural, process_num_threads, \
-    read_parallel_multiprocessing, sparse_equal, \
-    sparse_major_stack, sparse_minor_stack, subsample, to_tuple, \
-    to_tuple_checked, unsigned_view, INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
+    sparse_equal, sparse_major_stack, sparse_minor_stack, subsample, \
+    to_tuple, to_tuple_checked, unsigned_view, INTEGER_DTYPES, \
+    NUMERIC_DTYPES, X_DTYPES
 from .validated_dict import Obsm, Obsp, Uns, Varm, Varp
 import_cython({
     'cyutils': ('cast', 'check_finite', 'numa_zeros', 'split_by_group'),
@@ -41,7 +40,8 @@ import_cython({
     'pacmap': ('localmap', 'pacmap'),
     'umap': ('umap', 'umap_curve_fit'),
     'harmonize': ('harmony', 'normalize_rows'),
-    'hdf5': ('ArrowLargeStringArray', 'read_all_datasets'),
+    'hdf5': ('HDF5Dataset', 'HDF5Empty', 'HDF5File', 'HDF5Group',
+             'convert_categorical_codes'),
     'hvg': ('group_cells_by_batch', 'hvg', 'rank_hvgs'),
     'kmeans': 'kmeans',
     'knn': ('knn', 'label_transfer', 'sort_clusters', 'invert_permutation'),
@@ -213,13 +213,13 @@ class SingleCell:
                          Seurat and SingleCellExperiment `.rds` files, since
                          the `.rds` file format does not support partial
                          loading.
-            num_threads: the number of threads to use when reading `.h5ad` and
-                         `.h5` files, and the default number of threads to use
-                         for all subsequent operations on this SingleCell
-                         dataset. Also sets the number of threads for this
-                         SingleCell dataset's count matrix, if present. By
-                         default (`num_threads=-1`), use all available cores,
-                         as determined by
+            num_threads: the number of threads to use when reading `.h5ad`,
+                         `.h5Seurat`, `.h5` and `.mtx`/`.mtx.gz` files, and the
+                         default number of threads to use for all subsequent
+                         operations on this SingleCell dataset. Also sets the
+                         number of threads for this SingleCell dataset's count
+                         matrix, if present. By default (`num_threads=-1`), use
+                         all available cores, as determined by
                          [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
 
         Examples:
@@ -510,20 +510,16 @@ class SingleCell:
 
                 # Loading happens in three stages:
                 # 1. Tabulate which HDF5 datasets we need to load (except uns)
-                # 2. "Preload" datasets in parallel, using threads + a custom
-                #    Cython reader for most h5ad files and falling back to
-                #    multiprocessing + shared memory using h5py for h5ad files
-                #    with chunking and/or compression. Variable-length
-                #    (dtype=object) string datasets will only be preloaded when
-                #    using threads, since they are not compatible with shared
-                #    memory. Store the preloaded datasets in a cache.
+                # 2. Load datasets in parallel using threads + our custom
+                #    Cython HDF5 reader (supporting contiguous, chunked, and
+                #    compressed datasets). Store the preloaded datasets in a
+                #    cache.
                 # 3. Assemble the SingleCell dataset, loading from the
                 #    cache if the dataset is there, and otherwise loading
                 #    it single-threaded. uns is always loaded single-threaded.
                 # When loading single-threaded, skip steps 1 and 2.
 
-                h5ad_file = h5py.File(source)
-                try:
+                with HDF5File(source) as h5ad_file:
                     # Determine which `X` and `var` keys to load
                     var_key = 'var'
                     if X is False:
@@ -602,14 +598,14 @@ class SingleCell:
                             load_varp = False
 
                     if num_threads == 1:
-                        preloaded_datasets = {}
+                        loaded_datasets = {}
                     else:
                         # 1. Tabulate which HDF5 datasets need to be loaded
                         datasets_to_load = set()
                         # `X`
                         if load_X:
                             X = h5ad_file[X_key]
-                            if isinstance(X, h5py.Dataset):
+                            if isinstance(X, HDF5Dataset):
                                 datasets_to_load.add(X.name)
                             else:
                                 datasets_to_load.add(X['data'].name)
@@ -629,7 +625,7 @@ class SingleCell:
                         # `obsm`
                         if obsm is None and 'obsm' in h5ad_file:
                             for key, value in h5ad_file['obsm'].items():
-                                if isinstance(value, h5py.Dataset):
+                                if isinstance(value, HDF5Dataset):
                                     datasets_to_load.add(f'obsm/{key}')
                                 else:
                                     SingleCell._tabulate_h5ad_dataframe(
@@ -639,7 +635,7 @@ class SingleCell:
                         # `varm`
                         if varm is None and varm_key in h5ad_file:
                             for key, value in h5ad_file[varm_key].items():
-                                if isinstance(value, h5py.Dataset):
+                                if isinstance(value, HDF5Dataset):
                                     datasets_to_load.add(f'{varm_key}/{key}')
                                 else:
                                     SingleCell._tabulate_h5ad_dataframe(
@@ -660,29 +656,10 @@ class SingleCell:
                                 datasets_to_load.add(value['indices'].name)
                                 datasets_to_load.add(value['indptr'].name)
 
-                        # 2. Preload datasets in parallel.
-                        # If any dataset is chunked or compressed (indicated by
-                        # a `None` `file_offset`), fall back to the
-                        # multiprocessing-based reader. The HDF5 file must be
-                        # closed before `read_parallel_multiprocessing()` to
-                        # avoid the child processes inheriting the HDF5
-                        # library's state associated with the open file handle
-                        # when forking.
-                        datasets_to_preload = \
-                            SingleCell._get_datasets_to_preload(
-                                h5ad_file, datasets_to_load)
-                        if any(dataset[-1] is None
-                               for datasets in datasets_to_preload
-                               for dataset in datasets):
-                            h5ad_file.close()
-                            preloaded_datasets = \
-                                read_parallel_multiprocessing(
-                                    datasets_to_preload, source,
-                                    num_threads=num_threads)
-                            h5ad_file = h5py.File(source)
-                        else:
-                            preloaded_datasets = SingleCell._read_parallel(
-                                datasets_to_preload, source,
+                        # 2. Load datasets in parallel
+                        loaded_datasets = \
+                            h5ad_file.read_datasets_parallel(
+                                datasets_to_load,
                                 num_cells=SingleCell._get_h5ad_num_cells(
                                     h5ad_file),
                                 num_threads=num_threads)
@@ -697,12 +674,12 @@ class SingleCell:
                         self._X = None
                     else:
                         X = h5ad_file[X_key]
-                        if isinstance(X, h5py.Dataset):
+                        if isinstance(X, HDF5Dataset):
                             warning_message = (
                                 f'{X_key!r} is stored as a dense matrix; '
                                 f'auto-converting to a sparse csr_array')
                             warnings.warn(warning_message)
-                            X = SingleCell._read_dataset(X, preloaded_datasets)
+                            X = SingleCell._read_dataset(X, loaded_datasets)
                             self.X = csr_array(X)
                         else:
                             matrix_class = X.attrs['encoding-type'] \
@@ -719,34 +696,34 @@ class SingleCell:
                                     f"'csr_matrix' or 'csc_matrix'")
                                 raise ValueError(error_message)
                             data = SingleCell._read_dataset(
-                                X['data'], preloaded_datasets)
+                                X['data'], loaded_datasets)
                             self.X = array_class((
                                 data,
                                 SingleCell._read_dataset(
-                                    X['indices'], preloaded_datasets),
+                                    X['indices'], loaded_datasets),
                                 SingleCell._read_dataset(
-                                    X['indptr'], preloaded_datasets)),
+                                    X['indptr'], loaded_datasets)),
                                 shape=tuple(
                                     X.attrs['shape'] if 'shape' in X.attrs else
                                     X.attrs['h5sparse_shape']))
 
                     # Load `obs` and `var`
                     self.obs = SingleCell._read_h5ad_dataframe(
-                        h5ad_file, 'obs', preloaded_datasets,
-                        columns=obs_columns)
+                        h5ad_file, 'obs', loaded_datasets,
+                        columns=obs_columns, num_threads=num_threads)
                     self.var = SingleCell._read_h5ad_dataframe(
-                        h5ad_file, var_key, preloaded_datasets,
-                        columns=var_columns)
+                        h5ad_file, var_key, loaded_datasets,
+                        columns=var_columns, num_threads=num_threads)
 
                     # Load `obsm`
                     if obsm is None and 'obsm' in h5ad_file:
                         self.obsm = {
                             key: SingleCell._read_dataset(
-                                     value, preloaded_datasets)
-                                 if isinstance(value, h5py.Dataset)
+                                     value, loaded_datasets)
+                                 if isinstance(value, HDF5Dataset)
                                  else SingleCell._read_h5ad_dataframe(
                                      h5ad_file, f'obsm/{key}',
-                                     preloaded_datasets)
+                                     loaded_datasets)
                             for key, value in h5ad_file['obsm'].items()}
                     else:
                         self.obsm = {}
@@ -755,11 +732,11 @@ class SingleCell:
                     if varm is None and varm_key in h5ad_file:
                         self.varm = {
                             key: SingleCell._read_dataset(
-                                     value, preloaded_datasets)
-                                 if isinstance(value, h5py.Dataset)
+                                     value, loaded_datasets)
+                                 if isinstance(value, HDF5Dataset)
                                  else SingleCell._read_h5ad_dataframe(
                                      h5ad_file, f'{varm_key}/{key}',
-                                     preloaded_datasets)
+                                     loaded_datasets)
                             for key, value in h5ad_file[varm_key].items()}
                     else:
                         self.varm = {}
@@ -771,11 +748,11 @@ class SingleCell:
                                   if value.attrs['encoding-type'] ==
                                      'csr_matrix' else csc_array)(
                                 (SingleCell._read_dataset(
-                                     value['data'], preloaded_datasets),
+                                     value['data'], loaded_datasets),
                                  SingleCell._read_dataset(
-                                     value['indices'], preloaded_datasets),
+                                     value['indices'], loaded_datasets),
                                  SingleCell._read_dataset(
-                                     value['indptr'], preloaded_datasets)),
+                                     value['indptr'], loaded_datasets)),
                                 shape=value.attrs['shape'])
                             for key, value in h5ad_file['obsp'].items()}
                     else:
@@ -788,11 +765,11 @@ class SingleCell:
                                   if value.attrs['encoding-type'] ==
                                      'csr_matrix' else csc_array)(
                                 (SingleCell._read_dataset(
-                                     value['data'], preloaded_datasets),
+                                     value['data'], loaded_datasets),
                                  SingleCell._read_dataset(
-                                     value['indices'], preloaded_datasets),
+                                     value['indices'], loaded_datasets),
                                  SingleCell._read_dataset(
-                                     value['indptr'], preloaded_datasets)),
+                                     value['indptr'], loaded_datasets)),
                                 shape=value.attrs['shape'])
                             for key, value in h5ad_file['varp'].items()}
                     else:
@@ -803,9 +780,6 @@ class SingleCell:
                         self.uns = SingleCell._read_uns(h5ad_file['uns'])
                     else:
                         self.uns = {}
-                finally:
-                    if h5ad_file.id.valid:
-                        h5ad_file.close()
             elif source.endswith('.h5Seurat') or \
                     source.endswith('.h5seurat'):
                 if not os.path.exists(source):
@@ -840,10 +814,9 @@ class SingleCell:
                 # The logic here is similar to `.h5ad` files: preload in
                 # parallel where we can
 
-                h5Seurat_file = h5py.File(source)
-                try:
+                with HDF5File(source) as h5Seurat_file:
                     if num_threads == 1:
-                        preloaded_datasets = {}
+                        loaded_datasets = {}
                     else:
                         # Check that `assay` is an assay in the `.h5Seurat`
                         # file, or set it to `active.assay` if `None`
@@ -894,7 +867,7 @@ class SingleCell:
                                         f'{X_key!r}')
                                     raise ValueError(error_message)
                             X = assay_group[X_key]
-                            if isinstance(X, h5py.Dataset):
+                            if isinstance(X, HDF5Dataset):
                                 datasets_to_load.add(X.name)
                             else:
                                 datasets_to_load.add(X['data'].name)
@@ -930,29 +903,16 @@ class SingleCell:
                                 datasets_to_load.add(value['indices'].name)
                                 datasets_to_load.add(value['indptr'].name)
 
-                        # 2. Preload datasets in parallel
-                        datasets_to_preload = \
-                            SingleCell._get_datasets_to_preload(
-                                h5Seurat_file, datasets_to_load)
-                        if any(dataset[-1] is None
-                               for datasets in datasets_to_preload
-                               for dataset in datasets):
-                            h5Seurat_file.close()
-                            preloaded_datasets = \
-                                read_parallel_multiprocessing(
-                                    datasets_to_preload, source,
-                                    num_threads=num_threads)
-                            h5Seurat_file = h5py.File(source)
-                        else:
-                            meta_data = h5Seurat_file['meta.data']
-                            index_name = meta_data.attrs['_index']
-                            if isinstance(index_name, np.ndarray):
-                                index_name = index_name[0]
-                            preloaded_datasets = \
-                                SingleCell._read_parallel(
-                                    datasets_to_preload, source,
-                                    num_cells=meta_data[index_name].shape[0],
-                                    num_threads=num_threads)
+                        # 2. Load datasets in parallel
+                        meta_data = h5Seurat_file['meta.data']
+                        index_name = meta_data.attrs['_index']
+                        if isinstance(index_name, np.ndarray):
+                            index_name = index_name[0]
+                        loaded_datasets = \
+                            h5Seurat_file.read_datasets_parallel(
+                                datasets_to_load,
+                                num_cells=meta_data[index_name].shape[0],
+                                num_threads=num_threads)
 
                     # 3. Assemble the SingleCell dataset
                     # Check that `assay` is an assay in the `.h5Seurat`
@@ -999,32 +959,32 @@ class SingleCell:
                                     f'X_key than {X_key!r}')
                                 raise ValueError(error_message)
                         X = assay_group[X_key]
-                        if isinstance(X, h5py.Dataset):
+                        if isinstance(X, HDF5Dataset):
                             warning_message = (
                                 f'{X_key!r} is stored as a dense matrix; '
                                 f'auto-converting to a sparse csr_array')
                             warnings.warn(warning_message)
-                            X = SingleCell._read_dataset(X, preloaded_datasets)
+                            X = SingleCell._read_dataset(X, loaded_datasets)
                             self.X = csr_array(X.T)
                         else:
                             data = SingleCell._read_dataset(
-                                X['data'], preloaded_datasets)
+                                X['data'], loaded_datasets)
                             self.X = csr_array((
                                 data,
                                 SingleCell._read_dataset(
-                                    X['indices'], preloaded_datasets),
+                                    X['indices'], loaded_datasets),
                                 SingleCell._read_dataset(
-                                    X['indptr'], preloaded_datasets)),
+                                    X['indptr'], loaded_datasets)),
                                 shape=tuple(X.attrs['dims'][::-1]))
 
                     # Load `obs`
                     self.obs = SingleCell._read_h5Seurat_dataframe(
-                        h5Seurat_file['meta.data'], preloaded_datasets,
+                        h5Seurat_file['meta.data'], loaded_datasets,
                         columns=obs_columns)
 
                     # Load `var`
                     self.var = SingleCell._read_h5Seurat_dataframe(
-                        assay_group['meta.features'], preloaded_datasets,
+                        assay_group['meta.features'], loaded_datasets,
                         columns=var_columns) \
                         if 'meta.features' in assay_group else \
                         pl.Series('feature.names',
@@ -1048,11 +1008,11 @@ class SingleCell:
                         self.obsp = {
                             key: csr_array((
                                 SingleCell._read_dataset(
-                                    value['data'], preloaded_datasets),
+                                    value['data'], loaded_datasets),
                                 SingleCell._read_dataset(
-                                    value['indices'], preloaded_datasets),
+                                    value['indices'], loaded_datasets),
                                 SingleCell._read_dataset(
-                                    value['indptr'], preloaded_datasets)),
+                                    value['indptr'], loaded_datasets)),
                                 shape=value.attrs['dims'][::-1])
                             for key, value in h5Seurat_file['graphs'].items()
                             if value.attrs['assay.used'] == assay}
@@ -1068,9 +1028,6 @@ class SingleCell:
 
                     self.varm = {}
                     self.varp = {}
-                finally:
-                    if h5Seurat_file.id.valid:
-                        h5Seurat_file.close()
             elif source.endswith('.h5'):
                 if not os.path.exists(source):
                     error_message = f'10x .h5 file {source} does not exist'
@@ -1093,10 +1050,9 @@ class SingleCell:
                 # The logic here is similar to `.h5ad` files: preload in
                 # parallel where we can
 
-                h5_file = h5py.File(source)
-                try:
+                with HDF5File(source) as h5_file:
                     if num_threads == 1:
-                        preloaded_datasets = {}
+                        loaded_datasets = {}
                     else:
                         # 1. Tabulate which HDF5 datasets need to be loaded
                         datasets_to_load = set()
@@ -1136,25 +1092,12 @@ class SingleCell:
                                     datasets_to_load.add(
                                         features[column].name)
 
-                        # 2. Preload datasets in parallel
-                        datasets_to_preload = \
-                            SingleCell._get_datasets_to_preload(
-                                h5_file, datasets_to_load)
-                        if any(dataset[-1] is None
-                               for datasets in datasets_to_preload
-                               for dataset in datasets):
-                            h5_file.close()
-                            preloaded_datasets = \
-                                read_parallel_multiprocessing(
-                                    datasets_to_preload, source,
-                                    num_threads=num_threads)
-                            h5_file = h5py.File(source)
-                        else:
-                            preloaded_datasets = \
-                                SingleCell._read_parallel(
-                                    datasets_to_preload, source,
-                                    num_cells=matrix['barcodes'].shape[0],
-                                    num_threads=num_threads)
+                        # 2. Load datasets in parallel
+                        loaded_datasets = \
+                            h5_file.read_datasets_parallel(
+                                datasets_to_load,
+                                num_cells=matrix['barcodes'].shape[0],
+                                num_threads=num_threads)
 
                     # 3. Assemble the SingleCell dataset
                     matrix = h5_file['matrix']
@@ -1164,11 +1107,11 @@ class SingleCell:
                     if X is None:
                         self.X = csr_array((
                             SingleCell._read_dataset(
-                                matrix['data'], preloaded_datasets),
+                                matrix['data'], loaded_datasets),
                             SingleCell._read_dataset(
-                                matrix['indices'], preloaded_datasets),
+                                matrix['indices'], loaded_datasets),
                             SingleCell._read_dataset(
-                                matrix['indptr'], preloaded_datasets)),
+                                matrix['indptr'], loaded_datasets)),
                             shape=tuple(matrix['shape'][:][::-1]))
                     elif X is False:
                         self._X = None
@@ -1199,7 +1142,7 @@ class SingleCell:
                              if column in features]
                     self.var = pl.DataFrame([
                         pl.Series(column, SingleCell._read_dataset(
-                            features[column], preloaded_datasets))
+                            features[column], loaded_datasets))
                         .cast(pl.String) for column in var_columns])
 
                     self.obsm = {}
@@ -1207,9 +1150,6 @@ class SingleCell:
                     self.obsp = {}
                     self.varp = {}
                     self.uns = {}
-                finally:
-                    if h5_file.id.valid:
-                        h5_file.close()
             elif source.endswith('.mtx') or source.endswith('.mtx.gz'):
                 if not os.path.exists(source):
                     error_message = f'10x file {source} does not exist'
@@ -1292,7 +1232,7 @@ class SingleCell:
                             f'when loading a 10 .mtx or .mtx.gz file, '
                             f'{prop_name} must be None')
                         raise ValueError(error_message)
-                from scipy.io import mmread
+                from scipy.io import _fast_matrix_market, mmread
 
                 # Load `obs` and `var`
                 obs_df = pl.read_csv(barcode_file, has_header=False,
@@ -1317,7 +1257,13 @@ class SingleCell:
 
                 # Load `X`
                 if X is None:
-                    self.X = csr_array(mmread(source).T.tocsr())
+                    # `mmread()` uses all available cores by default
+                    original_num_threads = _fast_matrix_market.PARALLELISM
+                    try:
+                        _fast_matrix_market.PARALLELISM = num_threads
+                        self.X = csr_array(mmread(source).T.tocsr())
+                    finally:
+                        _fast_matrix_market.PARALLELISM = original_num_threads
                 elif X is False:
                     self._X = None
                 else:
@@ -1664,18 +1610,18 @@ class SingleCell:
         self._uns = Uns(uns)
 
     @staticmethod
-    def _read_uns(uns_group: h5py.Group) -> UnsDict:
+    def _read_uns(uns_group: HDF5Group) -> UnsDict:
         """
         Recursively load `uns` from an `.h5ad` file.
 
         Args:
-            uns_group: `uns` as an `h5py.Group`
+            uns_group: `uns` as an `HDF5Group`
 
         Returns:
             The loaded `uns`.
         """
         return {key: SingleCell._read_uns(value)
-                     if isinstance(value, h5py.Group) else
+                     if isinstance(value, HDF5Group) else
                      None if value.shape is None else
                      ((pl.Series(value[:]).cast(pl.String).to_numpy()
                        if value.ndim == 1 else
@@ -1687,7 +1633,7 @@ class SingleCell:
                 for key, value in uns_group.items()}
 
     @staticmethod
-    def _read_h5Seurat_uns_value(value: h5py.Dataset) -> UnsItem:
+    def _read_h5Seurat_uns_value(value: HDF5Dataset) -> UnsItem:
         if value.shape is None:
             return None
         if value.dtype == object:
@@ -1709,32 +1655,32 @@ class SingleCell:
         return value[:]
 
     @staticmethod
-    def _read_h5Seurat_uns(uns_group: h5py.Group) -> UnsDict:
+    def _read_h5Seurat_uns(uns_group: HDF5Group) -> UnsDict:
         """
         Recursively load `uns` (i.e. `misc`) from an `.h5Seurat` file.
 
         Args:
-            uns_group: `uns` as an `h5py.Group`
+            uns_group: `uns` as an `HDF5Group`
 
         Returns:
             The loaded `uns`.
         """
         return {key: SingleCell._read_h5Seurat_uns(value)
-                     if isinstance(value, h5py.Group) else
+                     if isinstance(value, HDF5Group) else
                      SingleCell._read_h5Seurat_uns_value(value)
                 for key, value in uns_group.items()}
 
     @staticmethod
     def _save_uns(uns: UnsDict,
-                  uns_group: h5py.Group,
-                  h5ad_file: h5py.File) -> None:
+                  uns_group: Any,
+                  h5ad_file: HDF5File) -> None:
         """
         Recursively save `uns` to an `.h5ad` file.
 
         Args:
             uns: an `uns` dictionary
-            uns_group: `uns` as an `h5py.Group`
-            h5ad_file: an `h5py.File` open in write mode
+            uns_group: `uns` as an HDF5 group
+            h5ad_file: an `HDF5File` open in write mode
         """
         uns_group.attrs['encoding-type'] = 'dict'
         uns_group.attrs['encoding-version'] = '0.1.0'
@@ -1743,19 +1689,13 @@ class SingleCell:
                 SingleCell._save_uns(value, uns_group.create_group(key),
                                      h5ad_file)
             elif value is None:
-                dataset = uns_group.create_dataset(key, data=h5py.Empty('f'))
+                dataset = uns_group.create_dataset(key, data=HDF5Empty('f'))
                 dataset.attrs['encoding-type'] = 'null'
                 dataset.attrs['encoding-version'] = '0.1.0'
             elif isinstance(value, np.ndarray):
-                if value.dtype.kind == 'U':
-                    dataset = uns_group.create_dataset(
-                        key, data=value.astype(object),
-                        dtype=h5py.string_dtype())
-                    encoding_type = 'string-array'
-                else:
-                    dataset = uns_group.create_dataset(key, data=value)
-                    encoding_type = 'string-array' if value.dtype == object \
-                        else 'array'
+                dataset = uns_group.create_dataset(key, data=value)
+                encoding_type = 'string-array' \
+                    if value.dtype.kind in ('U', 'O') else 'array'
                 dataset.attrs['encoding-type'] = encoding_type
                 dataset.attrs['encoding-version'] = '0.2.0'
             elif isinstance(value, (str, np.str_)):
@@ -1769,16 +1709,16 @@ class SingleCell:
 
     @staticmethod
     def _save_h5Seurat_uns(uns: UnsDict,
-                           misc_group: h5py.Group,
-                           h5Seurat_file: h5py.File) -> None:
+                           misc_group: Any,
+                           h5Seurat_file: HDF5File) -> None:
         """
         Recursively save `uns` (i.e. `misc`) to an `.h5Seurat` file. Only
         string values will be saved.
 
         Args:
             uns: an `uns` dictionary
-            misc_group: `uns` as an `h5py.Group`
-            h5Seurat_file: an `h5py.File` open in write mode
+            misc_group: `uns` as an HDF5 group
+            h5Seurat_file: an `HDF5File` open in write mode
         """
         for key, value in uns.items():
             if isinstance(value, dict):
@@ -1917,100 +1857,28 @@ class SingleCell:
                           num_threads=num_threads)
 
     @staticmethod
-    def _get_datasets_to_preload(hdf5_file: h5py.File,
-                                 datasets_to_load: set[str]) -> \
-            tuple[list[tuple[str, tuple[int, ...], np.dtype, int | None]],
-                  list[tuple[str, tuple[int, ...], np.dtype, int | None]]]:
-        """
-        Given the names of datasets that need to be loaded, stratify into
-        fixed-length datasets (numeric or fixed-length string data) and
-        variable-length string datasets (dtype == object). Also get each
-        dataset's offset within the hdf5 file.
-
-        Args:
-            hdf5_file: an `h5py.File` open in read mode
-            datasets_to_load: the set of datasets to be loaded
-
-        Returns:
-            Two lists of `(name, shape, dtype, file_offset)` tuples of datasets
-            to preload: the first is for fixed-width datasets (numeric and
-            fixed-length strings), the second for variable-length string
-            datasets. `file_offset` is the byte offset of the dataset's
-            contiguous storage in the file, or `None` if the dataset is chunked
-            and/or compressed. If `None` for any dataset, we will use the
-            multiprocessing-based parallel reader rather than the thread-based
-            one.
-        """
-        fixed_datasets = []
-        vlen_datasets = []
-        for key in datasets_to_load:
-            dataset = hdf5_file[key]
-            # Fixed-length SPACEPAD strings require HDF5's padding conversion,
-            # so let `_read_dataset()` read them via h5py instead of raw pread
-            if dataset.dtype.kind == 'S' and \
-                    dataset.id.get_type().get_strpad() == \
-                    h5py.h5t.STR_SPACEPAD:
-                continue
-            file_offset = dataset.id.get_offset()
-            dataset_info = \
-                dataset.name, dataset.shape, dataset.dtype, file_offset
-            if dataset.dtype.kind == 'O':
-                vlen_datasets.append(dataset_info)
-            else:
-                fixed_datasets.append(dataset_info)
-        return fixed_datasets, vlen_datasets
-
-    @staticmethod
-    def _read_dataset(dataset: h5py.Dataset,
-                      preloaded_datasets: dict[str, np.ndarray]) -> \
+    def _read_dataset(dataset: HDF5Dataset,
+                      loaded_datasets: dict[str, np.ndarray]) -> \
             np.ndarray:
         """
-        Read an HDF5 dataset into a NumPy array, if not already preloaded.
-        Read in ~32-MB chunks, to allow KeyboardInterrupts.
+        Read an HDF5 dataset into a NumPy array (or polars String Series if
+        preloaded), if not already loaded.
 
         Args:
             dataset: the dataset to read
-            preloaded_datasets: a dictionary of preloaded datasets. If `key` is
+            loaded_datasets: a dictionary of loaded datasets. If `key` is
                                 present, load it from there instead of the
                                 HDF5 file.
 
         Returns:
-            A 1D NumPy array with the contents of the dataset.
+            The contents of the dataset.
         """
         dataset_name = dataset.name
-        if dataset_name in preloaded_datasets:
-            return preloaded_datasets[dataset_name]
-
-        # Fast path for datasets under 32 MB
+        if dataset_name in loaded_datasets:
+            return loaded_datasets[dataset_name]
         if not dataset.shape:
             return dataset[()]
-        elif dataset.size * dataset.dtype.itemsize <= 33_554_432:
-            return dataset[:]
-
-        # Calculate how many rows fit into 32 MB, minimum 1
-        step = max(1, 33_554_432 // (
-            int(np.prod(dataset.shape[1:])) * dataset.dtype.itemsize))
-
-        # Align reading to HDF5 internal chunks
-        if dataset.chunks is not None:
-            step = max(dataset.chunks[0], (
-                step // dataset.chunks[0]) * dataset.chunks[0])
-
-        result = np.empty(dataset.shape, dtype=dataset.dtype)
-
-        # To avoid "Exception ignored while calling weakref callback" errors,
-        # avoid raising KeyboardInterrupts during reading. Instead, just store
-        # that an interrupt happened and raise it in between reading chunks.
-        interrupted = []
-        with ignore_sigint(lambda *_: interrupted.append(True)):
-            for start in range(0, dataset.shape[0], step):
-                end = min(start + step, dataset.shape[0])
-                # `read_direct()` skips temporary array allocation overhead
-                dataset.read_direct(result, np.s_[start:end],
-                                    np.s_[start:end])
-                if interrupted:
-                    raise KeyboardInterrupt
-        return result
+        return dataset[:]
 
     @staticmethod
     def _pandas_to_polars(df: 'pd.DataFrame',
@@ -2060,20 +1928,20 @@ class SingleCell:
         return pl.DataFrame(columns)
 
     @staticmethod
-    def _get_h5ad_num_cells(h5ad_file: h5py.File) -> int:
+    def _get_h5ad_num_cells(h5ad_file: HDF5File) -> int:
         """
         Infer the number of cells in an `.h5ad` file from its `obs` dataframe.
 
         Args:
-            h5ad_file: an `h5py.File` open in read mode
+            h5ad_file: an `HDF5File` open in read mode
 
         Returns:
             The number of cells in the `.h5ad` file.
         """
         obs_group = h5ad_file['obs']
-        if isinstance(obs_group, h5py.Group):
+        if isinstance(obs_group, HDF5Group):
             index_col = obs_group[obs_group.attrs['_index']]
-            if isinstance(index_col, h5py.Group):
+            if isinstance(index_col, HDF5Group):
                 if 'codes' in index_col:
                     # Categorical encoding (AnnData v0.2.0+)
                     return index_col['codes'].shape[0]
@@ -2088,227 +1956,8 @@ class SingleCell:
             return obs_group.shape[0]
 
     @staticmethod
-    def _read_parallel(datasets_to_preload: tuple[
-                           list[tuple[str, tuple[int, ...], np.dtype,
-                                int | None]],
-                           list[tuple[str, tuple[int, ...], np.dtype,
-                                int | None]]],
-                       filename: str,
-                       *,
-                       num_cells: int,
-                       num_threads: int | np.integer) -> \
-            dict[str, np.ndarray | pl.Series]:
-        """
-        Read a sequence of HDF5 datasets into a dictionary of 1D NumPy arrays
-        (or polars String Series, for variable-length strings) in parallel.
-
-        Optimized for the common case of unchunked, uncompressed datasets: uses
-        `pread()` with OpenMP threads to bypass HDF5's single-threaded I/O.
-
-        Variable-length string datasets are read by parsing HDF5's global heap
-        format directly, avoiding both HDF5's global lock and the overhead of
-        creating Python string objects. The result is a polars String Series
-        backed by Arrow.
-
-        All datasets ≥ `num_cells` elements are loaded with per-thread byte
-        slices, so that Linux's first-touch NUMA policy distributes pages
-        across NUMA nodes in the same pattern as downstream `prange` over
-        cells. Smaller datasets are split into ~1 MiB chunks and distributed
-        among threads via best-fit decreasing bin-packing.
-
-        Args:
-            datasets_to_preload: two lists of (name, shape, dtype, file_offset)
-                                 tuples of datasets to preload: the first is
-                                 for fixed-width datasets, the second for
-                                 variable-length string datasets. file_offset
-                                 is None for chunked/compressed datasets.
-            filename: the HDF5 filename
-            num_cells: the number of cells (observations) in the dataset;
-                       datasets of at least `num_cells` in size will be loaded
-                       in a NUMA-aware way across all threads, while smaller
-                       datasets will undergo chunk-based loading
-            num_threads: the number of threads (or processes, in the fallback)
-                         to spawn when reading
-
-        Returns:
-            A dictionary mapping dataset names to their contents: 1D NumPy
-            arrays for fixed-width datasets, and polars String Series for
-            variable-length string datasets.
-        """
-        fixed_datasets, vlen_datasets = datasets_to_preload
-
-        if len(fixed_datasets) == 0 and len(vlen_datasets) == 0:
-            return {}
-
-        result = {}
-
-        # Allocate arrays for fixed-width datasets and separate into large
-        # (≥ num_cells elements, loaded in a NUMA-aware way across all
-        # threads) and small (loaded in ~1 MiB chunks, bin-packed among
-        # threads)
-        large_fixed_arrays = []
-        large_fixed_file_offsets = []
-        small_fixed_info = []
-        total_small_bytes = 0
-        for name, shape, dtype, file_offset in fixed_datasets:
-            if np.prod(shape) >= num_cells:
-                array = numa_zeros(shape, dtype=dtype, num_threads=num_threads)
-                large_fixed_arrays.append(array)
-                large_fixed_file_offsets.append(file_offset)
-            else:
-                array = np.empty(shape, dtype=dtype)
-                rows = shape[0]
-                bytes_per_row = int(np.prod(shape[1:])) * dtype.itemsize
-                bytes_per_dataset = rows * bytes_per_row
-                small_fixed_info.append((array, file_offset, rows,
-                                         bytes_per_row, bytes_per_dataset))
-                total_small_bytes += bytes_per_dataset
-            result[name] = array
-
-        large_fixed_file_offsets = np.array(large_fixed_file_offsets,
-                                            dtype=np.uint64)
-
-        # Bin-pack small fixed-width datasets among threads using a best-fit
-        # decreasing (BFD) bin-packing algorithm
-        page_size = 16_384 if sys.platform == 'darwin' else 4096
-        target = (total_small_bytes + num_threads - 1) // num_threads
-        target = min(max(target, 4_194_304), 67_108_864)  # 4 MB to 64 MB
-        target = (target // page_size) * page_size or \
-            page_size  # multiple of `page_size` bytes
-
-        task_records = []
-        for array, file_offset, rows, bytes_per_row, bytes_per_dataset \
-                in small_fixed_info:
-            destination_base = array.ctypes.data
-            if bytes_per_dataset <= target:
-                task_records.append((bytes_per_dataset, file_offset,
-                                     destination_base))
-            else:
-                for byte_start in range(0, bytes_per_dataset, target):
-                    chunk_bytes = min(target, bytes_per_dataset - byte_start)
-                    task_records.append((chunk_bytes, file_offset + byte_start,
-                                         destination_base + byte_start))
-        task_records.sort(reverse=True)
-
-        tasks_by_thread = [[] for _ in range(num_threads)]
-        loads = np.zeros(num_threads, dtype=np.int64)
-        for chunk_bytes, chunk_file_offset, chunk_destination in task_records:
-            best_slack = None
-            for index, load in enumerate(loads):
-                slack = target - (load + chunk_bytes)
-                if slack >= 0 and (best_slack is None or slack < best_slack):
-                    best_index = index
-                    best_slack = slack
-            if best_slack is None:
-                best_index = loads.argmin()
-            tasks_by_thread[best_index].append(
-                (chunk_file_offset, chunk_destination, chunk_bytes))
-            loads[best_index] += chunk_bytes
-
-        # Flatten per-thread tasks into arrays for Cython
-        chunk_file_offsets = []
-        chunk_byte_sizes = []
-        chunk_destinations = []
-        chunk_thread_boundaries = [0]
-        for thread in range(num_threads):
-            for chunk_file_offset, chunk_destination, chunk_bytes \
-                    in tasks_by_thread[thread]:
-                chunk_file_offsets.append(chunk_file_offset)
-                chunk_byte_sizes.append(chunk_bytes)
-                chunk_destinations.append(chunk_destination)
-            chunk_thread_boundaries.append(len(chunk_file_offsets))
-
-        chunk_file_offsets = np.array(chunk_file_offsets, dtype=np.uint64)
-        chunk_byte_sizes = np.array(chunk_byte_sizes, dtype=np.uint64)
-        chunk_destinations = np.array(chunk_destinations, dtype=np.uint64)
-        chunk_thread_boundaries = \
-            np.array(chunk_thread_boundaries, dtype=np.uint64)
-
-        # Prepare for variable-length string loading
-        num_vlen_datasets = len(vlen_datasets)
-        vlen_num_strings = np.empty(num_vlen_datasets, dtype=np.uint64)
-        vlen_file_offsets = np.empty(num_vlen_datasets, dtype=np.uint64)
-        if num_vlen_datasets > 0:
-            with h5py.File(filename) as hdf5_file:
-                offset_size, length_size = \
-                    hdf5_file.id.get_create_plist().get_sizes()
-                base_address = hdf5_file.userblock_size
-            for index, (name, shape, dtype, file_offset) in \
-                    enumerate(vlen_datasets):
-                vlen_num_strings[index] = np.prod(shape)
-                vlen_file_offsets[index] = file_offset
-        else:
-            offset_size = length_size = base_address = 0
-
-        # Open the file and read the datasets. Direct reads (`O_DIRECT`) bypass
-        # the page cache, giving a several-fold speedup on NFS filesystems.
-        # However, certain file systems (Lustre < 2.16, ext4, xfs, etc.) only
-        # support direct reads that are aligned to a multiple of e.g. 4096
-        # bytes. Thus, we first probe the filesystem with a deliberately
-        # unaligned direct read, and use `O_DIRECT` only if the probe succeeds,
-        # falling back to buffered reading if it fails.
-        fd = -1
-        direct = False
-        try:
-            if hasattr(os, 'O_DIRECT'):
-                try:
-                    candidate = os.open(filename, os.O_RDONLY | os.O_DIRECT)
-                except OSError:
-                    # Some filesystems (tmpfs, some overlay/FUSE mounts) reject
-                    # O_DIRECT at open() time
-                    candidate = -1
-                if candidate != -1:
-                    # Probe: force all three O_DIRECT alignment axes to be
-                    # unaligned at once - file offset (1), length (1), and
-                    # destination buffer. An mmap region is page-aligned, so
-                    # reading into buf[1:2] guarantees an unaligned memory
-                    # address.
-                    probe_buffer = mmap.mmap(-1, 4096)
-                    try:
-                        os.preadv(candidate,
-                                  [memoryview(probe_buffer)[1:2]], 1)
-                        fd = candidate
-                        direct = True
-                    except OSError:
-                        os.close(candidate)
-                    finally:
-                        probe_buffer.close()
-            if fd == -1:
-                fd = os.open(filename, os.O_RDONLY)
-            if sys.platform == 'darwin':
-                # macOS equivalent of `O_DIRECT`; no alignment constraints
-                import fcntl
-                fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
-            if not direct and hasattr(os, 'posix_fadvise'):
-                # Buffered fallback path only: `posix_fadvise()` is a
-                # page-cache hint and is a no-op under O_DIRECT. Use
-                # `POSIX_FADV_SEQUENTIAL` because the gain on the large
-                # fixed-width datasets likely outweighs the cost on the small
-                # scattered vlen header reads.
-                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
-            vlen_offsets_out, vlen_data_out = read_all_datasets(
-                fd, large_fixed_arrays, large_fixed_file_offsets,
-                chunk_file_offsets, chunk_byte_sizes, chunk_destinations,
-                chunk_thread_boundaries, vlen_file_offsets, vlen_num_strings,
-                length_size, offset_size, num_threads, base_address)
-        finally:
-            if fd != -1:
-                os.close(fd)
-
-        for dataset_index, dataset in enumerate(vlen_datasets):
-            output_offsets = vlen_offsets_out[dataset_index]
-            output_data = vlen_data_out[dataset_index]
-            num_strings = vlen_num_strings[dataset_index]
-            name = dataset[0]
-            result[name] = pl.from_arrow(
-                ArrowLargeStringArray(output_offsets, output_data,
-                                      num_strings))
-
-        return result
-
-    @staticmethod
     def _tabulate_h5ad_dataframe(
-            h5ad_file: h5py.File,
+            h5ad_file: HDF5File,
             key: str,
             datasets_to_load: set[str],
             *,
@@ -2320,7 +1969,7 @@ class SingleCell:
         specified.
 
         Args:
-            h5ad_file: an `h5py.File` open in read mode
+            h5ad_file: an `HDF5File` open in read mode
             key: the key to be loaded as a DataFrame, e.g. `'obs'` or `'var'`
             datasets_to_load: the set of required datasets, which will be
                               modified by this function
@@ -2333,7 +1982,7 @@ class SingleCell:
 
         # Special case: the entire `obs` or `var` may rarely be a single NumPy
         # structured array (`dtype=void`)
-        if isinstance(group, h5py.Dataset) and \
+        if isinstance(group, HDF5Dataset) and \
                 np.issubdtype(group.dtype, np.void):
             datasets_to_load.add(key)
             return
@@ -2368,7 +2017,7 @@ class SingleCell:
                 if not unnested else (('_index', group),):
             encoding_type = value.attrs.get('encoding-type')
             if encoding_type == 'categorical' or (
-                    isinstance(value, h5py.Group) and all(
+                    isinstance(value, HDF5Group) and all(
                     key == 'categories' or key == 'codes'
                     for key in value.keys())) or 'categories' in value.attrs:
 
@@ -2388,7 +2037,7 @@ class SingleCell:
                 # integer or Boolean arrays
                 if category_encoding_type == 'nullable-integer' or \
                         category_encoding_type == 'nullable-boolean' or (
-                        isinstance(category_object, h5py.Group) and all(
+                        isinstance(category_object, HDF5Group) and all(
                         key == 'values' or key == 'mask'
                         for key in category_object.keys())):
                     datasets_to_load.add(category_object['values'].name)
@@ -2397,13 +2046,13 @@ class SingleCell:
                     datasets_to_load.add(category_object.name)
             elif encoding_type == 'nullable-integer' or \
                     encoding_type == 'nullable-boolean' or (
-                    isinstance(value, h5py.Group) and all(
+                    isinstance(value, HDF5Group) and all(
                     key == 'values' or key == 'mask' for key in value.keys())):
                 datasets_to_load.add(value['values'].name)
                 datasets_to_load.add(value['mask'].name)
             elif encoding_type == 'array' or \
                     encoding_type == 'string-array' or \
-                    isinstance(value, h5py.Dataset):
+                    isinstance(value, HDF5Dataset):
                 datasets_to_load.add(value.name)
             else:
                 encoding = f'encoding-type {encoding_type!r}' \
@@ -2418,23 +2067,24 @@ class SingleCell:
                     raise ValueError(error_message)
 
     @staticmethod
-    def _read_h5ad_dataframe(h5ad_file: h5py.File,
+    def _read_h5ad_dataframe(h5ad_file: HDF5File,
                              key: str,
-                             preloaded_datasets: dict[str,
-                                                      np.ndarray],
+                             loaded_datasets: dict[str,
+                                                   np.ndarray],
                              *,
-                             columns: str | Sequence[str] | None = None) \
+                             columns: str | Sequence[str] | None = None,
+                             num_threads: int = 1) \
             -> pl.DataFrame:
         """
         Load `obs` or `var` from an `.h5ad` file as a polars DataFrame.
 
-        Enum casts and Binary-to-String casts are deferred and applied in a
-        single lazy pass, allowing polars to parallelize them across columns.
+        Enum casts and Binary-to-String casts are deferred, so that they can be
+        parallelized across columns.
 
         Args:
-            h5ad_file: an `h5py.File` open in read mode
+            h5ad_file: an `HDF5File` open in read mode
             key: the key to load as a DataFrame, e.g. `'obs'` or `'var'`
-            preloaded_datasets: a dictionary of preloaded datasets
+            loaded_datasets: a dictionary of loaded datasets
             columns: the column(s) of the DataFrame to load; the index column
                      is always loaded as the first column, regardless of
                      whether it is specified here, and then the remaining
@@ -2448,7 +2098,7 @@ class SingleCell:
 
         # Special case: the entire `obs` or `var` may rarely be a single NumPy
         # structured array (`dtype=void`)
-        if isinstance(group, h5py.Dataset) and \
+        if isinstance(group, HDF5Dataset) and \
                 np.issubdtype(group.dtype, np.void):
             data = pl.from_numpy(group[:])
             data = data.with_columns(pl.col(pl.Binary).cast(pl.String))
@@ -2479,18 +2129,18 @@ class SingleCell:
                             f'{column!r} is not a column of {key}'
                         raise ValueError(error_message)
 
-        # Create the DataFrame. Enum casts are deferred and applied in a
-        # single lazy pass at the end, so that polars can parallelize them
-        # across columns.
+        # Create the DataFrame. Enum casts are deferred and run in parallel
+        # via `ThreadPoolExecutor` (Polars's `with_columns` executes `cat.to`
+        # sequentially across columns).
         data = {}
-        deferred_casts = []
+        deferred_enum_casts = []
 
         for column, value in ((column, group[column]) for column in
                               chain((group.attrs['_index'],), columns)) \
                 if not unnested else (('_index', group),):
             encoding_type = value.attrs.get('encoding-type')
             if encoding_type == 'categorical' or (
-                    isinstance(value, h5py.Group) and all(
+                    isinstance(value, HDF5Group) and all(
                     key == 'categories' or key == 'codes'
                     for key in value.keys())) or 'categories' in value.attrs:
 
@@ -2500,25 +2150,25 @@ class SingleCell:
                     category_object = h5ad_file[value.attrs['categories']]
                     category_encoding_type = None
                     codes = SingleCell._read_dataset(
-                        value, preloaded_datasets)
+                        value, loaded_datasets)
                 else:
                     category_object = value['categories']
                     category_encoding_type = \
                         category_object.attrs.get('encoding-type')
                     codes = SingleCell._read_dataset(
-                        value['codes'], preloaded_datasets)
+                        value['codes'], loaded_datasets)
 
                 # Sometimes, the categories are themselves nullable
                 # integer or Boolean arrays
                 if category_encoding_type == 'nullable-integer' or \
                         category_encoding_type == 'nullable-boolean' or (
-                        isinstance(category_object, h5py.Group) and all(
+                        isinstance(category_object, HDF5Group) and all(
                         key == 'values' or key == 'mask'
                         for key in category_object.keys())):
                     values = SingleCell._read_dataset(
-                        category_object['values'], preloaded_datasets)
+                        category_object['values'], loaded_datasets)
                     cat_mask = SingleCell._read_dataset(
-                        category_object['mask'], preloaded_datasets)
+                        category_object['mask'], loaded_datasets)
                     if len(values) == 0:
                         data[column] = pl.repeat(
                             None, len(codes), dtype=pl.Series(values).dtype,
@@ -2533,16 +2183,16 @@ class SingleCell:
                             data[column] = data[column].set(mask, None)
                     continue
                 categories = SingleCell._read_dataset(
-                    category_object, preloaded_datasets)
-                mask = pl.Series(codes == -1)
-                has_missing = mask.any()
+                    category_object, loaded_datasets)
 
                 # polars does not (as of version 1.0) support Categoricals
                 # or Enums with non-string categories, so if the categories
                 # are not strings, just map the codes to the categories.
                 if category_encoding_type == 'array' or (
-                        isinstance(category_object, h5py.Dataset) and
+                        isinstance(category_object, HDF5Dataset) and
                         category_object.dtype != object):
+                    has_missing = len(codes) > 0 and bool(codes.min() < 0)
+                    mask = pl.Series(codes == -1) if has_missing else None
                     if len(categories) == 0:
                         data[column] = pl.repeat(
                             None, len(codes),
@@ -2555,18 +2205,23 @@ class SingleCell:
                         if has_missing:
                             data[column] = data[column].set(mask, None)
                 elif category_encoding_type == 'string-array' or (
-                        isinstance(category_object, h5py.Dataset) and
+                        isinstance(category_object, HDF5Dataset) and
                         category_object.dtype == object):
-                    enum_type = \
-                        pl.Enum(pl.Series(categories).cast(pl.String))
-                    if has_missing:
-                        codes[mask] = 0
-                    data[column] = pl.Series(
-                        codes,
-                        dtype=pl.Series(dtype=enum_type).to_physical().dtype)
-                    if has_missing:
-                        data[column] = data[column].set(mask, None)
-                    deferred_casts.append(pl.col(column).cat.to(enum_type))
+                    cat_series = pl.Series(categories).cast(pl.String)
+                    enum_type = pl.Enum(cat_series)
+                    num_categories = len(cat_series)
+                    if codes.dtype not in (np.int8, np.int16, np.int32,
+                                           np.int64):
+                        codes = codes.astype(np.int64)
+                    physical = numa_zeros(
+                        len(codes),
+                        np.uint8 if num_categories <= 256 else
+                        np.uint16 if num_categories <= 65536 else np.uint32,
+                        num_threads=num_threads)
+                    data[column] = convert_categorical_codes(
+                        np.ascontiguousarray(codes)
+                          .view(f'u{codes.itemsize}'), physical, num_threads)
+                    deferred_enum_casts.append((column, enum_type))
                 else:
                     encoding = \
                         f'encoding-type {category_encoding_type!r}' \
@@ -2578,25 +2233,25 @@ class SingleCell:
                     raise ValueError(error_message)
             elif encoding_type == 'nullable-integer' or \
                     encoding_type == 'nullable-boolean' or (
-                    isinstance(value, h5py.Group) and all(
+                    isinstance(value, HDF5Group) and all(
                     key == 'values' or key == 'mask'
                     for key in value.keys())):
                 values = SingleCell._read_dataset(
-                    value['values'], preloaded_datasets)
+                    value['values'], loaded_datasets)
                 mask = SingleCell._read_dataset(
-                    value['mask'], preloaded_datasets)
+                    value['mask'], loaded_datasets)
                 data[column] = pl.Series(values).set(
                     pl.Series(mask), None)
             elif encoding_type == 'array' or (
-                    isinstance(value, h5py.Dataset) and
+                    isinstance(value, HDF5Dataset) and
                     value.dtype != object):
                 data[column] = pl.Series(SingleCell._read_dataset(
-                    value, preloaded_datasets), nan_to_null=True)
+                    value, loaded_datasets), nan_to_null=True)
             elif encoding_type == 'string-array' or (
-                    isinstance(value, h5py.Dataset) and
+                    isinstance(value, HDF5Dataset) and
                     value.dtype == object):
                 data[column] = \
-                    SingleCell._read_dataset(value, preloaded_datasets)
+                    SingleCell._read_dataset(value, loaded_datasets)
             else:
                 encoding = f'encoding-type {encoding_type!r}' \
                     if encoding_type is not None else 'encoding'
@@ -2605,16 +2260,25 @@ class SingleCell:
                     f'{encoding}')
                 raise ValueError(error_message)
 
-        data = pl.DataFrame(data)
+        if len(deferred_enum_casts) == 1 or num_threads == 1:
+            for column, enum_type in deferred_enum_casts:
+                data[column] = data[column].cat.to(enum_type)
+        elif deferred_enum_casts:
+            max_workers = min(len(deferred_enum_casts), num_threads)
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                converted = list(executor.map(
+                    lambda item: data[item[0]].cat.to(item[1]),
+                    deferred_enum_casts))
+            for (column, _), series in zip(deferred_enum_casts, converted):
+                data[column] = series
 
-        # Apply deferred Enum casts and Binary-to-String casts in one pass,
-        # allowing polars to parallelize across columns
-        deferred_casts.append(pl.col(pl.Binary).cast(pl.String))
-        data = data.with_columns(deferred_casts)
+        data = pl.DataFrame(data)
+        if pl.Binary in data.dtypes:
+            data = data.with_columns(pl.col(pl.Binary).cast(pl.String))
         return data
 
     @staticmethod
-    def _tabulate_h5Seurat_dataframe(group: h5py.Group,
+    def _tabulate_h5Seurat_dataframe(group: HDF5Group,
                                      datasets_to_load: set[str],
                                      *,
                                      columns: str | Sequence[str] |
@@ -2655,7 +2319,7 @@ class SingleCell:
         # For each column, enumerate the dataset(s) required to load it
         for column in chain(group.attrs['_index'], columns):
             value = group[column]
-            if isinstance(value, h5py.Group):
+            if isinstance(value, HDF5Group):
                 # Factor
                 if len(value) != 2 or 'levels' not in value or \
                         'values' not in value:
@@ -2678,8 +2342,8 @@ class SingleCell:
                 datasets_to_load.add(value.name)
 
     @staticmethod
-    def _read_h5Seurat_dataframe(group: h5py.Group,
-                                 preloaded_datasets: dict[
+    def _read_h5Seurat_dataframe(group: HDF5Group,
+                                 loaded_datasets: dict[
                                      str, np.ndarray],
                                  *,
                                  columns: str | Sequence[str] |
@@ -2691,7 +2355,7 @@ class SingleCell:
         Args:
             group: the group to load as a DataFrame, e.g. `'meta.data'` or
                    `'meta.features'`
-            preloaded_datasets: a dictionary of preloaded datasets
+            loaded_datasets: a dictionary of loaded datasets
             columns: the column(s) of the DataFrame to load; the index column
                      is always loaded as the first column, regardless of
                      whether it is specified here, and then the remaining
@@ -2725,7 +2389,7 @@ class SingleCell:
         data = {}
         for column in chain(group.attrs['_index'], columns):
             value = group[column]
-            if isinstance(value, h5py.Group):
+            if isinstance(value, HDF5Group):
                 # Factor
                 if len(value) != 2 or 'levels' not in value or \
                         'values' not in value:
@@ -2743,7 +2407,7 @@ class SingleCell:
                             f'{", ".join(map(repr, islice(value, 5)))}')
                     raise ValueError(error_message)
                 values = SingleCell._read_dataset(
-                    value['values'], preloaded_datasets)
+                    value['values'], loaded_datasets)
                 levels = pl.Enum(pl.Series(value['levels'][:]).cast(pl.String))
                 codes = pl.Series(values).replace({-2147483648: None}) - 1
                 data[column] = codes\
@@ -2751,7 +2415,7 @@ class SingleCell:
                     .cat.to(levels)
             else:
                 data[column] = pl.Series(SingleCell._read_dataset(
-                    value, preloaded_datasets), nan_to_null=True)
+                    value, loaded_datasets), nan_to_null=True)
                 if column in Boolean_columns:
                     data[column] = data[column]\
                         .replace({2: None})\
@@ -2768,7 +2432,7 @@ class SingleCell:
         return data
 
     @staticmethod
-    def read_obs(h5ad_file: h5py.File | str | Path,
+    def read_obs(h5ad_file: str | Path,
                  *,
                  columns: str | Iterable[str] | None = None,
                  num_threads: int | np.integer = -1) -> pl.DataFrame:
@@ -2805,39 +2469,23 @@ class SingleCell:
         num_threads = process_num_threads(num_threads)
 
         # Load `obs`, using a similar approach to loading the full `.h5ad` file
-        f = h5py.File(filename)
-        try:
+        with HDF5File(filename) as f:
             if num_threads == 1:
-                preloaded_datasets = {}
+                loaded_datasets = {}
             else:
                 # 1. Tabulate which HDF5 datasets need to be loaded
                 datasets_to_load = set()
                 SingleCell._tabulate_h5ad_dataframe(
                     f, 'obs', datasets_to_load, columns=columns)
-                # 2. Preload datasets in parallel
-                datasets_to_preload = \
-                    SingleCell._get_datasets_to_preload(
-                        f, datasets_to_load)
-                if any(dataset[-1] is None
-                       for datasets in datasets_to_preload
-                       for dataset in datasets):
-                    f.close()
-                    preloaded_datasets = \
-                        read_parallel_multiprocessing(
-                            datasets_to_preload, filename,
-                            num_threads=num_threads)
-                    f = h5py.File(filename)
-                else:
-                    preloaded_datasets = SingleCell._read_parallel(
-                        datasets_to_preload, filename,
-                        num_cells=SingleCell._get_h5ad_num_cells(f),
-                        num_threads=num_threads)
+                # 2. Load datasets in parallel
+                loaded_datasets = f.read_datasets_parallel(
+                    datasets_to_load,
+                    num_cells=SingleCell._get_h5ad_num_cells(f),
+                    num_threads=num_threads)
             # 3. Assemble `obs`
             obs = SingleCell._read_h5ad_dataframe(
-                f, 'obs', preloaded_datasets, columns=columns)
-        finally:
-            if f.id.valid:
-                f.close()
+                f, 'obs', loaded_datasets, columns=columns,
+                num_threads=num_threads)
         return obs
 
     @staticmethod
@@ -2878,39 +2526,23 @@ class SingleCell:
         num_threads = process_num_threads(num_threads)
 
         # Load `var`, using a similar approach to loading the full `.h5ad` file
-        f = h5py.File(filename)
-        try:
+        with HDF5File(filename) as f:
             if num_threads == 1:
-                preloaded_datasets = {}
+                loaded_datasets = {}
             else:
                 # 1. Tabulate which HDF5 datasets need to be loaded
                 datasets_to_load = set()
                 SingleCell._tabulate_h5ad_dataframe(
                     f, 'var', datasets_to_load, columns=columns)
-                # 2. Preload datasets in parallel
-                datasets_to_preload = \
-                    SingleCell._get_datasets_to_preload(
-                        f, datasets_to_load)
-                if any(dataset[-1] is None
-                       for datasets in datasets_to_preload
-                       for dataset in datasets):
-                    f.close()
-                    preloaded_datasets = \
-                        read_parallel_multiprocessing(
-                            datasets_to_preload, filename,
-                            num_threads=num_threads)
-                    f = h5py.File(filename)
-                else:
-                    preloaded_datasets = SingleCell._read_parallel(
-                        datasets_to_preload, filename,
-                        num_cells=SingleCell._get_h5ad_num_cells(f),
-                        num_threads=num_threads)
+                # 2. Load datasets in parallel
+                loaded_datasets = f.read_datasets_parallel(
+                    datasets_to_load,
+                    num_cells=SingleCell._get_h5ad_num_cells(f),
+                    num_threads=num_threads)
             # 3. Assemble `var`
             var = SingleCell._read_h5ad_dataframe(
-                f, 'var', preloaded_datasets, columns=columns)
-        finally:
-            if f.id.valid:
-                f.close()
+                f, 'var', loaded_datasets, columns=columns,
+                num_threads=num_threads)
         return var
 
     @staticmethod
@@ -2954,8 +2586,7 @@ class SingleCell:
 
         # Load `obsm`, using a similar approach to loading the full `.h5ad`
         # file
-        f = h5py.File(filename)
-        try:
+        with HDF5File(filename) as f:
             if 'obsm' not in f:
                 if keys is not None:
                     error_message = 'keys was specified, but obsm is empty'
@@ -2970,13 +2601,13 @@ class SingleCell:
                             f'not a key of obsm')
                         raise ValueError(error_message)
             if num_threads == 1:
-                preloaded_datasets = {}
+                loaded_datasets = {}
             else:
                 # 1. Tabulate which HDF5 datasets need to be loaded
                 datasets_to_load = set()
                 if keys is None:
                     for key, value in obsm_group.items():
-                        if isinstance(value, h5py.Dataset):
+                        if isinstance(value, HDF5Dataset):
                             datasets_to_load.add(f'obsm/{key}')
                         else:
                             SingleCell._tabulate_h5ad_dataframe(
@@ -2984,49 +2615,33 @@ class SingleCell:
                 else:
                     for key in keys:
                         value = obsm_group[key]
-                        if isinstance(value, h5py.Dataset):
+                        if isinstance(value, HDF5Dataset):
                             datasets_to_load.add(f'obsm/{key}')
                         else:
                             SingleCell._tabulate_h5ad_dataframe(
                                 f, f'obsm/{key}', datasets_to_load)
-                # 2. Preload datasets in parallel
-                datasets_to_preload = \
-                    SingleCell._get_datasets_to_preload(
-                        f, datasets_to_load)
-                if any(dataset[-1] is None
-                       for datasets in datasets_to_preload
-                       for dataset in datasets):
-                    f.close()
-                    preloaded_datasets = \
-                        read_parallel_multiprocessing(
-                            datasets_to_preload, filename,
-                            num_threads=num_threads)
-                    f = h5py.File(filename)
-                else:
-                    preloaded_datasets = SingleCell._read_parallel(
-                        datasets_to_preload, filename,
-                        num_cells=SingleCell._get_h5ad_num_cells(f),
-                        num_threads=num_threads)
+                # 2. Load datasets in parallel
+                loaded_datasets = f.read_datasets_parallel(
+                    datasets_to_load,
+                    num_cells=SingleCell._get_h5ad_num_cells(f),
+                    num_threads=num_threads)
             # 3. Assemble `obsm`
             if keys is None:
                 obsm = {
                     key: SingleCell._read_dataset(
-                            value, preloaded_datasets)
-                         if isinstance(value, h5py.Dataset) else
+                            value, loaded_datasets)
+                         if isinstance(value, HDF5Dataset) else
                          SingleCell._read_h5ad_dataframe(
-                            f, f'obsm/{key}', preloaded_datasets)
+                            f, f'obsm/{key}', loaded_datasets)
                     for key, value in f['obsm'].items()}
             else:
                 obsm = {
                     key: SingleCell._read_dataset(
-                            f[f'obsm/{key}'], preloaded_datasets)
-                         if isinstance(f[f'obsm/{key}'], h5py.Dataset) else
+                            f[f'obsm/{key}'], loaded_datasets)
+                         if isinstance(f[f'obsm/{key}'], HDF5Dataset) else
                          SingleCell._read_h5ad_dataframe(
-                            f, f'obsm/{key}', preloaded_datasets)
+                            f, f'obsm/{key}', loaded_datasets)
                     for key in keys}
-        finally:
-            if f.id.valid:
-                f.close()
         return obsm
 
     @staticmethod
@@ -3070,8 +2685,7 @@ class SingleCell:
 
         # Load `varm`, using a similar approach to loading the full `.h5ad`
         # file
-        f = h5py.File(filename)
-        try:
+        with HDF5File(filename) as f:
             if 'varm' not in f:
                 if keys is not None:
                     error_message = 'keys was specified, but varm is empty'
@@ -3086,13 +2700,13 @@ class SingleCell:
                             f'not a key of varm')
                         raise ValueError(error_message)
             if num_threads == 1:
-                preloaded_datasets = {}
+                loaded_datasets = {}
             else:
                 # 1. Tabulate which HDF5 datasets need to be loaded
                 datasets_to_load = set()
                 if keys is None:
                     for key, value in varm_group.items():
-                        if isinstance(value, h5py.Dataset):
+                        if isinstance(value, HDF5Dataset):
                             datasets_to_load.add(f'varm/{key}')
                         else:
                             SingleCell._tabulate_h5ad_dataframe(
@@ -3100,49 +2714,33 @@ class SingleCell:
                 else:
                     for key in keys:
                         value = varm_group[key]
-                        if isinstance(value, h5py.Dataset):
+                        if isinstance(value, HDF5Dataset):
                             datasets_to_load.add(f'varm/{key}')
                         else:
                             SingleCell._tabulate_h5ad_dataframe(
                                 f, f'varm/{key}', datasets_to_load)
-                # 2. Preload datasets in parallel
-                datasets_to_preload = \
-                    SingleCell._get_datasets_to_preload(
-                        f, datasets_to_load)
-                if any(dataset[-1] is None
-                       for datasets in datasets_to_preload
-                       for dataset in datasets):
-                    f.close()
-                    preloaded_datasets = \
-                        read_parallel_multiprocessing(
-                            datasets_to_preload, filename,
-                            num_threads=num_threads)
-                    f = h5py.File(filename)
-                else:
-                    preloaded_datasets = SingleCell._read_parallel(
-                        datasets_to_preload, filename,
-                        num_cells=SingleCell._get_h5ad_num_cells(f),
-                        num_threads=num_threads)
+                # 2. Load datasets in parallel
+                loaded_datasets = f.read_datasets_parallel(
+                    datasets_to_load,
+                    num_cells=SingleCell._get_h5ad_num_cells(f),
+                    num_threads=num_threads)
             # 3. Assemble `varm`
             if keys is None:
                 varm = {
                     key: SingleCell._read_dataset(
-                            value, preloaded_datasets)
-                         if isinstance(value, h5py.Dataset) else
+                            value, loaded_datasets)
+                         if isinstance(value, HDF5Dataset) else
                          SingleCell._read_h5ad_dataframe(
-                            f, f'varm/{key}', preloaded_datasets)
+                            f, f'varm/{key}', loaded_datasets)
                     for key, value in f['varm'].items()}
             else:
                 varm = {
                     key: SingleCell._read_dataset(
-                            f[f'varm/{key}'], preloaded_datasets)
-                         if isinstance(f[f'varm/{key}'], h5py.Dataset) else
+                            f[f'varm/{key}'], loaded_datasets)
+                         if isinstance(f[f'varm/{key}'], HDF5Dataset) else
                          SingleCell._read_h5ad_dataframe(
-                            f, f'varm/{key}', preloaded_datasets)
+                            f, f'varm/{key}', loaded_datasets)
                     for key in keys}
-        finally:
-            if f.id.valid:
-                f.close()
         return varm
 
     @staticmethod
@@ -3184,8 +2782,7 @@ class SingleCell:
 
         # Load `obsp`, using a similar approach to loading the full `.h5ad`
         # file
-        f = h5py.File(filename)
-        try:
+        with HDF5File(filename) as f:
             if 'obsp' not in f:
                 if keys is not None:
                     error_message = 'keys was specified, but obsp is empty'
@@ -3200,7 +2797,7 @@ class SingleCell:
                             f'not a key of obsp')
                         raise ValueError(error_message)
             if num_threads == 1:
-                preloaded_datasets = {}
+                loaded_datasets = {}
             else:
                 # 1. Tabulate which HDF5 datasets need to be loaded
                 datasets_to_load = set()
@@ -3215,35 +2812,22 @@ class SingleCell:
                         datasets_to_load.add(value['data'].name)
                         datasets_to_load.add(value['indices'].name)
                         datasets_to_load.add(value['indptr'].name)
-                # 2. Preload datasets in parallel
-                datasets_to_preload = \
-                    SingleCell._get_datasets_to_preload(
-                        f, datasets_to_load)
-                if any(dataset[-1] is None
-                       for datasets in datasets_to_preload
-                       for dataset in datasets):
-                    f.close()
-                    preloaded_datasets = \
-                        read_parallel_multiprocessing(
-                            datasets_to_preload, filename,
-                            num_threads=num_threads)
-                    f = h5py.File(filename)
-                else:
-                    preloaded_datasets = SingleCell._read_parallel(
-                        datasets_to_preload, filename,
-                        num_cells=SingleCell._get_h5ad_num_cells(f),
-                        num_threads=num_threads)
+                # 2. Load datasets in parallel
+                loaded_datasets = f.read_datasets_parallel(
+                    datasets_to_load,
+                    num_cells=SingleCell._get_h5ad_num_cells(f),
+                    num_threads=num_threads)
             # 3. Assemble `obsp`
             if keys is None:
                 obsp = {
                     key: (csr_array if value.attrs['encoding-type'] ==
                                        'csr_matrix' else csc_array)(
                         (SingleCell._read_dataset(value['data'],
-                                                  preloaded_datasets),
+                                                  loaded_datasets),
                          SingleCell._read_dataset(value['indices'],
-                                                  preloaded_datasets),
+                                                  loaded_datasets),
                          SingleCell._read_dataset(value['indptr'],
-                                                  preloaded_datasets)),
+                                                  loaded_datasets)),
                         shape=value.attrs['shape'])
                     for key, value in f['obsp'].items()}
             else:
@@ -3251,16 +2835,13 @@ class SingleCell:
                     key: (csr_array if f[f'obsp/{key}'].attrs['encoding-type']
                                        == 'csr_matrix' else csc_array)(
                         (SingleCell._read_dataset(f[f'obsp/{key}/data'],
-                                                  preloaded_datasets),
+                                                  loaded_datasets),
                          SingleCell._read_dataset(f[f'obsp/{key}/indices'],
-                                                  preloaded_datasets),
+                                                  loaded_datasets),
                          SingleCell._read_dataset(f[f'obsp/{key}/indptr'],
-                                                  preloaded_datasets)),
+                                                  loaded_datasets)),
                         shape=f[f'obsp/{key}'].attrs['shape'])
                     for key in keys}
-        finally:
-            if f.id.valid:
-                f.close()
         return obsp
 
     @staticmethod
@@ -3302,8 +2883,7 @@ class SingleCell:
 
         # Load `varp`, using a similar approach to loading the full `.h5ad`
         # file
-        f = h5py.File(filename)
-        try:
+        with HDF5File(filename) as f:
             if 'varp' not in f:
                 if keys is not None:
                     error_message = 'keys was specified, but varp is empty'
@@ -3318,7 +2898,7 @@ class SingleCell:
                             f'not a key of varp')
                         raise ValueError(error_message)
             if num_threads == 1:
-                preloaded_datasets = {}
+                loaded_datasets = {}
             else:
                 # 1. Tabulate which HDF5 datasets need to be loaded
                 datasets_to_load = set()
@@ -3333,35 +2913,22 @@ class SingleCell:
                         datasets_to_load.add(value['data'].name)
                         datasets_to_load.add(value['indices'].name)
                         datasets_to_load.add(value['indptr'].name)
-                # 2. Preload datasets in parallel
-                datasets_to_preload = \
-                    SingleCell._get_datasets_to_preload(
-                        f, datasets_to_load)
-                if any(dataset[-1] is None
-                       for datasets in datasets_to_preload
-                       for dataset in datasets):
-                    f.close()
-                    preloaded_datasets = \
-                        read_parallel_multiprocessing(
-                            datasets_to_preload, filename,
-                            num_threads=num_threads)
-                    f = h5py.File(filename)
-                else:
-                    preloaded_datasets = SingleCell._read_parallel(
-                        datasets_to_preload, filename,
-                        num_cells=SingleCell._get_h5ad_num_cells(f),
-                        num_threads=num_threads)
+                # 2. Load datasets in parallel
+                loaded_datasets = f.read_datasets_parallel(
+                    datasets_to_load,
+                    num_cells=SingleCell._get_h5ad_num_cells(f),
+                    num_threads=num_threads)
             # 3. Assemble `varp`
             if keys is None:
                 varp = {
                     key: (csr_array if value.attrs['encoding-type'] ==
                                        'csr_matrix' else csc_array)(
                         (SingleCell._read_dataset(value['data'],
-                                                  preloaded_datasets),
+                                                  loaded_datasets),
                          SingleCell._read_dataset(value['indices'],
-                                                  preloaded_datasets),
+                                                  loaded_datasets),
                          SingleCell._read_dataset(value['indptr'],
-                                                  preloaded_datasets)),
+                                                  loaded_datasets)),
                         shape=value.attrs['shape'])
                     for key, value in f['varp'].items()}
             else:
@@ -3369,16 +2936,13 @@ class SingleCell:
                     key: (csr_array if f[f'varp/{key}'].attrs['encoding-type']
                                        == 'csr_matrix' else csc_array)(
                         (SingleCell._read_dataset(f[f'varp/{key}/data'],
-                                                  preloaded_datasets),
+                                                  loaded_datasets),
                          SingleCell._read_dataset(f[f'varp/{key}/indices'],
-                                                  preloaded_datasets),
+                                                  loaded_datasets),
                          SingleCell._read_dataset(f[f'varp/{key}/indptr'],
-                                                  preloaded_datasets)),
+                                                  loaded_datasets)),
                         shape=f[f'varp/{key}'].attrs['shape'])
                     for key in keys}
-        finally:
-            if f.id.valid:
-                f.close()
         return varp
 
     @staticmethod
@@ -3402,24 +2966,24 @@ class SingleCell:
         if not os.path.exists(filename):
             error_message = f'.h5ad file {h5ad_file} does not exist'
             raise FileNotFoundError(error_message)
-        with h5py.File(filename) as f:
+        with HDF5File(filename) as f:
             if 'uns' in f:
                 return SingleCell._read_uns(f['uns'])
             else:
                 return {}
 
     @staticmethod
-    def _print_matrix_info(X: h5py.Group | h5py.Dataset, X_name: str) -> None:
+    def _print_matrix_info(X: HDF5Group | HDF5Dataset, X_name: str) -> None:
         """
         Given a key of an `.h5ad` file representing a sparse or dense matrix,
         print its shape, data type and (if sparse) number of non-zero elements.
 
         Args:
             X: the key in the `.h5ad` file representing the matrix, as a
-               `Group` or `Dataset` object
+               `HDF5Group` or `HDF5Dataset` object
             X_name: the name of the key
         """
-        is_sparse = isinstance(X, h5py.Group)
+        is_sparse = isinstance(X, HDF5Group)
         if is_sparse:
             data = X['data']
             shape = X.attrs['shape'] if 'shape' in X.attrs else \
@@ -3462,7 +3026,7 @@ class SingleCell:
             raise FileNotFoundError(error_message)
         terminal_width = shutil.get_terminal_size(fallback=(80, 24)).columns
         attrs = 'obs', 'var', 'obsm', 'varm', 'obsp', 'varp', 'uns'
-        with h5py.File(filename) as f:
+        with HDF5File(filename) as f:
             # `X`
             if 'X' in f:
                 SingleCell._print_matrix_info(f['X'], 'X')
@@ -3480,7 +3044,7 @@ class SingleCell:
                 if attr in f:
                     entries = f[attr]
                     if (attr == 'obs' or attr == 'var') and \
-                            isinstance(entries, h5py.Dataset) and \
+                            isinstance(entries, HDF5Dataset) and \
                             np.issubdtype(entries.dtype, np.void):
                         entries = entries.dtype.fields
                     if len(entries) > 0:
@@ -3505,7 +3069,7 @@ class SingleCell:
                         if attr in raw:
                             entries = raw[attr]
                             if (attr == 'obs' or attr == 'var') and \
-                                    isinstance(entries, h5py.Dataset) and \
+                                    isinstance(entries, HDF5Dataset) and \
                                     np.issubdtype(entries.dtype, np.void):
                                 entries = entries.dtype.fields
                             if len(entries) > 0:
@@ -3993,20 +3557,23 @@ class SingleCell:
         return len(self._obs), len(self._var)
 
     @staticmethod
-    def _save_h5ad_dataframe(h5ad_file: h5py.File,
+    def _save_h5ad_dataframe(h5ad_file: HDF5File,
                              df: pl.DataFrame,
                              key: str,
-                             preserve_strings: bool) -> None:
+                             preserve_strings: bool,
+                             num_threads: int) -> None:
         """
         Save `obs` or `var` to an `.h5ad` file.
 
         Args:
-            h5ad_file: an `h5py.File` open in write mode
+            h5ad_file: an `HDF5File` open in write mode
             df: the DataFrame to write, e.g. `obs` or `var`
             key: the key to create in `h5ad_file`, e.g. `'obs'` or `'var'`
             preserve_strings: if `False`, encode string columns with duplicate
                               values as Enums to save space; if `True`,
                               preserve these columns as string columns
+            num_threads: the number of threads to use when checking string
+                         columns for duplicate values
         """
         # Create a group for the data frame and add top-level metadata
         group = h5ad_file.create_group(key)
@@ -4018,7 +3585,8 @@ class SingleCell:
             dtype = column.dtype
             if dtype == pl.String:
                 if column.null_count() or not preserve_strings and \
-                        column.is_duplicated().any():
+                        not check_unique_names(column, column.name,
+                                               num_threads, error=None):
                     column = column\
                         .cast(pl.Enum(column.unique(maintain_order=True)
                                       .drop_nulls()))
@@ -4045,12 +3613,8 @@ class SingleCell:
                     column = column.cast(pl.Enum(categories))
                 codes = column.to_physical().cast(pl.Int32).fill_null(-1)
                 subgroup.create_dataset('codes', data=codes.to_numpy())
-                if len(categories) == 0:
-                    subgroup.create_dataset('categories', shape=(0,),
-                                            dtype=h5py.special_dtype(vlen=str))
-                else:
-                    subgroup.create_dataset('categories',
-                                            data=categories.to_numpy())
+                subgroup.create_dataset('categories',
+                                        data=categories.to_numpy())
             elif dtype.is_float():
                 # Nullable floats are not supported, so convert `null` to `NaN`
                 dataset = group.create_dataset(
@@ -4079,21 +3643,24 @@ class SingleCell:
                     dataset.attrs['encoding-version'] = '0.2.0'
 
     @staticmethod
-    def _save_h5Seurat_dataframe(h5ad_file: h5py.File,
+    def _save_h5Seurat_dataframe(h5ad_file: HDF5File,
                                  df: pl.DataFrame,
                                  key: str,
-                                 preserve_strings: bool) -> None:
+                                 preserve_strings: bool,
+                                 num_threads: int) -> None:
         """
         Save `obs` or `var` to an `.h5Seurat` file.
 
         Args:
-            h5ad_file: an `h5py.File` open in write mode
+            h5ad_file: an `HDF5File` open in write mode
             df: the DataFrame to write, e.g. `obs` or `var`
             key: the key to create in `h5ad_file`, e.g. `'meta.data'` or
                  `'RNA/meta.features'`
             preserve_strings: if `False`, encode string columns with duplicate
                               values as Enums to save space; if `True`,
                               preserve these columns as string columns
+            num_threads: the number of threads to use when checking string
+                         columns for duplicate values
         """
         # Create a group for the data frame and add top-level metadata
         group = h5ad_file.create_group(key)
@@ -4107,7 +3674,8 @@ class SingleCell:
             dtype = column.dtype
             if dtype == pl.String:
                 if column.null_count() or not preserve_strings and \
-                        column.is_duplicated().any():
+                        not check_unique_names(column, column.name,
+                                               num_threads, error=None):
                     column = column\
                         .cast(pl.Enum(column.unique(maintain_order=True)
                                       .drop_nulls()))
@@ -4127,11 +3695,7 @@ class SingleCell:
                     column = column.cast(pl.Enum(levels))
                 values = (column.to_physical() + 1).fill_null(-2147483648)
                 subgroup.create_dataset('values', data=values.to_numpy())
-                if len(levels) == 0:
-                    subgroup.create_dataset('levels', shape=(0,),
-                                            dtype=h5py.special_dtype(vlen=str))
-                else:
-                    subgroup.create_dataset('levels', data=levels.to_numpy())
+                subgroup.create_dataset('levels', data=levels.to_numpy())
             else:
                 if dtype.is_float():
                     column = column.fill_null(np.nan)
@@ -4157,7 +3721,8 @@ class SingleCell:
              preserve_strings: bool = False,
              empty_X: bool = False,
              v3: bool = False,
-             sce: bool = False) -> None:
+             sce: bool = False,
+             num_threads: int | np.integer | None = None) -> None:
         """
         Save this SingleCell dataset to a file. File format will be inferred
         from the file extension (e.g. `.h5ad`).
@@ -4236,6 +3801,17 @@ class SingleCell:
                 to version 3.
             sce: if `True` and the extension of filename is `.rds`, save to a
                  SingleCellExperiment object instead of a Seurat object
+            num_threads: the number of threads to use when saving.
+                         Multithreaded writing to disk is only supported for
+                         `.h5ad`, `.h5Seurat` and 10x `.h5` files on Linux, and
+                         only if the file system supports unbuffered writes of
+                         unaligned data, which some HPC file systems do but
+                         most local disks do not. Otherwise, only preparing the
+                         data for saving is multithreaded. Set `num_threads=-1`
+                         to use all available cores, as determined by
+                         [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
+                         By default (`num_threads=None`), use
+                         `self.num_threads` cores.
 
         Examples:
             Save to an AnnData `.h5ad` file:
@@ -4384,6 +3960,11 @@ class SingleCell:
                 'file')
             raise ValueError(error_message)
 
+        # Check that `num_threads` is a positive integer, -1 or `None`; if
+        # `None`, set to `self.num_threads`, and if -1, set to `os.cpu_count()`
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
+
         # Raise an error if `obs` or `var` (or, if saving to `.h5ad`, DataFrame
         # keys of `obsm` or `varm`) contain columns with unsupported data types
         # (anything but float, int, String, Enum, Categorical, Boolean)
@@ -4443,7 +4024,8 @@ class SingleCell:
         # Save, depending on the file extension
         if is_hdf5:
             try:
-                with h5py.File(filename_expanduser, 'w') as hdf5_file:
+                with HDF5File(filename_expanduser, 'w',
+                              num_threads=num_threads) as hdf5_file:
                     if is_h5ad:
                         # Add top-level metadata
                         hdf5_file.attrs['encoding-type'] = 'anndata'
@@ -4451,9 +4033,11 @@ class SingleCell:
 
                         # Save `obs` and `var`
                         SingleCell._save_h5ad_dataframe(
-                            hdf5_file, self._obs, 'obs', preserve_strings)
+                            hdf5_file, self._obs, 'obs', preserve_strings,
+                            num_threads)
                         SingleCell._save_h5ad_dataframe(
-                            hdf5_file, self._var, 'var', preserve_strings)
+                            hdf5_file, self._var, 'var', preserve_strings,
+                            num_threads)
 
                         # Save `obsm`
                         if self._obsm:
@@ -4464,11 +4048,7 @@ class SingleCell:
                                 if isinstance(value, pl.DataFrame):
                                     SingleCell._save_h5ad_dataframe(
                                         hdf5_file, value, f'obsm/{key}',
-                                        preserve_strings)
-                                elif value.dtype.kind == 'U':
-                                    obsm.create_dataset(
-                                        key, data=value.astype(object),
-                                        dtype=h5py.string_dtype())
+                                        preserve_strings, num_threads)
                                 else:
                                     obsm.create_dataset(key, data=value)
 
@@ -4481,11 +4061,7 @@ class SingleCell:
                                 if isinstance(value, pl.DataFrame):
                                     SingleCell._save_h5ad_dataframe(
                                         hdf5_file, value, f'varm/{key}',
-                                        preserve_strings)
-                                elif value.dtype.kind == 'U':
-                                    varm.create_dataset(
-                                        key, data=value.astype(object),
-                                        dtype=h5py.string_dtype())
+                                        preserve_strings, num_threads)
                                 else:
                                     varm.create_dataset(key, data=value)
 
@@ -4574,10 +4150,11 @@ class SingleCell:
                         # Save `obs` and `var`
                         SingleCell._save_h5Seurat_dataframe(
                             hdf5_file, self._obs, 'meta.data',
-                            preserve_strings)
+                            preserve_strings, num_threads)
                         SingleCell._save_h5Seurat_dataframe(
                             hdf5_file, self._var,
-                            f'assays/{assay}/meta.features', preserve_strings)
+                            f'assays/{assay}/meta.features', preserve_strings,
+                            num_threads)
 
                         # Save `obsm`
                         reductions = hdf5_file.create_group('reductions')
@@ -4601,7 +4178,15 @@ class SingleCell:
                         if self._obsp:
                             for key, value in self._obsp.items():
                                 if isinstance(value, csc_array):
-                                    value = value.tocsr()
+                                    value_csc = value
+                                    original_num_threads = \
+                                        value_csc._num_threads
+                                    try:
+                                        value_csc._num_threads = num_threads
+                                        value = value_csc.tocsr()
+                                    finally:
+                                        value_csc._num_threads = \
+                                            original_num_threads
                                 group = graphs.create_group(key)
                                 group.attrs['assay.used'] = \
                                     np.array([assay], dtype=object)
@@ -4621,7 +4206,13 @@ class SingleCell:
 
                         # Save `X`
                         if isinstance(counts, csc_array):
-                            counts = counts.tocsr()
+                            counts_csc = counts
+                            original_num_threads = counts_csc._num_threads
+                            try:
+                                counts_csc._num_threads = num_threads
+                                counts = counts_csc.tocsr()
+                            finally:
+                                counts_csc._num_threads = original_num_threads
                         X = active_assay.create_group(X_key)
                         X.attrs['dims'] = counts.shape[::-1]
                         X.create_dataset('data', data=counts.data)
@@ -4655,7 +4246,13 @@ class SingleCell:
                                 all_tag_keys.append(column)
                         matrix = hdf5_file.create_group('matrix')
                         if isinstance(counts, csc_array):
-                            counts = counts.tocsr()
+                            counts_csc = counts
+                            original_num_threads = counts_csc._num_threads
+                            try:
+                                counts_csc._num_threads = num_threads
+                                counts = counts_csc.tocsr()
+                            finally:
+                                counts_csc._num_threads = original_num_threads
                         matrix.create_dataset(
                             'barcodes', data=self._obs['barcodes'].to_numpy())
                         matrix.create_dataset('data', data=counts.data)
@@ -4687,7 +4284,7 @@ class SingleCell:
                             f'{ancillary_filename!r} already exists; set '
                             f'overwrite=True to overwrite')
                         raise FileExistsError(error_message)
-            from scipy.io import mmwrite
+            from scipy.io import _fast_matrix_market, mmwrite
             mtx_counts = csr_array(
                 (np.array([], dtype=np.float64),
                  np.array([], dtype=np.int32),
@@ -4700,7 +4297,10 @@ class SingleCell:
                     self._var.select('id', 'name')
             else:
                 mtx_var = self._var.select(self._var.columns[0])
+            # `mmwrite()` uses all available cores by default
+            original_num_threads = _fast_matrix_market.PARALLELISM
             try:
+                _fast_matrix_market.PARALLELISM = num_threads
                 if is_mtx:
                     mmwrite(filename_expanduser, mtx_counts.T)
                     mtx_obs.write_csv(barcode_filename, include_header=False,
@@ -4725,11 +4325,12 @@ class SingleCell:
                 if os.path.exists(feature_filename):
                     os.unlink(feature_filename)
                 raise
+            finally:
+                _fast_matrix_market.PARALLELISM = original_num_threads
         else:
             from ryp import r
-            if preserve_strings:
-                sc = self
-            else:
+            sc = self.set_num_threads(num_threads)
+            if not preserve_strings:
                 # Convert string columns with duplicate values to Enum
                 enumify = lambda df: df.cast({
                     row[0]: pl.Enum(row[1]) for row in df
@@ -4740,10 +4341,8 @@ class SingleCell:
                     .unpivot()
                     .filter(pl.col.value.list.len() < len(df))
                     .rows()}) if df.select(pl.selectors.string()).width else df
-                sc = SingleCell(X=self._X, obs=enumify(self._obs),
-                                var=enumify(self._var), obsm=self._obsm,
-                                obsp=self._obsp, uns=self._uns,
-                                num_threads=self._num_threads)
+                sc._obs = enumify(sc._obs)
+                sc._var = enumify(sc._var)
             if sce:
                 sc.to_sce('.SingleCell.object', assay=X_key, empty_X=empty_X)
             else:
@@ -5094,10 +4693,10 @@ class SingleCell:
     def _to_pandas(df: pl.DataFrame,
                    index: 'pd.Index | None' = None) -> 'pd.DataFrame':
         """
-        Convert a polars DataFrame to a pandas DataFrame, using `ArrowStringArray`
-        for string columns on pandas >= 2, direct code views for null-free
-        `Enum` columns, and plain NumPy arrays for null-free numeric/Boolean
-        columns.
+        Convert a polars DataFrame to a pandas DataFrame, using
+        `ArrowStringArray` for string columns on pandas >= 2, direct code views
+        for null-free `Enum` columns, and plain NumPy arrays for null-free
+        numeric/Boolean columns.
 
         Args:
             df: the polars DataFrame to convert
@@ -5390,15 +4989,19 @@ class SingleCell:
             if reduction_names is not None else {}
         graph_names = to_py(f'names({seurat_object_name}@graphs)')
         obsp = {graph_name: csc_array((
-            to_py(f'{seurat_object_name}${graph_name}@x', format='numpy'),
-            to_py(f'{seurat_object_name}${graph_name}@i', format='numpy'),
-            to_py(f'{seurat_object_name}${graph_name}@p', format='numpy')),
-            shape=to_py(f'{seurat_object_name}${graph_name}@Dim',
+            to_py(f'{seurat_object_name}@graphs${graph_name}@x',
+                  format='numpy'),
+            to_py(f'{seurat_object_name}@graphs${graph_name}@i',
+                  format='numpy'),
+            to_py(f'{seurat_object_name}@graphs${graph_name}@p',
+                  format='numpy')),
+            shape=to_py(f'{seurat_object_name}@graphs${graph_name}@Dim',
                         format='numpy'))
             for graph_name in graph_names
-            if to_py(f'length({seurat_object_name}${graph_name}@'
+            if to_py(f'length({seurat_object_name}@graphs${graph_name}@'
                      f'assay.used)') == 0 or
-               to_py(f'{seurat_object_name}${graph_name}@assay.used') == assay
+               to_py(f'{seurat_object_name}@graphs${graph_name}@'
+                     f'assay.used') == assay
         } if graph_names is not None else {}
         uns = to_py(f'{seurat_object_name}@misc')
         if not uns:
@@ -5469,8 +5072,7 @@ class SingleCell:
         return SingleCell(X=X, obs=obs, var=var, obsm=obsm, obsp=obsp, uns=uns,
                           num_threads=num_threads)
 
-    @staticmethod
-    def _to_dgCMatrix_dtypes(X: csr_array | csc_array) -> \
+    def _to_dgCMatrix_dtypes(self, X: csr_array | csc_array) -> \
             csr_array | csc_array:
         """
         Cast a sparse array to the dtypes of R's sparse matrix class
@@ -5483,6 +5085,11 @@ class SingleCell:
         Returns:
             The cast sparse array.
         """
+        # ryp only recognizes sparse arrays once SciPy has been imported
+        import scipy.sparse
+        # Make a new sparse array to avoid mutating `X`'s `num_threads`
+        X = type(X)(X)
+        X._num_threads = self._num_threads
         X = X.astype(np.float64, copy=False)
         if X.indices.dtype == np.int64:
             indices = np.empty_like(X.indices, dtype=np.int32)
@@ -8801,11 +8408,8 @@ class SingleCell:
                         nulls_equal=nulls_equal, coalesce=coalesce,
                         maintain_order='left')
         if len(obs) > len(self._obs):
-            other_on = to_tuple(right_on if right_on is not None else on)
-            assert other.select(other_on).is_duplicated().any()
-            duplicate_column = other_on[0] if len(other_on) == 1 else \
-                next(column for column in other_on
-                     if other[column].is_duplicated().any())
+            duplicate_column = \
+                to_tuple(right_on if right_on is not None else on)[0]
             error_message = (
                 f'other[{duplicate_column!r}] contains duplicate values, so '
                 f'it must be deduplicated before being joined on')
@@ -8931,11 +8535,8 @@ class SingleCell:
                         nulls_equal=nulls_equal, coalesce=coalesce,
                         maintain_order='left')
         if len(var) > len(self._var):
-            other_on = to_tuple(right_on if right_on is not None else on)
-            assert other.select(other_on).is_duplicated().any()
-            duplicate_column = other_on[0] if len(other_on) == 1 else \
-                next(column for column in other_on
-                     if other[column].is_duplicated().any())
+            duplicate_column = \
+                to_tuple(right_on if right_on is not None else on)[0]
             error_message = (
                 f'other[{duplicate_column!r}] contains duplicate values, so '
                 f'it must be deduplicated before being joined on')
@@ -9932,10 +9533,10 @@ class SingleCell:
         # Check that `obs_names` and `var_names` are unique
         check_unique_names(
             self.obs_names, 'obs_names', num_threads,
-            suffix='; deduplicate with make_obs_names_unique()')
+            error='; deduplicate with make_obs_names_unique()')
         check_unique_names(
             self.var_names, 'var_names', num_threads,
-            suffix='; deduplicate with make_var_names_unique()')
+            error='; deduplicate with make_var_names_unique()')
 
         # Compute total counts per cell
         num_cells = X.shape[0]
@@ -10228,10 +9829,10 @@ class SingleCell:
         # Check that `obs_names` and `var_names` are unique
         check_unique_names(
             self.obs_names, 'obs_names', num_threads,
-            suffix='; deduplicate with make_obs_names_unique()')
+            error='; deduplicate with make_obs_names_unique()')
         check_unique_names(
             self.var_names, 'var_names', num_threads,
-            suffix='; deduplicate with make_var_names_unique()')
+            error='; deduplicate with make_var_names_unique()')
 
         # Run custom, mitochondrial, gene count, total count, and MALAT1
         # filters in a single fused Cython pass
@@ -12071,7 +11672,7 @@ class SingleCell:
         for dataset in datasets:
             check_unique_names(
                 dataset.var_names, 'var_names', num_threads,
-                suffix=f'{suffix}; deduplicate with make_var_names_unique()')
+                error=f'{suffix}; deduplicate with make_var_names_unique()')
 
         # Get `QC_column` and `batch_column` from every dataset, if not `None`
         QC_columns = SingleCell._get_QC_columns(datasets, QC_column)

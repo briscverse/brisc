@@ -3,7 +3,6 @@ from __future__ import annotations
 # Python utility functions
 
 import ctypes
-import h5py
 import importlib
 import numpy as np
 import os
@@ -558,19 +557,23 @@ def check_unique_names(series: pl.Series,
                        series_name: str,
                        num_threads: int,
                        *,
-                       suffix: str = ' after concatenation') -> None:
+                       error: str | None = ' after concatenation') -> bool:
     """
-    Verify that `series` has no duplicate values, raising `ValueError` with the
-    exact duplicate count if it does. For large series with multiple threads,
-    hashes chunks in parallel in Polars and checks for duplicate 64-bit hashes
-    in parallel, falling back to exact `n_unique()` whenever a duplicate or
-    hash collision is found.
+    Check whether `series` has no duplicate values, raising `ValueError` with
+    the exact duplicate count if it does, unless `error` is `None`. For large
+    series with multiple threads, hashes chunks in parallel in Polars and
+    checks for duplicate 64-bit hashes in parallel, falling back to exact
+    `n_unique()` whenever a duplicate or hash collision is found.
 
     Args:
         series: the Series to be checked
         series_name: the name of the series (e.g. `obs_names` or `var_names`)
         num_threads: the number of threads to use when checking large Series
-        suffix: optional suffix to append to the duplicate error message
+        error: a suffix to append to the duplicate error message; if `None`,
+               return `False` instead of raising an error
+
+    Returns:
+        Whether `series` has no duplicate values.
     """
     length = len(series)
     min_elements_per_thread = 250_000
@@ -590,14 +593,15 @@ def check_unique_names(series: pl.Series,
                 slices))
         hashes = concatenate(hash_chunks, num_threads=num_threads)
         if not has_duplicates(hashes, num_workers):
-            return
+            return True
     num_unique = series.rechunk().n_unique() \
         if series.n_chunks() > 1 else series.n_unique()
-    if num_unique < length:
+    if num_unique < length and error is not None:
         error_message = (
             f'{series_name} contains {length - num_unique:,} duplicates'
-            f'{suffix}')
+            f'{error}')
         raise ValueError(error_message)
+    return num_unique == length
 
 
 def concatenate(arrays: Sequence[np.ndarray] | Sequence[np.ndarray],
@@ -1335,217 +1339,6 @@ def plural(string: str, count: int | np.integer) -> str:
         `string`, with an s at the end if `count` is 1 or -1
     """
     return string if abs(count) == 1 else f'{string}s'
-
-
-def read_dataset_worker(filename: str,
-                        tasks: list[tuple[str, slice, Any]]) -> None:
-    """
-    Read one or more (ranges of) datasets from an HDF5 file. This function is
-    run by each worker process during parallel HDF5 file reading.
-
-    Args:
-        filename: the HDF5 filename
-        tasks: a list of (name, row range, destination buffer) tuples for each
-               dataset to load
-    """
-    try:
-        # To stop all workers from using the same core when `OMP_PLACES=cores`
-        # is set, disable CPU pinning in the workers with
-        # `os.sched_setaffinity()`. (This works even if cgroups limit the
-        # available cores, e.g. on Slurm: the OS will take the intersection of
-        # what we asked for and what the cgroup allows.)
-        if hasattr(os, 'sched_setaffinity'):
-            os.sched_setaffinity(0, range(os.cpu_count()))
-        with h5py.File(filename, 'r') as hdf5_file:
-            for dataset_name, row_slice, buffer in tasks:
-                dataset = hdf5_file[dataset_name]
-                if dataset.size == 0:
-                    continue
-                dest = np.frombuffer(
-                    buffer, dtype=dataset.dtype, count=dataset.size)\
-                    .reshape(dataset.shape)
-                dataset.read_direct(dest, source_sel=row_slice,
-                                    dest_sel=row_slice)
-    except OSError as e:
-        if getattr(e, 'errno', None) == 14:  # SIGBUS - likely out of memory
-            sys.exit(2)  # our special error code for out of memory
-        raise
-    except KeyboardInterrupt:
-        pass
-
-
-def read_parallel_multiprocessing(
-        datasets_to_preload: tuple[list[tuple[str, tuple[int, ...], np.dtype,
-                                              int | None]],
-                                   list[tuple[str, tuple[int, ...], np.dtype,
-                                              int | None]]],
-        filename: str,
-        *,
-        num_threads: int | np.integer) -> dict[str, np.ndarray]:
-    """
-    Read a sequence of HDF5 datasets into a dictionary of 1D NumPy arrays in
-    parallel using the fallback multiprocessing-based reader. This is used when
-    any dataset is chunked or compressed, and thus not compatible with the
-    basic thread-based reader.
-
-    Args:
-        datasets_to_preload: two lists of (name, shape, dtype, file offset)
-                             tuples of datasets to preload: the first is for
-                             fixed-length datasets, the second for
-                             variable-length string datasets.
-        filename: the HDF5 filename
-        num_threads: the number of worker processes to spawn when reading
-
-    Returns:
-        A dictionary of NumPy arrays with the contents of the datasets; the
-        keys are taken from each dataset's `name` attribute.
-    """
-    # Separate the datasets to preload into fixed-length vs variable-length
-    fixed_datasets, vlen_datasets = datasets_to_preload
-
-    # If there are no fixed-length datasets to preload, skip preloading
-    # entirely
-    if len(fixed_datasets) == 0:
-        return {}
-
-    # `os.fork()` and the `resource` module are Unix-only, so the fork +
-    # shared-memory reader below cannot run on Windows. Read the preload
-    # datasets serially there instead.
-    if sys.platform == 'win32':
-        with h5py.File(filename) as hdf5_file:
-            return {name: hdf5_file[name][:]
-                    for name, *_ in (*fixed_datasets, *vlen_datasets)}
-
-    import multiprocessing
-    import resource
-    from multiprocessing.sharedctypes import _new_value
-
-    # Increase the maximum number of possible file descriptors this process
-    # can use, since dataframes with hundreds of columns can easily exhaust
-    # the common default limit of 1024 file descriptors (`ulimit -n`)
-    soft_limit, hard_limit = resource.getrlimit(resource.RLIMIT_NOFILE)
-    if soft_limit < hard_limit:
-        resource.setrlimit(resource.RLIMIT_NOFILE, (hard_limit, hard_limit))
-
-    # Subtract 1 from the number of workers if there are string datasets to
-    # preload, since these will be loaded in the main process
-    if len(vlen_datasets) > 0:
-        num_threads -= 1
-
-    # Allocate shared memory for each dataset. Use `_new_value()` instead of
-    # `multiprocessing.Array()` to avoid the memset at github.com/python/
-    # cpython/blob/main/Lib/multiprocessing/sharedctypes.py#L62
-    buffers = {}
-    tasks_by_worker = [[] for _ in range(num_threads)]
-    processes = None
-    try:
-        for name, shape, dtype, _ in fixed_datasets:
-            buffers[name] = _new_value(
-                ctypes.c_char * max(1, int(np.prod(shape)) * dtype.itemsize))
-
-        # Assign (chunks of) datasets for each worker process to read, using a
-        # best-fit decreasing (BFD) bin-packing algorithm
-        info = []
-        total_bytes = 0
-        for name, shape, dtype, _ in fixed_datasets:
-            rows = shape[0]
-            bytes_per_row = int(np.prod(shape[1:])) * dtype.itemsize
-            bytes_per_dataset = rows * bytes_per_row
-            info.append((name, rows, bytes_per_row, bytes_per_dataset))
-            total_bytes += bytes_per_dataset
-
-        target = (total_bytes + num_threads - 1) // num_threads
-        target = min(max(target, 4_194_304), 67_108_864)  # 4 MB to 64 MB
-        target = (target // 4096) * 4096 or 4096  # multiple of 4096 bytes
-
-        task_records = []
-        for name, rows, bytes_per_row, bytes_per_dataset in info:
-            if bytes_per_dataset <= target:
-                task_records.append((bytes_per_dataset, name, 0, rows))
-            else:
-                rows_per_chunk = min(max(1, target // bytes_per_row), rows)
-                for start in range(0, rows, rows_per_chunk):
-                    end = min(start + rows_per_chunk, rows)
-                    chunk_bytes = (end - start) * bytes_per_row
-                    task_records.append((chunk_bytes, name, start, end))
-
-        task_records.sort(reverse=True)  # sort by decreasing size
-
-        loads = np.zeros(num_threads, dtype=np.int64)
-        for size, name, start, end in task_records:
-            best_slack = None
-            for index, load in enumerate(loads):
-                slack = target - (load + size)
-                if slack >= 0 and (best_slack is None or slack < best_slack):
-                    best_index = index
-                    best_slack = slack
-            if best_slack is None:  # overflow → lightest bin
-                best_index = loads.argmin()
-            tasks_by_worker[best_index].append(
-                (name, slice(start, end), buffers[name]))
-            loads[best_index] += size
-
-        with warnings.catch_warnings():
-            # Ignore polars warning about using `os.fork()`
-            warnings.filterwarnings('ignore', category=RuntimeWarning,
-                                    module='multiprocessing')
-
-            # Spawn `num_threads` worker processes, each of which will read
-            # their assigned datasets. Because the chunks loaded by each worker
-            # process are non-overlapping, there's no need to lock.
-            ctx = multiprocessing.get_context('fork')
-            processes = []
-            for thread_index, task_list in enumerate(tasks_by_worker):
-                process = ctx.Process(target=read_dataset_worker,
-                                      args=(filename, task_list))
-                processes.append(process)
-                process.start()
-
-            # While we are waiting for the workers to finish, preload the
-            # variable-length string datasets on the main thread. (This could
-            # be optimized to use the same string handling as the thread-based
-            # reader, but in our experience it's not the bottleneck here.)
-            with h5py.File(filename) as hdf5_file:
-                arrays = {name: hdf5_file[name][:]
-                          for name, shape, dtype, _ in vlen_datasets}
-
-            # Wait until all workers finish
-            for process in processes:
-                process.join()
-                exit_code = process.exitcode
-                if exit_code == 2:  # our special exit code for out of memory
-                    raise MemoryError
-                elif exit_code != 0:
-                    error_message = (
-                        f'a dataset-reading worker process failed with exit '
-                        f'code {exit_code}')
-                    raise RuntimeError(error_message)
-    except:
-        # Avoid shared memory leaks on KeyboardInterrupt or other errors, by
-        # clearing all objects that contain references to the shared-memory
-        # buffers once all processes exit. The `process.pid is not None` check
-        # avoids joining processes that haven't started yet, which is not
-        # allowed.
-        with ignore_sigint():
-            if processes is not None:
-                for process in processes:
-                    if process.is_alive():
-                        process.kill()
-                for process in processes:
-                    if process.pid is not None:
-                        process.join()
-                processes.clear()
-            buffers.clear()
-            tasks_by_worker.clear()
-        raise
-
-    # Wrap the shared memory in NumPy arrays
-    arrays.update({
-        name: np.frombuffer(
-            buffer, dtype=dtype, count=int(np.prod(shape))).reshape(shape)
-        for (name, shape, dtype, _), buffer
-        in zip(fixed_datasets, buffers.values())})
-    return arrays
 
 
 def sparse_equal(a1: 'csr_array' | 'csc_array',

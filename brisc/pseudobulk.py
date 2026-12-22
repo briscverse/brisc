@@ -1617,7 +1617,7 @@ class Pseudobulk:
             obs[cell_type] = pl.concat(cell_type_obs)
             check_unique_names(
                 obs[cell_type][:, 0], 'obs_names', num_threads,
-                suffix=f' after concatenation for cell type {cell_type!r}')
+                error=f' after concatenation for cell type {cell_type!r}')
             arrays = [dataset._X[cell_type] for dataset in datasets]
             output_dtype = np.result_type(*(array.dtype for array in arrays))
             cell_type_threads = process_num_threads(
@@ -1902,7 +1902,7 @@ class Pseudobulk:
             var[cell_type] = pl.concat(cell_type_var)
             check_unique_names(
                 var[cell_type][:, 0], 'var_names', num_threads,
-                suffix=f' after concatenation for cell type {cell_type!r}')
+                error=f' after concatenation for cell type {cell_type!r}')
             arrays = [dataset._X[cell_type] for dataset in datasets]
             output_dtype = np.result_type(*(array.dtype for array in arrays))
             cell_type_threads = process_num_threads(
@@ -3060,11 +3060,8 @@ class Pseudobulk:
                           nulls_equal=nulls_equal, coalesce=coalesce,
                           maintain_order='left')
             if len(obs[cell_type]) > len(self._obs[cell_type]):
-                other_on = to_tuple(right_on if right_on is not None else on)
-                assert other.select(other_on).is_duplicated().any()
-                duplicate_column = other_on[0] if len(other_on) == 1 else \
-                    next(column for column in other_on
-                         if other[column].is_duplicated().any())
+                duplicate_column = \
+                    to_tuple(right_on if right_on is not None else on)[0]
                 error_message = (
                     f'other[{duplicate_column!r}] contains duplicate values, '
                     f'so it must be deduplicated before being joined on')
@@ -3214,11 +3211,8 @@ class Pseudobulk:
                           nulls_equal=nulls_equal, coalesce=coalesce,
                           maintain_order='left')
             if len(var[cell_type]) > len(self._var[cell_type]):
-                other_on = to_tuple(right_on if right_on is not None else on)
-                assert other.select(other_on).is_duplicated().any()
-                duplicate_column = other_on[0] if len(other_on) == 1 else \
-                    next(column for column in other_on
-                         if other[column].is_duplicated().any())
+                duplicate_column = \
+                    to_tuple(right_on if right_on is not None else on)[0]
                 error_message = (
                     f'other[{duplicate_column!r}] contains duplicate values, '
                     f'so it must be deduplicated before being joined on')

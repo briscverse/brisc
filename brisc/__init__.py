@@ -8,35 +8,12 @@ try:
 except ImportError:
     __version__ = '0.0.0+unknown'
 
-# Disable HDF5 file locking, which can cause issues when loading
-os.environ['HDF5_USE_FILE_LOCKING'] = 'FALSE'
-
-# Python's `logging` module calls `os.register_at_fork()` to handle aspects of
-# its internal locking. Unfortunately, this can cause KeyboardInterrupts to be
-# repeatedly ignored in multiprocessing-based HDF5 loading with errors like:
-# Exception ignored in: <function _releaseLock at 0x7fb85797c5e0>
-# Traceback (most recent call last):
-#   File ".../logging/__init__.py", line 243, in _releaseLock
-#     def _releaseLock():
-# To get around this bug, temporarily monkeypatch `os.register_at_fork()` to be
-# a null-op, then `import logging`. Unfortunately, there's no way to unregister
-# a callback created with `os.register_at_fork()`, so this "fix" only works
-# when the `logging` module has not been imported yet.
-if 'logging' not in sys.modules and hasattr(os, 'register_at_fork'):
-    original_register_at_fork = os.register_at_fork
-    os.register_at_fork = lambda *args, **kwargs: None
-    try:
-        import logging
-    finally:
-        os.register_at_fork = original_register_at_fork
-
 # Ignore Ctrl + C when importing certain modules, to avoid errors due to
 # incomplete imports
 main_thread = threading.current_thread() is threading.main_thread()
 if main_thread:
     original_sigint_handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
 try:
-    import h5py
     import numpy as np
     import polars as pl
 finally:
