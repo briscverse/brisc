@@ -23,7 +23,7 @@ from .utils import array_equal, cast_to_Enum, check_bounds, check_dtype, \
 from .validated_dict import Obs, Var, X_
 import_cython({'cyutils': ('has_all_zero_columns', 'stdtrit'),
                'limma_voom': ('limma_voom', 'qr', 'regress_out'),
-               'norm_factors': 'calc_norm_factors'})
+               'norm_factors': ('calc_norm_factors', 'get_library_sizes')})
 
 
 class Pseudobulk:
@@ -4363,8 +4363,12 @@ class Pseudobulk:
                 f'forget to run Pseudobulk.qc()?')
             raise ValueError(error_message)
 
-        # Calculate raw library sizes
-        library_size = X.sum(axis=1)
+        # Calculate raw library sizes and upper quartiles
+        library_size = np.empty(num_samples)
+        upper_quartile = np.empty(num_samples)
+        get_library_sizes(X=unsigned_view(X), library_size=library_size,
+                          upper_quartile=upper_quartile,
+                          num_threads=num_threads)
 
         # Raise an error if any raw library sizes are 0
         if library_size.min() == 0:
@@ -4374,7 +4378,7 @@ class Pseudobulk:
             raise ValueError(error_message)
 
         # Determine which sample is the reference sample
-        f75 = np.quantile(X, 0.75, axis=1) / library_size
+        f75 = upper_quartile / library_size
         if np.median(f75) < 1e-20:
             ref_sample = np.argmax(np.sqrt(X).sum(axis=1))
         else:
