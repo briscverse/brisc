@@ -4,7 +4,7 @@ cimport numpy as np
 from cpython.exc cimport PyErr_CheckSignals
 from cython.parallel cimport parallel, prange, threadid
 from libc.string cimport memcpy
-from .cyutils cimport SigintChecker, atomic_add, atomic_and, atomic_or, \
+from .cyutils cimport SigintChecker, atomic_add, atomic_and, \
     get_thread_offset, lower_bound
 from .numa cimport numa_vector, uninitialized_vector
 from .types cimport bit_width, signed_integer, signed_integer2, unsigned_, \
@@ -105,84 +105,30 @@ cdef extern from * nogil:
                                          T* Ax_start, T* Ax_end) noexcept
 
 
-def check_bounds_only(const unsigned_integer[::1] x,
-                      const unsigned length,
-                      unsigned num_threads):
-    # For unsigned integer arrays
-
+def check_indices(const unsigned_integer[::1] x,
+                  const unsigned_integer length,
+                  unsigned_integer[::1] wrapped,
+                  unsigned num_threads):
+    # Return whether any index in `x` is out of bounds. Signed indices must be
+    # passed in as unsigned, so that negative indices look like huge ones. If
+    # `wrapped` is not None, first wrap negative indices around by adding
+    # `length` (which overflows back to the correct index), and store the
+    # result in `wrapped`.
     cdef unsigned i, array_length = x.shape[0]
+    cdef unsigned_integer index
     cdef bint out_of_bounds = False
 
     num_threads = min(num_threads, array_length)
-    if num_threads <= 1:
-        for i in range(array_length):
-            if x[i] >= length:
-                out_of_bounds = True
-                return out_of_bounds
-    else:
-        # Use hardware-level atomics to thread-safely flag
-        # out-of-bounds indices
+    if wrapped is None:
         for i in prange(array_length, nogil=True, num_threads=num_threads):
-            if x[i] >= length:
-                atomic_or(out_of_bounds, True)
-                break
-    return out_of_bounds
-
-
-def check_bounds_and_negative_indices(const signed_integer[::1] x,
-                                      const signed_integer length,
-                                      unsigned num_threads):
-    # First pass for signed integer arrays that do not own their own data, to
-    # check out-of-bounds indices and decide whether to copy
-
-    cdef unsigned i, array_length = x.shape[0]
-    cdef bint out_of_bounds = False, negative_indices = False
-
-    num_threads = min(num_threads, array_length)
-    if num_threads <= 1:
-        for i in range(array_length):
-            if x[i] < -length or x[i] >= length:
-                out_of_bounds = True
-                return out_of_bounds, negative_indices
-            if x[i] < 0:
-                negative_indices = True
+            out_of_bounds |= x[i] >= length
     else:
-        # Use hardware-level atomics to thread-safely flag negative and
-        # out-of-bounds indices
         for i in prange(array_length, nogil=True, num_threads=num_threads):
-            if x[i] < -length or x[i] >= length:
-                atomic_or(out_of_bounds, True)
-                break
-            if x[i] < 0:
-                atomic_or(negative_indices, True)
-    return out_of_bounds, negative_indices
-
-
-def check_bounds_and_wrap_around(signed_integer[::1] x,
-                                 const signed_integer length,
-                                 unsigned num_threads):
-    # For signed integer arrays that own their own data
-
-    cdef unsigned i, array_length = x.shape[0]
-    cdef bint out_of_bounds = False
-
-    num_threads = min(num_threads, array_length)
-    if num_threads <= 1:
-        for i in range(array_length):
-            if x[i] < -length or x[i] >= length:
-                out_of_bounds = True
-                return out_of_bounds
-            if x[i] < 0:
-                x[i] += length
-    else:
-        # Use hardware-level atomics to thread-safely flag
-        # out-of-bounds indices
-        for i in prange(array_length, nogil=True, num_threads=num_threads):
-            if x[i] < -length or x[i] >= length:
-                atomic_or(out_of_bounds, True)
-                break
-            if x[i] < 0:
-                x[i] += length
+            index = x[i]
+            if index >= length:
+                index = index + length
+            wrapped[i] = index
+            out_of_bounds |= index >= length
     return out_of_bounds
 
 
@@ -272,9 +218,7 @@ def csr_sort_indices(const unsigned n_row,
                                      &Ax[0] + row_start, &Ax[0] + row_end)
 
 
-def get_csr_submatrix1(const unsigned n_row,
-                       const unsigned n_col,
-                       const signed_integer[::1] Ap,
+def get_csr_submatrix1(const signed_integer[::1] Ap,
                        const signed_integer[::1] Aj,
                        const signed_integer ir0,
                        const signed_integer ir1,
@@ -323,9 +267,7 @@ def get_csr_submatrix1(const unsigned n_row,
                     break
 
 
-def get_csr_submatrix1_check(const unsigned n_row,
-                             const unsigned n_col,
-                             const signed_integer[::1] Ap,
+def get_csr_submatrix1_check(const signed_integer[::1] Ap,
                              const signed_integer[::1] Aj,
                              const signed_integer ir0,
                              const signed_integer ir1,
@@ -342,67 +284,48 @@ def get_csr_submatrix1_check(const unsigned n_row,
         has_sorted_indices = True
 
     Bp[0] = 0
+    if new_n_row == 0:
+        return True, True
+
     num_threads = min(num_threads, new_n_row)
-    if num_threads <= 1:
-        for i in range(new_n_row):
+    with SigintChecker() as checker, nogil, \
+            parallel(num_threads=num_threads):
+        thread_index = threadid()
+        start_row, end_row = \
+            get_thread_offset(Ap_subset, thread_index, num_threads)
+        local_canonical = True
+        local_sorted = True
+        for i in range(start_row, end_row):
             new_nnz = 0
             row_start = Ap[ir0 + i]
             row_end = Ap[ir0 + i + 1]
             if row_start < row_end:
                 if Aj[row_start] >= ic0 and Aj[row_start] < ic1:
-                    new_nnz += 1
-                for jj in range(row_start + 1, row_end):
-                    if Aj[jj - 1] >= Aj[jj]:
-                        has_canonical_format = False
-                        if Aj[jj - 1] > Aj[jj]:
-                            has_sorted_indices = False
-                    if Aj[jj] >= ic0 and Aj[jj] < ic1:
-                        new_nnz += 1
+                    new_nnz = new_nnz + 1
+                if local_canonical or local_sorted:
+                    for jj in range(row_start + 1, row_end):
+                        if Aj[jj - 1] >= Aj[jj]:
+                            local_canonical = False
+                            if Aj[jj - 1] > Aj[jj]:
+                                local_sorted = False
+                        if Aj[jj] >= ic0 and Aj[jj] < ic1:
+                            new_nnz = new_nnz + 1
+                else:
+                    for jj in range(row_start + 1, row_end):
+                        if Aj[jj] >= ic0 and Aj[jj] < ic1:
+                            new_nnz = new_nnz + 1
             Bp[i + 1] = new_nnz
 
-            if i % 8192 == 8191:
-                PyErr_CheckSignals()
-    else:
-        with SigintChecker() as checker, nogil, \
-                parallel(num_threads=num_threads):
-            thread_index = threadid()
-            start_row, end_row = \
-                get_thread_offset(Ap_subset, thread_index, num_threads)
-            local_canonical = True
-            local_sorted = True
-            for i in range(start_row, end_row):
-                new_nnz = 0
-                row_start = Ap[ir0 + i]
-                row_end = Ap[ir0 + i + 1]
-                if row_start < row_end:
-                    if Aj[row_start] >= ic0 and Aj[row_start] < ic1:
-                        new_nnz = new_nnz + 1
-                    if local_canonical or local_sorted:
-                        for jj in range(row_start + 1, row_end):
-                            if Aj[jj - 1] >= Aj[jj]:
-                                local_canonical = False
-                                if Aj[jj - 1] > Aj[jj]:
-                                    local_sorted = False
-                            if Aj[jj] >= ic0 and Aj[jj] < ic1:
-                                new_nnz = new_nnz + 1
-                    else:
-                        for jj in range(row_start + 1, row_end):
-                            if Aj[jj] >= ic0 and Aj[jj] < ic1:
-                                new_nnz = new_nnz + 1
-                Bp[i + 1] = new_nnz
-
-                if i % 8192 == 8191 and checker.interrupted():
-                    break
-            if not local_canonical:
-                atomic_and(has_canonical_format, False)
-            if not local_sorted:
-                atomic_and(has_sorted_indices, False)
+            if i % 8192 == 8191 and checker.interrupted():
+                break
+        if not local_canonical:
+            atomic_and(has_canonical_format, False)
+        if not local_sorted:
+            atomic_and(has_sorted_indices, False)
     return has_canonical_format, has_sorted_indices
 
 
-def get_csr_submatrix1_sorted(const unsigned n_row,
-                              const unsigned n_col,
-                              const signed_integer[::1] Ap,
+def get_csr_submatrix1_sorted(const signed_integer[::1] Ap,
                               const signed_integer[::1] Aj,
                               const signed_integer ir0,
                               const signed_integer ir1,
@@ -446,9 +369,7 @@ def get_csr_submatrix1_sorted(const unsigned n_row,
                     Bp[i + 1] = 0
 
 
-def get_csr_submatrix2(const unsigned n_row,
-                       const unsigned n_col,
-                       const signed_integer[::1] Ap,
+def get_csr_submatrix2(const signed_integer[::1] Ap,
                        const signed_integer[::1] Aj,
                        const bit_width[::1] Ax,
                        const signed_integer ir0,
@@ -497,9 +418,7 @@ def get_csr_submatrix2(const unsigned n_row,
                     break
 
 
-def get_csr_submatrix2_sorted(const unsigned n_row,
-                              const unsigned n_col,
-                              const signed_integer[::1] Ap,
+def get_csr_submatrix2_sorted(const signed_integer[::1] Ap,
                               const signed_integer[::1] Aj,
                               const bit_width[::1] Ax,
                               const signed_integer ir0,
@@ -633,33 +552,48 @@ def csr_row_index(const unsigned_integer[::1] rows,
     with SigintChecker() as checker, nogil, parallel(num_threads=num_threads):
         thread_index = threadid()
         start_row, end_row = get_thread_offset(Bp, thread_index, num_threads)
-        local_canonical = True
-        local_sorted = True
-        for i in range(start_row, end_row):
-            row = rows[i]
-            row_start = Ap[row]
-            row_end = Ap[row + 1]
-            row_len = row_end - row_start
-            if row_len > 0:
-                if check_canonical and (local_canonical or local_sorted):
-                    for jj in range(row_start + 1, row_end):
-                        if Aj[jj - 1] >= Aj[jj]:
-                            local_canonical = False
-                            if Aj[jj - 1] > Aj[jj]:
-                                local_sorted = False
-                dest_row_start = Bp[i]
-                copy_indices(Aj, row_start, row_len, Bj, dest_row_start)
-                memcpy(&Bx[dest_row_start * itemsize],
-                       &Ax[row_start * itemsize], row_len * itemsize)
-
-            # Check for KeyboardInterrupts
-            if i % 8192 == 8191 and checker.interrupted():
-                break
         if check_canonical:
+            local_canonical = True
+            local_sorted = True
+            for i in range(start_row, end_row):
+                row = rows[i]
+                row_start = Ap[row]
+                row_end = Ap[row + 1]
+                row_len = row_end - row_start
+                if row_len > 0:
+                    if local_canonical or local_sorted:
+                        for jj in range(row_start + 1, row_end):
+                            if Aj[jj - 1] >= Aj[jj]:
+                                local_canonical = False
+                                if Aj[jj - 1] > Aj[jj]:
+                                    local_sorted = False
+                    dest_row_start = Bp[i]
+                    copy_indices(Aj, row_start, row_len, Bj, dest_row_start)
+                    memcpy(&Bx[dest_row_start * itemsize],
+                           &Ax[row_start * itemsize], row_len * itemsize)
+
+                # Check for KeyboardInterrupts
+                if i % 8192 == 8191 and checker.interrupted():
+                    break
             if not local_canonical:
                 atomic_and(has_canonical_format, False)
             if not local_sorted:
                 atomic_and(has_sorted_indices, False)
+        else:
+            for i in range(start_row, end_row):
+                row = rows[i]
+                row_start = Ap[row]
+                row_end = Ap[row + 1]
+                row_len = row_end - row_start
+                if row_len > 0:
+                    dest_row_start = Bp[i]
+                    copy_indices(Aj, row_start, row_len, Bj, dest_row_start)
+                    memcpy(&Bx[dest_row_start * itemsize],
+                           &Ax[row_start * itemsize], row_len * itemsize)
+
+                # Check for KeyboardInterrupts
+                if i % 8192 == 8191 and checker.interrupted():
+                    break
 
     return has_canonical_format, has_sorted_indices
 
@@ -690,33 +624,48 @@ def csr_row_slice(const long long start,
     with SigintChecker() as checker, nogil, parallel(num_threads=num_threads):
         thread_index = threadid()
         start_row, end_row = get_thread_offset(Bp, thread_index, num_threads)
-        local_canonical = True
-        local_sorted = True
-        for i in range(start_row, end_row):
-            row = start + i * step
-            row_start = Ap[row]
-            row_end = Ap[row + 1]
-            row_len = row_end - row_start
-            if row_len > 0:
-                if check_canonical and (local_canonical or local_sorted):
-                    for jj in range(row_start + 1, row_end):
-                        if Aj[jj - 1] >= Aj[jj]:
-                            local_canonical = False
-                            if Aj[jj - 1] > Aj[jj]:
-                                local_sorted = False
-                dest_row_start = Bp[i]
-                copy_indices(Aj, row_start, row_len, Bj, dest_row_start)
-                memcpy(&Bx[dest_row_start * itemsize],
-                       &Ax[row_start * itemsize], row_len * itemsize)
-
-            # Check for KeyboardInterrupts
-            if i % 8192 == 8191 and checker.interrupted():
-                break
         if check_canonical:
+            local_canonical = True
+            local_sorted = True
+            for i in range(start_row, end_row):
+                row = start + i * step
+                row_start = Ap[row]
+                row_end = Ap[row + 1]
+                row_len = row_end - row_start
+                if row_len > 0:
+                    if local_canonical or local_sorted:
+                        for jj in range(row_start + 1, row_end):
+                            if Aj[jj - 1] >= Aj[jj]:
+                                local_canonical = False
+                                if Aj[jj - 1] > Aj[jj]:
+                                    local_sorted = False
+                    dest_row_start = Bp[i]
+                    copy_indices(Aj, row_start, row_len, Bj, dest_row_start)
+                    memcpy(&Bx[dest_row_start * itemsize],
+                           &Ax[row_start * itemsize], row_len * itemsize)
+
+                # Check for KeyboardInterrupts
+                if i % 8192 == 8191 and checker.interrupted():
+                    break
             if not local_canonical:
                 atomic_and(has_canonical_format, False)
             if not local_sorted:
                 atomic_and(has_sorted_indices, False)
+        else:
+            for i in range(start_row, end_row):
+                row = start + i * step
+                row_start = Ap[row]
+                row_end = Ap[row + 1]
+                row_len = row_end - row_start
+                if row_len > 0:
+                    dest_row_start = Bp[i]
+                    copy_indices(Aj, row_start, row_len, Bj, dest_row_start)
+                    memcpy(&Bx[dest_row_start * itemsize],
+                           &Ax[row_start * itemsize], row_len * itemsize)
+
+                # Check for KeyboardInterrupts
+                if i % 8192 == 8191 and checker.interrupted():
+                    break
 
     return has_canonical_format, has_sorted_indices
 
@@ -769,23 +718,30 @@ def csr_column_index1_unique(const int[::1] column_map,
     num_threads = min(num_threads, num_rows)
     with nogil, parallel(num_threads=num_threads):
         thread_index = threadid()
+        thread_sum = 0
         if row_indices is None:
             start_row, end_row = \
                 get_thread_offset(Ap, thread_index, num_threads)
+            for row in range(start_row, end_row):
+                row_nnz = 0
+                for jj in range(Ap[row], Ap[row + 1]):
+                    if column_map[Aj[jj]] >= 0:
+                        row_nnz = row_nnz + 1
+                Bp[row + 1] = row_nnz
+                thread_sum = thread_sum + row_nnz
         else:
             start_row = \
                 <unsigned long long> thread_index * num_rows / num_threads
             end_row = <unsigned long long> (thread_index + 1) * num_rows / \
                 num_threads
-        thread_sum = 0
-        for i in range(start_row, end_row):
-            row = i if row_indices is None else row_indices[i]
-            row_nnz = 0
-            for jj in range(Ap[row], Ap[row + 1]):
-                if column_map[Aj[jj]] >= 0:
-                    row_nnz = row_nnz + 1
-            Bp[i + 1] = row_nnz
-            thread_sum = thread_sum + row_nnz
+            for i in range(start_row, end_row):
+                row = row_indices[i]
+                row_nnz = 0
+                for jj in range(Ap[row], Ap[row + 1]):
+                    if column_map[Aj[jj]] >= 0:
+                        row_nnz = row_nnz + 1
+                Bp[i + 1] = row_nnz
+                thread_sum = thread_sum + row_nnz
         atomic_add(total_nnz, thread_sum)
     return total_nnz
 
@@ -816,20 +772,30 @@ def csr_column_index2_unique(const int[::1] column_map,
         if row_indices is None:
             start_row, end_row = \
                 get_thread_offset(Ap, thread_index, num_threads)
+            for row in range(start_row, end_row):
+                n = Bp[row]
+                for jj in range(Ap[row], Ap[row + 1]):
+                    new_column = column_map[Aj[jj]]
+                    if new_column >= 0:
+                        Bj[n] = new_column
+                        Bx[n] = Ax[jj]
+                        n = n + 1
+                if row % 8192 == 8191 and checker.interrupted():
+                    break
         else:
             start_row, end_row = \
                 get_thread_offset(Bp, thread_index, num_threads)
-        for i in range(start_row, end_row):
-            row = i if row_indices is None else row_indices[i]
-            n = Bp[i]
-            for jj in range(Ap[row], Ap[row + 1]):
-                new_column = column_map[Aj[jj]]
-                if new_column >= 0:
-                    Bj[n] = new_column
-                    Bx[n] = Ax[jj]
-                    n = n + 1
-            if i % 8192 == 8191 and checker.interrupted():
-                break
+            for i in range(start_row, end_row):
+                row = row_indices[i]
+                n = Bp[i]
+                for jj in range(Ap[row], Ap[row + 1]):
+                    new_column = column_map[Aj[jj]]
+                    if new_column >= 0:
+                        Bj[n] = new_column
+                        Bx[n] = Ax[jj]
+                        n = n + 1
+                if i % 8192 == 8191 and checker.interrupted():
+                    break
 
 
 def csr_column_index1(const unsigned n_col,
@@ -864,17 +830,22 @@ def csr_column_index1(const unsigned n_col,
             if row_indices is None:
                 start_row, end_row = \
                     get_thread_offset(Ap, thread_index, num_threads)
+                for row in range(start_row, end_row):
+                    new_nnz = 0
+                    for jj in range(Ap[row], Ap[row + 1]):
+                        new_nnz = new_nnz + col_offsets[Aj[jj]]
+                    Bp[row + 1] = new_nnz
             else:
                 start_row = \
                     <unsigned long long> thread_index * num_rows / num_threads
                 end_row = <unsigned long long> (thread_index + 1) * \
                     num_rows / num_threads
-            for i in range(start_row, end_row):
-                row = i if row_indices is None else row_indices[i]
-                new_nnz = 0
-                for jj in range(Ap[row], Ap[row + 1]):
-                    new_nnz = new_nnz + col_offsets[Aj[jj]]
-                Bp[i + 1] = new_nnz
+                for i in range(start_row, end_row):
+                    row = row_indices[i]
+                    new_nnz = 0
+                    for jj in range(Ap[row], Ap[row + 1]):
+                        new_nnz = new_nnz + col_offsets[Aj[jj]]
+                    Bp[i + 1] = new_nnz
 
     # cumsum in-place
     for j in range(1, n_col):
@@ -908,158 +879,95 @@ def csr_column_index2(const long long[::1] col_order,
         if row_indices is None:
             start_row, end_row = \
                 get_thread_offset(Ap, thread_index, num_threads)
+            for row in range(start_row, end_row):
+                n = Bp[row]
+                for jj in range(Ap[row], Ap[row + 1]):
+                    j = Aj[jj]
+                    offset = col_offsets[j]
+                    prev_offset = 0 if j == 0 else col_offsets[j - 1]
+                    if offset != prev_offset:
+                        v = Ax[jj]
+                        for k in range(prev_offset, offset):
+                            Bj[n] = col_order[k]
+                            Bx[n] = v
+                            n = n + 1
+
+                # Check for KeyboardInterrupts
+                if row % 8192 == 8191 and checker.interrupted():
+                    break
         else:
             start_row, end_row = \
                 get_thread_offset(Bp, thread_index, num_threads)
-        for i in range(start_row, end_row):
-            row = i if row_indices is None else row_indices[i]
-            n = Bp[i]
-            for jj in range(Ap[row], Ap[row + 1]):
-                j = Aj[jj]
-                offset = col_offsets[j]
-                prev_offset = 0 if j == 0 else col_offsets[j - 1]
-                if offset != prev_offset:
-                    v = Ax[jj]
-                    for k in range(prev_offset, offset):
-                        Bj[n] = col_order[k]
-                        Bx[n] = v
-                        n = n + 1
+            for i in range(start_row, end_row):
+                row = row_indices[i]
+                n = Bp[i]
+                for jj in range(Ap[row], Ap[row + 1]):
+                    j = Aj[jj]
+                    offset = col_offsets[j]
+                    prev_offset = 0 if j == 0 else col_offsets[j - 1]
+                    if offset != prev_offset:
+                        v = Ax[jj]
+                        for k in range(prev_offset, offset):
+                            Bj[n] = col_order[k]
+                            Bx[n] = v
+                            n = n + 1
 
-            # Check for KeyboardInterrupts
-            if i % 8192 == 8191 and checker.interrupted():
-                break
+                # Check for KeyboardInterrupts
+                if i % 8192 == 8191 and checker.interrupted():
+                    break
 
 
-def csr_sample_values(const unsigned n_row,
-                      const signed_integer[::1] Ap,
+def csr_sample_values(const signed_integer[::1] Ap,
                       const signed_integer[::1] Aj,
                       const unsigned_numeric[::1] Ax,
                       const signed_integer n_samples,
                       const unsigned_integer[::1] Bi,
                       const unsigned_integer2[::1] Bj,
                       unsigned_numeric[::1] Bx,
-                      unsigned num_threads):
+                      unsigned num_threads,
+                      const bint is_canonical,
+                      const bint is_sorted):
+    # Look up the values at `(Bi[n], Bj[n])`, summing any duplicates. Use
+    # binary search if `is_canonical` or `is_sorted`; otherwise, scan each row.
     cdef SigintChecker checker
     cdef signed_integer n, i, j, row_start, row_end, offset, jj
     cdef unsigned_numeric x
 
     num_threads = min(num_threads, <unsigned> n_samples)
-    if num_threads <= 1:
-        for n in range(n_samples):
-            i = Bi[n]  # sample row
-            j = Bj[n]  # sample column
-
-            row_start = Ap[i]
-            row_end = Ap[i + 1]
-
-            x = 0
-            for jj in range(row_start, row_end):
-                if Aj[jj] == j:
-                    x += Ax[jj]
-            Bx[n] = x
-
-            # Check for KeyboardInterrupts
-            if n % 8192 == 8191:
-                PyErr_CheckSignals()
-    else:
-        with SigintChecker() as checker:
-            for n in prange(n_samples, nogil=True, num_threads=num_threads):
-                i = Bi[n]  # sample row
-                j = Bj[n]  # sample column
-
+    if is_canonical:
+        if num_threads <= 1:
+            for n in range(n_samples):
+                i = Bi[n]
+                j = Bj[n]
                 row_start = Ap[i]
                 row_end = Ap[i + 1]
-
-                x = 0
-                for jj in range(row_start, row_end):
-                    if Aj[jj] == j:
-                        x = x + Ax[jj]
-                Bx[n] = x
-
-                # Check for KeyboardInterrupts
-                if n % 8192 == 8191 and checker.interrupted():
-                    break
-
-
-def csr_sample_values_canonical(const unsigned n_row,
-                                const signed_integer[::1] Ap,
-                                const signed_integer[::1] Aj,
-                                const bit_width[::1] Ax,
-                                const signed_integer n_samples,
-                                const unsigned_integer[::1] Bi,
-                                const unsigned_integer2[::1] Bj,
-                                bit_width[::1] Bx,
-                                unsigned num_threads):
-    cdef signed_integer n, i, j, row_start, row_end, offset
-
-    num_threads = min(num_threads, <unsigned> n_samples)
-    if num_threads <= 1:
-        for n in range(n_samples):
-            i = Bi[n]
-            j = Bj[n]
-            row_start = Ap[i]
-            row_end = Ap[i + 1]
-            if row_start < row_end:
-                offset = lower_bound(
-                    &Aj[0] + row_start, &Aj[0] + row_end, j) - &Aj[0]
-                if offset < row_end and Aj[offset] == j:
-                    Bx[n] = Ax[offset]
+                if row_start < row_end:
+                    offset = lower_bound(
+                        &Aj[0] + row_start, &Aj[0] + row_end, j) - &Aj[0]
+                    if offset < row_end and Aj[offset] == j:
+                        Bx[n] = Ax[offset]
+                    else:
+                        Bx[n] = 0
                 else:
                     Bx[n] = 0
-            else:
-                Bx[n] = 0
-    else:
-        for n in prange(n_samples, nogil=True, num_threads=num_threads):
-            i = Bi[n]
-            j = Bj[n]
-            row_start = Ap[i]
-            row_end = Ap[i + 1]
-            if row_start < row_end:
-                offset = lower_bound(
-                    &Aj[0] + row_start, &Aj[0] + row_end, j) - &Aj[0]
-                if offset < row_end and Aj[offset] == j:
-                    Bx[n] = Ax[offset]
-                else:
-                    Bx[n] = 0
-            else:
-                Bx[n] = 0
-
-
-def csr_sample_values_sorted(const unsigned n_row,
-                             const signed_integer[::1] Ap,
-                             const signed_integer[::1] Aj,
-                             const unsigned_numeric[::1] Ax,
-                             const signed_integer n_samples,
-                             const unsigned_integer[::1] Bi,
-                             const unsigned_integer2[::1] Bj,
-                             unsigned_numeric[::1] Bx,
-                             unsigned num_threads):
-    cdef SigintChecker checker
-    cdef signed_integer n, i, j, row_start, row_end, offset
-    cdef unsigned_numeric x
-
-    num_threads = min(num_threads, <unsigned> n_samples)
-    if num_threads <= 1:
-        for n in range(n_samples):
-            i = Bi[n]
-            j = Bj[n]
-            row_start = Ap[i]
-            row_end = Ap[i + 1]
-            x = 0
-            if row_start < row_end:
-                offset = lower_bound(
-                    &Aj[0] + row_start, &Aj[0] + row_end, j) - &Aj[0]
-                while offset < row_end and Aj[offset] == j:
-                    x = x + Ax[offset]
-                    offset = offset + 1
-            Bx[n] = x
-
-            # Check for KeyboardInterrupts
-            if n % 8192 == 8191:
-                PyErr_CheckSignals()
-    else:
-        with SigintChecker() as checker:
+        else:
             for n in prange(n_samples, nogil=True, num_threads=num_threads):
+                i = Bi[n]
+                j = Bj[n]
+                row_start = Ap[i]
+                row_end = Ap[i + 1]
+                if row_start < row_end:
+                    offset = lower_bound(
+                        &Aj[0] + row_start, &Aj[0] + row_end, j) - &Aj[0]
+                    if offset < row_end and Aj[offset] == j:
+                        Bx[n] = Ax[offset]
+                    else:
+                        Bx[n] = 0
+                else:
+                    Bx[n] = 0
+    elif is_sorted:
+        if num_threads <= 1:
+            for n in range(n_samples):
                 i = Bi[n]
                 j = Bj[n]
                 row_start = Ap[i]
@@ -1074,8 +982,65 @@ def csr_sample_values_sorted(const unsigned n_row,
                 Bx[n] = x
 
                 # Check for KeyboardInterrupts
-                if n % 8192 == 8191 and checker.interrupted():
-                    break
+                if n % 8192 == 8191:
+                    PyErr_CheckSignals()
+        else:
+            with SigintChecker() as checker:
+                for n in prange(n_samples, nogil=True,
+                                num_threads=num_threads):
+                    i = Bi[n]
+                    j = Bj[n]
+                    row_start = Ap[i]
+                    row_end = Ap[i + 1]
+                    x = 0
+                    if row_start < row_end:
+                        offset = lower_bound(
+                            &Aj[0] + row_start, &Aj[0] + row_end, j) - &Aj[0]
+                        while offset < row_end and Aj[offset] == j:
+                            x = x + Ax[offset]
+                            offset = offset + 1
+                    Bx[n] = x
+
+                    # Check for KeyboardInterrupts
+                    if n % 8192 == 8191 and checker.interrupted():
+                        break
+    else:
+        if num_threads <= 1:
+            for n in range(n_samples):
+                i = Bi[n]  # sample row
+                j = Bj[n]  # sample column
+
+                row_start = Ap[i]
+                row_end = Ap[i + 1]
+
+                x = 0
+                for jj in range(row_start, row_end):
+                    if Aj[jj] == j:
+                        x += Ax[jj]
+                Bx[n] = x
+
+                # Check for KeyboardInterrupts
+                if n % 8192 == 8191:
+                    PyErr_CheckSignals()
+        else:
+            with SigintChecker() as checker:
+                for n in prange(n_samples, nogil=True,
+                                num_threads=num_threads):
+                    i = Bi[n]  # sample row
+                    j = Bj[n]  # sample column
+
+                    row_start = Ap[i]
+                    row_end = Ap[i + 1]
+
+                    x = 0
+                    for jj in range(row_start, row_end):
+                        if Aj[jj] == j:
+                            x = x + Ax[jj]
+                    Bx[n] = x
+
+                    # Check for KeyboardInterrupts
+                    if n % 8192 == 8191 and checker.interrupted():
+                        break
 
 
 def csr_split_major1(const unsigned[::1] group_ids,
@@ -1196,46 +1161,81 @@ def csr_split_major2(const unsigned[::1] group_ids,
                 <unsigned long long> thread_index * num_major / num_threads
             end_row = <unsigned long long> (thread_index + 1) * num_major / \
                 num_threads
-        for row in range(start_row, end_row):
-            group = group_ids[row]
-            if group < num_groups:
-                dest_row = thread_row_offsets[thread_index, group]
-                thread_row_offsets[thread_index, group] = dest_row + 1
-                row_index_pointers[group][dest_row] = row
-                row_start = Ap[row]
-                row_end = Ap[row + 1]
-                row_len = row_end - row_start
-                dest_nnz = thread_nnz_offsets[thread_index, group]
-                thread_nnz_offsets[thread_index, group] = dest_nnz + row_len
-                if sizeof(signed_integer) == 8 and \
-                        Bp64_pointers[group] != NULL:
-                    Bp64_pointers[group][dest_row + 1] = dest_nnz + row_len
-                else:
-                    Bp32_pointers[group][dest_row + 1] = dest_nnz + row_len
-                if row_len > 0:
-                    if check_canonical and (
-                            thread_canonical[thread_index, group] or
-                            thread_sorted[thread_index, group]):
-                        for jj in range(row_start + 1, row_end):
-                            if Aj[jj - 1] >= Aj[jj]:
-                                thread_canonical[thread_index, group] = 0
-                                if Aj[jj - 1] > Aj[jj]:
-                                    thread_sorted[thread_index, group] = 0
+        if check_canonical:
+            for row in range(start_row, end_row):
+                group = group_ids[row]
+                if group < num_groups:
+                    dest_row = thread_row_offsets[thread_index, group]
+                    thread_row_offsets[thread_index, group] = dest_row + 1
+                    row_index_pointers[group][dest_row] = row
+                    row_start = Ap[row]
+                    row_end = Ap[row + 1]
+                    row_len = row_end - row_start
+                    dest_nnz = thread_nnz_offsets[thread_index, group]
+                    thread_nnz_offsets[thread_index, group] = \
+                        dest_nnz + row_len
                     if sizeof(signed_integer) == 8 and \
-                            Bj64_pointers[group] != NULL:
-                        memcpy(Bj64_pointers[group] + dest_nnz,
-                               &Aj[row_start], row_len * 8)
-                    elif sizeof(signed_integer) == 4:
-                        memcpy(Bj32_pointers[group] + dest_nnz,
-                               &Aj[row_start], row_len * 4)
+                            Bp64_pointers[group] != NULL:
+                        Bp64_pointers[group][dest_row + 1] = dest_nnz + row_len
                     else:
-                        Bj32 = Bj32_pointers[group] + dest_nnz
-                        for jj in range(row_len):
-                            Bj32[jj] = Aj[row_start + jj]
-                    memcpy(Bx_pointers[group] + dest_nnz * itemsize,
-                           &Ax[row_start * itemsize], row_len * itemsize)
-            if row % 8192 == 8191 and checker.interrupted():
-                break
+                        Bp32_pointers[group][dest_row + 1] = dest_nnz + row_len
+                    if row_len > 0:
+                        if thread_canonical[thread_index, group] or \
+                                thread_sorted[thread_index, group]:
+                            for jj in range(row_start + 1, row_end):
+                                if Aj[jj - 1] >= Aj[jj]:
+                                    thread_canonical[thread_index, group] = 0
+                                    if Aj[jj - 1] > Aj[jj]:
+                                        thread_sorted[thread_index, group] = 0
+                        if sizeof(signed_integer) == 8 and \
+                                Bj64_pointers[group] != NULL:
+                            memcpy(Bj64_pointers[group] + dest_nnz,
+                                   &Aj[row_start], row_len * 8)
+                        elif sizeof(signed_integer) == 4:
+                            memcpy(Bj32_pointers[group] + dest_nnz,
+                                   &Aj[row_start], row_len * 4)
+                        else:
+                            Bj32 = Bj32_pointers[group] + dest_nnz
+                            for jj in range(row_len):
+                                Bj32[jj] = Aj[row_start + jj]
+                        memcpy(Bx_pointers[group] + dest_nnz * itemsize,
+                               &Ax[row_start * itemsize], row_len * itemsize)
+                if row % 8192 == 8191 and checker.interrupted():
+                    break
+        else:
+            for row in range(start_row, end_row):
+                group = group_ids[row]
+                if group < num_groups:
+                    dest_row = thread_row_offsets[thread_index, group]
+                    thread_row_offsets[thread_index, group] = dest_row + 1
+                    row_index_pointers[group][dest_row] = row
+                    row_start = Ap[row]
+                    row_end = Ap[row + 1]
+                    row_len = row_end - row_start
+                    dest_nnz = thread_nnz_offsets[thread_index, group]
+                    thread_nnz_offsets[thread_index, group] = \
+                        dest_nnz + row_len
+                    if sizeof(signed_integer) == 8 and \
+                            Bp64_pointers[group] != NULL:
+                        Bp64_pointers[group][dest_row + 1] = dest_nnz + row_len
+                    else:
+                        Bp32_pointers[group][dest_row + 1] = dest_nnz + row_len
+                    if row_len > 0:
+                        if sizeof(signed_integer) == 8 and \
+                                Bj64_pointers[group] != NULL:
+                            memcpy(Bj64_pointers[group] + dest_nnz,
+                                   &Aj[row_start], row_len * 8)
+                        elif sizeof(signed_integer) == 4:
+                            memcpy(Bj32_pointers[group] + dest_nnz,
+                                   &Aj[row_start], row_len * 4)
+                        else:
+                            Bj32 = Bj32_pointers[group] + dest_nnz
+                            for jj in range(row_len):
+                                Bj32[jj] = Aj[row_start + jj]
+                        memcpy(Bx_pointers[group] + dest_nnz * itemsize,
+                               &Ax[row_start * itemsize], row_len * itemsize)
+                if row % 8192 == 8191 and checker.interrupted():
+                    break
 
     if check_canonical:
         for group in range(num_groups):
@@ -1586,22 +1586,3 @@ def csr_eliminate_zeros(const unsigned n_row,
                 nnz += 1
             jj += 1
         Ap[i + 1] = nnz
-
-
-def wrap_around(signed_integer[::1] x,
-                const signed_integer length,
-                unsigned num_threads):
-    # Second pass for signed integer arrays that do not own their own data, to
-    # wrap around negative indices
-
-    cdef unsigned i, array_length = x.shape[0]
-
-    num_threads = min(num_threads, array_length)
-    if num_threads <= 1:
-        for i in range(array_length):
-            if x[i] < 0:
-                x[i] += length
-    else:
-        for i in prange(array_length, nogil=True, num_threads=num_threads):
-            if x[i] < 0:
-                x[i] += length

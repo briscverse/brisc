@@ -1559,9 +1559,13 @@ def parallel_subset_2d_cython(const bit_width[:, ::1] input_arr,
                 input_row = row_indices[i]
                 for j in range(num_cols):
                     output_arr[i, j] = input_arr[input_row, j]
+        elif row_indices is None:
+            for i in range(num_rows):
+                for j in range(num_cols):
+                    output_arr[i, j] = input_arr[i, col_indices[j]]
         else:
             for i in range(num_rows):
-                input_row = i if row_indices is None else row_indices[i]
+                input_row = row_indices[i]
                 for j in range(num_cols):
                     output_arr[i, j] = input_arr[input_row, col_indices[j]]
     elif col_indices is None:
@@ -1569,9 +1573,13 @@ def parallel_subset_2d_cython(const bit_width[:, ::1] input_arr,
             input_row = row_indices[i]
             for j in range(num_cols):
                 output_arr[i, j] = input_arr[input_row, j]
+    elif row_indices is None:
+        for i in prange(num_rows, num_threads=num_threads, nogil=True):
+            for j in range(num_cols):
+                output_arr[i, j] = input_arr[i, col_indices[j]]
     else:
         for i in prange(num_rows, num_threads=num_threads, nogil=True):
-            input_row = i if row_indices is None else row_indices[i]
+            input_row = row_indices[i]
             for j in range(num_cols):
                 output_arr[i, j] = input_arr[input_row, col_indices[j]]
 
@@ -1592,23 +1600,37 @@ cdef inline void scatter_subset_row(const signed_integer* src_indices,
     cdef long long jj
     cdef int new_column
 
-    if same_data:
+    if same_data and dest_itemsize == 4:
         for jj in range(start, end):
             new_column = column_map[src_indices[jj]]
             if new_column >= 0:
                 dest_indices[dest] = new_column
-                if dest_itemsize == 4:
-                    (<unsigned*> dest_data)[dest] = \
-                        (<const unsigned*> src_data)[jj]
-                elif dest_itemsize == 8:
-                    (<unsigned long long*> dest_data)[dest] = \
-                        (<const unsigned long long*> src_data)[jj]
-                elif dest_itemsize == 2:
-                    (<unsigned short*> dest_data)[dest] = \
-                        (<const unsigned short*> src_data)[jj]
-                else:
-                    memcpy(dest_data + dest * dest_itemsize,
-                           src_data + jj * dest_itemsize, dest_itemsize)
+                (<unsigned*> dest_data)[dest] = \
+                    (<const unsigned*> src_data)[jj]
+                dest = dest + 1
+    elif same_data and dest_itemsize == 8:
+        for jj in range(start, end):
+            new_column = column_map[src_indices[jj]]
+            if new_column >= 0:
+                dest_indices[dest] = new_column
+                (<unsigned long long*> dest_data)[dest] = \
+                    (<const unsigned long long*> src_data)[jj]
+                dest = dest + 1
+    elif same_data and dest_itemsize == 2:
+        for jj in range(start, end):
+            new_column = column_map[src_indices[jj]]
+            if new_column >= 0:
+                dest_indices[dest] = new_column
+                (<unsigned short*> dest_data)[dest] = \
+                    (<const unsigned short*> src_data)[jj]
+                dest = dest + 1
+    elif same_data:
+        for jj in range(start, end):
+            new_column = column_map[src_indices[jj]]
+            if new_column >= 0:
+                dest_indices[dest] = new_column
+                memcpy(dest_data + dest * dest_itemsize,
+                       src_data + jj * dest_itemsize, dest_itemsize)
                 dest = dest + 1
     else:
         for jj in range(start, end):
@@ -1721,6 +1743,13 @@ def split_by_group(const unsigned[::1] group_ids,
                         memcpy(
                             byte_output_pointers[group] + dest_row * row_bytes,
                             &input_arr[i, 0], row_bytes)
+            elif local_indices is None:
+                for i in range(start, end):
+                    group = group_ids[i]
+                    if group < num_groups:
+                        dest_row = thread_offsets[thread_index, group]
+                        thread_offsets[thread_index, group] = dest_row + 1
+                        index_output_pointers[group][dest_row] = i
             else:
                 for i in range(start, end):
                     group = group_ids[i]
@@ -1728,8 +1757,7 @@ def split_by_group(const unsigned[::1] group_ids,
                         dest_row = thread_offsets[thread_index, group]
                         thread_offsets[thread_index, group] = dest_row + 1
                         index_output_pointers[group][dest_row] = i
-                        if local_indices is not None:
-                            local_indices[i] = dest_row
+                        local_indices[i] = dest_row
 
 
 def stdtrit(const double[::1] df,
@@ -1897,12 +1925,18 @@ def subsample_grouped(const unsigned_code[::1] group_ids,
         if histogram_threads <= 1:
             group_sizes[:] = 0
             with nogil:
-                for i in range(num_elements):
-                    if mask is not None and not mask[i]:
-                        continue
-                    group = group_ids[i]
-                    if group < num_groups:
-                        group_sizes[group] += 1
+                if mask is None:
+                    for i in range(num_elements):
+                        group = group_ids[i]
+                        if group < num_groups:
+                            group_sizes[group] += 1
+                else:
+                    for i in range(num_elements):
+                        if not mask[i]:
+                            continue
+                        group = group_ids[i]
+                        if group < num_groups:
+                            group_sizes[group] += 1
         else:
             thread_offsets_buffer = numa_vector[unsigned_](histogram_threads)
             thread_offsets_buffer.resize(
@@ -1919,12 +1953,18 @@ def subsample_grouped(const unsigned_code[::1] group_ids,
                     end = \
                         <unsigned long long> (thread_index + 1) * \
                         num_elements / histogram_threads
-                    for i in range(start, end):
-                        if mask is not None and not mask[i]:
-                            continue
-                        group = group_ids[i]
-                        if group < num_groups:
-                            thread_offsets[thread_index + 1, group] += 1
+                    if mask is None:
+                        for i in range(start, end):
+                            group = group_ids[i]
+                            if group < num_groups:
+                                thread_offsets[thread_index + 1, group] += 1
+                    else:
+                        for i in range(start, end):
+                            if not mask[i]:
+                                continue
+                            group = group_ids[i]
+                            if group < num_groups:
+                                thread_offsets[thread_index + 1, group] += 1
                 for group in prange(num_groups,
                                     num_threads=min(histogram_threads,
                                                     num_groups)):
@@ -2070,18 +2110,43 @@ def subsample_grouped(const unsigned_code[::1] group_ids,
 
         if histogram_threads <= 1:
             output_index = 0
-            for i in range(num_elements):
-                if mask is not None and not mask[i]:
-                    continue
-                group = group_ids[i]
-                if group < num_groups:
-                    position = group_offsets[group]
-                    group_offsets[group] = position + 1
-                    if group_selected[position]:
-                        if return_indices:
+            if return_indices and mask is None:
+                for i in range(num_elements):
+                    group = group_ids[i]
+                    if group < num_groups:
+                        position = group_offsets[group]
+                        group_offsets[group] = position + 1
+                        if group_selected[position]:
                             indices_output[output_index] = i
                             output_index = output_index + 1
-                        else:
+            elif return_indices:
+                for i in range(num_elements):
+                    if not mask[i]:
+                        continue
+                    group = group_ids[i]
+                    if group < num_groups:
+                        position = group_offsets[group]
+                        group_offsets[group] = position + 1
+                        if group_selected[position]:
+                            indices_output[output_index] = i
+                            output_index = output_index + 1
+            elif mask is None:
+                for i in range(num_elements):
+                    group = group_ids[i]
+                    if group < num_groups:
+                        position = group_offsets[group]
+                        group_offsets[group] = position + 1
+                        if group_selected[position]:
+                            flag_output[i] = 1
+            else:
+                for i in range(num_elements):
+                    if not mask[i]:
+                        continue
+                    group = group_ids[i]
+                    if group < num_groups:
+                        position = group_offsets[group]
+                        group_offsets[group] = position + 1
+                        if group_selected[position]:
                             flag_output[i] = 1
         else:
             for group in prange(num_groups,
@@ -2101,16 +2166,26 @@ def subsample_grouped(const unsigned_code[::1] group_ids,
                     <unsigned long long> (thread_index + 1) * num_elements / \
                     histogram_threads
                 local_count = 0
-                for i in range(start, end):
-                    if mask is not None and not mask[i]:
-                        continue
-                    group = group_ids[i]
-                    if group < num_groups:
-                        position = thread_offsets[thread_index, group]
-                        thread_offsets[thread_index, group] = position + 1
-                        if group_selected[position]:
-                            flag_output[i] = 1
-                            local_count = local_count + 1
+                if mask is None:
+                    for i in range(start, end):
+                        group = group_ids[i]
+                        if group < num_groups:
+                            position = thread_offsets[thread_index, group]
+                            thread_offsets[thread_index, group] = position + 1
+                            if group_selected[position]:
+                                flag_output[i] = 1
+                                local_count = local_count + 1
+                else:
+                    for i in range(start, end):
+                        if not mask[i]:
+                            continue
+                        group = group_ids[i]
+                        if group < num_groups:
+                            position = thread_offsets[thread_index, group]
+                            thread_offsets[thread_index, group] = position + 1
+                            if group_selected[position]:
+                                flag_output[i] = 1
+                                local_count = local_count + 1
                 if return_indices:
                     thread_selected_counts[thread_index + 1] = local_count
 
@@ -2244,19 +2319,48 @@ def subsample_ungrouped(const unsigned num_elements,
                     memset(&mask_output[start], 1, remaining)
                 continue
             state = mix(seed ^ mix(block + 1)) if needed < remaining else 0
-            for i in range(start, end):
-                if mask is not None and not mask[i]:
-                    continue
-                if needed == remaining or randint(remaining, &state) < needed:
-                    if return_indices:
+            if return_indices and mask is None:
+                for i in range(start, end):
+                    if needed == remaining or \
+                            randint(remaining, &state) < needed:
                         indices_output[output_index] = i
                         output_index = output_index + 1
-                    else:
+                        needed = needed - 1
+                        if needed == 0:
+                            break
+                    remaining = remaining - 1
+            elif return_indices:
+                for i in range(start, end):
+                    if not mask[i]:
+                        continue
+                    if needed == remaining or \
+                            randint(remaining, &state) < needed:
+                        indices_output[output_index] = i
+                        output_index = output_index + 1
+                        needed = needed - 1
+                        if needed == 0:
+                            break
+                    remaining = remaining - 1
+            elif mask is None:
+                for i in range(start, end):
+                    if needed == remaining or \
+                            randint(remaining, &state) < needed:
                         mask_output[i] = 1
-                    needed = needed - 1
-                    if needed == 0:
-                        break
-                remaining = remaining - 1
+                        needed = needed - 1
+                        if needed == 0:
+                            break
+                    remaining = remaining - 1
+            else:
+                for i in range(start, end):
+                    if not mask[i]:
+                        continue
+                    if needed == remaining or \
+                            randint(remaining, &state) < needed:
+                        mask_output[i] = 1
+                        needed = needed - 1
+                        if needed == 0:
+                            break
+                    remaining = remaining - 1
 
     return output
 

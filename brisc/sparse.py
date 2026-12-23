@@ -13,18 +13,16 @@ from .utils import bitview, CASTABLE_DTYPES, import_cython, max_threads, \
     numa_zeros, optional_dependencies, parallel_copy, process_num_threads, \
     sparse_equal, split_by_width, unsigned_view
 import_cython({'cysparse': (
-    'check_bounds_only', 'check_bounds_and_negative_indices',
-    'check_bounds_and_wrap_around', 'csr_build_column_map',
-    'csr_column_index1', 'csr_column_index1_unique', 'csr_column_index2',
+    'check_indices', 'csr_build_column_map', 'csr_column_index1',
+    'csr_column_index1_unique', 'csr_column_index2',
     'csr_column_index2_unique', 'csr_eliminate_zeros',
     'csr_has_canonical_format', 'csr_has_sorted_indices', 'csr_row_index',
     'csr_row_index_lengths', 'csr_row_slice', 'csr_row_slice_lengths',
-    'csr_sample_values', 'csr_sample_values_canonical',
-    'csr_sample_values_sorted', 'csr_sort_indices', 'csr_split_major1',
+    'csr_sample_values', 'csr_sort_indices', 'csr_split_major1',
     'csr_split_major2', 'csr_split_minor1', 'csr_split_minor2', 'csr_tocsc',
     'get_csr_submatrix1', 'get_csr_submatrix1_check',
     'get_csr_submatrix1_sorted', 'get_csr_submatrix2',
-    'get_csr_submatrix2_sorted', 'wrap_around'),
+    'get_csr_submatrix2_sorted'),
     'cyutils': ('cast', 'parallel_cumsum')})
 
 
@@ -52,8 +50,8 @@ def _finalize_indptr(Bp: np.ndarray,
     return Bp
 
 
-def get_csr_submatrix(n_row, n_col, Ap, Aj, Ax, ir0, ir1, ic0, ic1,
-                      num_threads, has_canonical_format, has_sorted_indices):
+def get_csr_submatrix(Ap, Aj, Ax, ir0, ir1, ic0, ic1, num_threads,
+                      has_canonical_format, has_sorted_indices):
     new_n_row = ir1 - ir0
     new_n_col = ic1 - ic0
     max_possible_nnz = int(Ap[ir1]) - int(Ap[ir0]) if new_n_row > 0 else 0
@@ -67,19 +65,16 @@ def get_csr_submatrix(n_row, n_col, Ap, Aj, Ax, ir0, ir1, ic0, ic1,
     # The _check path discovers canonicalness/sortedness on the result matrix,
     # more or less for free.
     if has_canonical_format:
-        get_csr_submatrix1_sorted(n_row, n_col, Ap, Aj, ir0, ir1, ic0, ic1, Bp,
-                                  num_threads)
+        get_csr_submatrix1_sorted(Ap, Aj, ir0, ir1, ic0, ic1, Bp, num_threads)
         has_sorted_indices = True
     elif has_canonical_format is None:
         has_canonical_format, has_sorted_indices = get_csr_submatrix1_check(
-            n_row, n_col, Ap, Aj, ir0, ir1, ic0, ic1, Bp, num_threads)
+            Ap, Aj, ir0, ir1, ic0, ic1, Bp, num_threads)
     elif has_sorted_indices:
         # Not canonical (has duplicates) but sorted; binary search still works
-        get_csr_submatrix1_sorted(n_row, n_col, Ap, Aj, ir0, ir1, ic0, ic1, Bp,
-                                  num_threads)
+        get_csr_submatrix1_sorted(Ap, Aj, ir0, ir1, ic0, ic1, Bp, num_threads)
     else:
-        get_csr_submatrix1(n_row, n_col, Ap, Aj, ir0, ir1, ic0, ic1, Bp,
-                           num_threads)
+        get_csr_submatrix1(Ap, Aj, ir0, ir1, ic0, ic1, Bp, num_threads)
 
     # Prefix-sum counts into `Bp` and downcast to `int32` if `new_nnz` fits
     Bp = _finalize_indptr(Bp, new_n_row, new_n_col, num_threads)
@@ -91,11 +86,11 @@ def get_csr_submatrix(n_row, n_col, Ap, Aj, Ax, ir0, ir1, ic0, ic1,
 
     # Populate indices and data
     if has_sorted_indices:
-        get_csr_submatrix2_sorted(n_row, n_col, Ap, Aj, bitview(Ax), ir0, ir1,
-                                  ic0, ic1, Bp, Bj, bitview(Bx), num_threads)
+        get_csr_submatrix2_sorted(Ap, Aj, bitview(Ax), ir0, ir1, ic0, ic1, Bp,
+                                  Bj, bitview(Bx), num_threads)
     else:
-        get_csr_submatrix2(n_row, n_col, Ap, Aj, bitview(Ax), ir0, ir1, ic0,
-                           ic1, Bp, Bj, bitview(Bx), num_threads)
+        get_csr_submatrix2(Ap, Aj, bitview(Ax), ir0, ir1, ic0, ic1, Bp, Bj,
+                           bitview(Bx), num_threads)
     return Bp, Bj, Bx, has_canonical_format, has_sorted_indices
 
 
@@ -629,33 +624,21 @@ class cs_matrix(_SparsePlaceholder):
         if x.size == 0:
             return x
 
-        # Check bounds and wrap negative indices around
+        # Check bounds. Negative indices also look out of bounds when viewed as
+        # unsigned, so if any index is out of bounds and the indices are
+        # signed, check again after wrapping negative indices around.
         num_threads = self._num_threads
-        if x.dtype == np.uint32 or x.dtype == np.uint64:
-            # Unsigned arrays can't have negative indices, so just check bounds
-            out_of_bounds = check_bounds_only(x.ravel(), length, num_threads)
-            if out_of_bounds:
-                error_message = 'index out of range'
-                raise IndexError(error_message)
-        elif x is idx or not idx.flags.owndata:
-            # Need to copy the array if there are negative indices
-            out_of_bounds, negative_indices = \
-                check_bounds_and_negative_indices(x.ravel(), length,
-                                                  num_threads)
-            if out_of_bounds:
-                error_message = 'index out of range'
-                raise IndexError(error_message)
-            if negative_indices:
-                x = x.copy()
-                wrap_around(x.ravel(), length, num_threads)
-        else:
-            # No need to copy if there are negative indices, so check bounds
-            # and wrap around negative indices in a single step
-            out_of_bounds = \
-                check_bounds_and_wrap_around(x.ravel(), length, num_threads)
-            if out_of_bounds:
-                error_message = 'index out of range'
-                raise IndexError(error_message)
+        if x.dtype == np.int32 and length > 2_147_483_647:
+            x = x.astype(np.int64)
+        unsigned_x = bitview(x.ravel())
+        out_of_bounds = check_indices(unsigned_x, length, None, num_threads)
+        if out_of_bounds and x.dtype.kind == 'i':
+            x = np.empty(x.shape, dtype=x.dtype)
+            out_of_bounds = check_indices(unsigned_x, length,
+                                          bitview(x.ravel()), num_threads)
+        if out_of_bounds:
+            error_message = 'index out of range'
+            raise IndexError(error_message)
         return x
 
     def _validate_indices(self, key):
@@ -840,26 +823,15 @@ class cs_matrix(_SparsePlaceholder):
 
     def _get_arrayXarray(self, row, col):
         # inner indexing
-        M, N = self._swap(self.shape)
         major, minor = self._swap((row, col))
         val = np.empty(major.size, dtype=self.dtype)
-        if self._has_canonical_format:
-            csr_sample_values_canonical(M, self.indptr, self.indices,
-                                        bitview(self.data), major.size,
-                                        bitview(major.ravel()),
-                                        bitview(minor.ravel()),
-                                        bitview(val), self._num_threads)
-        elif self._has_sorted_indices:
-            csr_sample_values_sorted(M, self.indptr, self.indices,
-                                     unsigned_view(self.data), major.size,
-                                     bitview(major.ravel()),
-                                     bitview(minor.ravel()),
-                                     unsigned_view(val), self._num_threads)
-        else:
-            csr_sample_values(M, self.indptr, self.indices,
-                              unsigned_view(self.data), major.size,
-                              bitview(major.ravel()), bitview(minor.ravel()),
-                              unsigned_view(val), self._num_threads)
+        # Values are only copied, not summed, if there are no duplicates
+        is_canonical = bool(self._has_canonical_format)
+        view = bitview if is_canonical else unsigned_view
+        csr_sample_values(self.indptr, self.indices, view(self.data),
+                          major.size, bitview(major.ravel()),
+                          bitview(minor.ravel()), view(val), self._num_threads,
+                          is_canonical, bool(self._has_sorted_indices))
         if major.ndim == 1:
             return val
         result = self.__class__(val.reshape(major.shape))
@@ -1107,8 +1079,8 @@ class cs_matrix(_SparsePlaceholder):
             return self.copy() if copy else self
 
         indptr, indices, data, has_canonical_format, has_sorted_indices = \
-            get_csr_submatrix(M, N, self.indptr, self.indices, self.data, i0,
-                              i1, j0, j1, self._num_threads,
+            get_csr_submatrix(self.indptr, self.indices, self.data, i0, i1, j0,
+                              j1, self._num_threads,
                               self._has_canonical_format,
                               self._has_sorted_indices)
 
@@ -1454,8 +1426,8 @@ class csr_array(cs_matrix):
             error_message = f'index ({i}) out of range'
             raise IndexError(error_message)
         indptr, indices, data, has_canonical_format, has_sorted_indices = \
-            get_csr_submatrix(M, N, self.indptr, self.indices, self.data, i,
-                              i + 1, 0, N, self._num_threads,
+            get_csr_submatrix(self.indptr, self.indices, self.data, i, i + 1,
+                              0, N, self._num_threads,
                               self._has_canonical_format,
                               self._has_sorted_indices)
         # Propagate non-canonicalness discovered on this row
@@ -1486,8 +1458,8 @@ class csr_array(cs_matrix):
             error_message = f'index ({i}) out of range'
             raise IndexError(error_message)
         indptr, indices, data, has_canonical_format, has_sorted_indices = \
-            get_csr_submatrix(M, N, self.indptr, self.indices, self.data, 0, M,
-                              i, i + 1, self._num_threads,
+            get_csr_submatrix(self.indptr, self.indices, self.data, 0, M, i,
+                              i + 1, self._num_threads,
                               self._has_canonical_format,
                               self._has_sorted_indices)
         # Full row scan - propagate to parent unconditionally

@@ -339,17 +339,22 @@ cdef inline void accumulate_pass2(const unsigned_numeric[::1] data,
     cdef long long i
     cdef unsigned long long value
 
-    for i in range(start, end):
-        gene = indices[i]
-        value = <unsigned long long> data[i]
-        if value > clip_val[batch, gene]:
-            if subtract:
+    if subtract:
+        for i in range(start, end):
+            gene = indices[i]
+            value = <unsigned long long> data[i]
+            if value > clip_val[batch, gene]:
                 sums[row, gene, 0] -= value
                 sums[row, gene, 1] -= value * value
-            else:
+                sums[row, gene, 2] += 1
+    else:
+        for i in range(start, end):
+            gene = indices[i]
+            value = <unsigned long long> data[i]
+            if value > clip_val[batch, gene]:
                 sums[row, gene, 0] += value
                 sums[row, gene, 1] += value * value
-            sums[row, gene, 2] += 1
+                sums[row, gene, 2] += 1
 
 
 cdef inline void combine_sums(unsigned long long[:, :, ::1] sums,
@@ -397,28 +402,45 @@ cdef inline void scan_csc_column(
 
     if is_unbatched:
         if not is_pass2:
-            for i in range(col_start, col_end):
-                if has_QC and not QC_mask[indices[i]]:
-                    continue
-                value = <unsigned long long> data[i]
-                gene_sum += value
-                gene_sq_sum += value * value
-                if value > gene_max:
-                    gene_max = value
-                gene_count += 1
+            if has_QC:
+                for i in range(col_start, col_end):
+                    if not QC_mask[indices[i]]:
+                        continue
+                    value = <unsigned long long> data[i]
+                    gene_sum += value
+                    gene_sq_sum += value * value
+                    if value > gene_max:
+                        gene_max = value
+                    gene_count += 1
+            else:
+                for i in range(col_start, col_end):
+                    value = <unsigned long long> data[i]
+                    gene_sum += value
+                    gene_sq_sum += value * value
+                    if value > gene_max:
+                        gene_max = value
+                    gene_count += 1
             sums[gene, 0, 0] = gene_sum
             sums[gene, 0, 1] = gene_sq_sum
             sums[gene, 0, 2] = (min(gene_max, max_u32) << 32) | gene_count
         else:
             clip = clip_val[gene, 0]
-            for i in range(col_start, col_end):
-                if has_QC and not QC_mask[indices[i]]:
-                    continue
-                value = <unsigned long long> data[i]
-                if value > clip:
-                    gene_sum += value
-                    gene_sq_sum += value * value
-                    gene_count += 1
+            if has_QC:
+                for i in range(col_start, col_end):
+                    if not QC_mask[indices[i]]:
+                        continue
+                    value = <unsigned long long> data[i]
+                    if value > clip:
+                        gene_sum += value
+                        gene_sq_sum += value * value
+                        gene_count += 1
+            else:
+                for i in range(col_start, col_end):
+                    value = <unsigned long long> data[i]
+                    if value > clip:
+                        gene_sum += value
+                        gene_sq_sum += value * value
+                        gene_count += 1
             sums[gene, 0, 0] -= gene_sum
             sums[gene, 0, 1] -= gene_sq_sum
             sums[gene, 0, 2] += gene_count
@@ -486,8 +508,12 @@ def group_cells_by_batch(const unsigned_code[::1] codes,
             end = (<unsigned long long> thread_index + 1) * num_cells / \
                 num_threads
         memset(&counts[thread_index, 0], 0, num_codes * sizeof(unsigned))
-        for cell in range(start, end):
-            if not has_QC or QC_mask[cell]:
+        if has_QC:
+            for cell in range(start, end):
+                if QC_mask[cell]:
+                    counts[thread_index, codes[cell]] += 1
+        else:
+            for cell in range(start, end):
                 counts[thread_index, codes[cell]] += 1
 
     for code in range(num_codes):
@@ -506,9 +532,13 @@ def group_cells_by_batch(const unsigned_code[::1] codes,
         num_batches += 1
 
     if not is_csr:
-        for cell in prange(num_cells, nogil=True, num_threads=num_threads):
-            cell_map[cell] = num_batches if (has_QC and not QC_mask[cell]) \
-                else code_to_batch[codes[cell]]
+        if has_QC:
+            for cell in prange(num_cells, nogil=True, num_threads=num_threads):
+                cell_map[cell] = code_to_batch[codes[cell]] \
+                    if QC_mask[cell] else num_batches
+        else:
+            for cell in prange(num_cells, nogil=True, num_threads=num_threads):
+                cell_map[cell] = code_to_batch[codes[cell]]
         return num_batches, 0
 
     # Partition into 1 equal-nnz row panel per physical socket when batches
@@ -543,8 +573,14 @@ def group_cells_by_batch(const unsigned_code[::1] codes,
         thread_index = threadid()
         start, end = get_thread_offset_indptr(
             indptr32, indptr64, thread_index, num_threads)
-        for cell in range(start, end):
-            if not has_QC or QC_mask[cell]:
+        if has_QC:
+            for cell in range(start, end):
+                if QC_mask[cell]:
+                    code = codes[cell]
+                    cell_map[counts[thread_index, code]] = cell
+                    counts[thread_index, code] += 1
+        else:
+            for cell in range(start, end):
                 code = codes[cell]
                 cell_map[counts[thread_index, code]] = cell
                 counts[thread_index, code] += 1

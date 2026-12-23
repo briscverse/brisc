@@ -408,40 +408,79 @@ cdef noinline_void project_block(const float[::1] data,
         chunk_end = min(chunk_start + 32, end_row)
         for tile in range(num_tiles):
             tile_width = min(16, num_PCs - tile * 16)
-            for row in range(chunk_start, chunk_end):
-                start = <unsigned long long> indptr[row]
-                end = <unsigned long long> indptr[row + 1]
-                for col in range(16):
-                    y[col] = offsets[tile * 16 + col]
-                    y_2[col] = 0
-                i = start
-                while i + 1 < end:
-                    value = <double> data[i]
-                    value_2 = <double> data[i + 1]
-                    offset = <unsigned long long> indices[i] * 16
-                    offset_2 = <unsigned long long> indices[i + 1] * 16
+            if has_rows:
+                for row in range(chunk_start, chunk_end):
+                    start = <unsigned long long> indptr[row]
+                    end = <unsigned long long> indptr[row + 1]
                     for col in range(16):
-                        y[col] = y[col] + value * projection[tile, offset + col]
+                        y[col] = offsets[tile * 16 + col]
+                        y_2[col] = 0
+                    i = start
+                    while i + 1 < end:
+                        value = <double> data[i]
+                        value_2 = <double> data[i + 1]
+                        offset = <unsigned long long> indices[i] * 16
+                        offset_2 = <unsigned long long> indices[i + 1] * 16
+                        for col in range(16):
+                            y[col] = y[col] + \
+                                value * projection[tile, offset + col]
+                        for col in range(16):
+                            y_2[col] = y_2[col] + \
+                                value_2 * projection[tile, offset_2 + col]
+                        i = i + 2
+                    if i < end:
+                        value = <double> data[i]
+                        offset = <unsigned long long> indices[i] * 16
+                        for col in range(16):
+                            y[col] = y[col] + \
+                                value * projection[tile, offset + col]
                     for col in range(16):
-                        y_2[col] = y_2[col] + \
-                            value_2 * projection[tile, offset_2 + col]
-                    i = i + 2
-                if i < end:
-                    value = <double> data[i]
-                    offset = <unsigned long long> indices[i] * 16
+                        y[col] = y[col] + y_2[col]
+                    output_row = rows[row]
+                    if tile_width == 16:
+                        for col in range(16):
+                            PCs[output_row, tile * 16 + col] = <float> y[col]
+                    else:
+                        for col in range(16):
+                            row_PCs[col] = <float> y[col]
+                        memcpy(&PCs[output_row, tile * 16], row_PCs,
+                               tile_width * sizeof(float))
+            else:
+                for row in range(chunk_start, chunk_end):
+                    start = <unsigned long long> indptr[row]
+                    end = <unsigned long long> indptr[row + 1]
                     for col in range(16):
-                        y[col] = y[col] + value * projection[tile, offset + col]
-                for col in range(16):
-                    y[col] = y[col] + y_2[col]
-                output_row = rows[row] if has_rows else row
-                if tile_width == 16:
+                        y[col] = offsets[tile * 16 + col]
+                        y_2[col] = 0
+                    i = start
+                    while i + 1 < end:
+                        value = <double> data[i]
+                        value_2 = <double> data[i + 1]
+                        offset = <unsigned long long> indices[i] * 16
+                        offset_2 = <unsigned long long> indices[i + 1] * 16
+                        for col in range(16):
+                            y[col] = y[col] + \
+                                value * projection[tile, offset + col]
+                        for col in range(16):
+                            y_2[col] = y_2[col] + \
+                                value_2 * projection[tile, offset_2 + col]
+                        i = i + 2
+                    if i < end:
+                        value = <double> data[i]
+                        offset = <unsigned long long> indices[i] * 16
+                        for col in range(16):
+                            y[col] = y[col] + \
+                                value * projection[tile, offset + col]
                     for col in range(16):
-                        PCs[output_row, tile * 16 + col] = <float> y[col]
-                else:
-                    for col in range(16):
-                        row_PCs[col] = <float> y[col]
-                    memcpy(&PCs[output_row, tile * 16], row_PCs,
-                           tile_width * sizeof(float))
+                        y[col] = y[col] + y_2[col]
+                    if tile_width == 16:
+                        for col in range(16):
+                            PCs[row, tile * 16 + col] = <float> y[col]
+                    else:
+                        for col in range(16):
+                            row_PCs[col] = <float> y[col]
+                        memcpy(&PCs[row, tile * 16], row_PCs,
+                               tile_width * sizeof(float))
 
 
 cdef inline int eigh(double[::1, :] matrix,
@@ -485,29 +524,44 @@ cdef void count_subset(const signed_integer[::1] indices,
         return
     num_threads = min(num_threads, num_rows)
     if column_map is None:
-        for row in prange(num_rows, nogil=True, num_threads=num_threads):
-            unfiltered_row = row if rows is None else rows[row]
-            subset_indptr[row_offset + row + 1] = \
-                indptr[unfiltered_row + 1] - indptr[unfiltered_row]
+        if rows is None:
+            for row in prange(num_rows, nogil=True, num_threads=num_threads):
+                subset_indptr[row_offset + row + 1] = \
+                    indptr[row + 1] - indptr[row]
+        else:
+            for row in prange(num_rows, nogil=True, num_threads=num_threads):
+                unfiltered_row = rows[row]
+                subset_indptr[row_offset + row + 1] = \
+                    indptr[unfiltered_row + 1] - indptr[unfiltered_row]
         return
     with nogil, parallel(num_threads=num_threads):
         thread_index = threadid()
         start, end = get_thread_offset(indptr, thread_index, num_threads)
-        if rows is not None:
+        if rows is None:
+            for row in range(start, end):
+                count = 0
+                for offset in range(<unsigned long long> indptr[row],
+                                    <unsigned long long> indptr[row + 1]):
+                    if column_map[indices[offset]] != -1:
+                        count = count + 1
+                subset_indptr[row_offset + row + 1] = count
+                if row % 8192 == 8191 and checker.interrupted():
+                    break
+        else:
             start = lower_bound(&rows[0], &rows[0] + num_rows, start) - \
                 &rows[0]
             end = lower_bound(&rows[0], &rows[0] + num_rows, end) - &rows[0]
-        for row in range(start, end):
-            unfiltered_row = row if rows is None else rows[row]
-            count = 0
-            for offset in range(
-                    <unsigned long long> indptr[unfiltered_row],
-                    <unsigned long long> indptr[unfiltered_row + 1]):
-                if column_map[indices[offset]] != -1:
-                    count = count + 1
-            subset_indptr[row_offset + row + 1] = count
-            if row % 8192 == 8191 and checker.interrupted():
-                break
+            for row in range(start, end):
+                unfiltered_row = rows[row]
+                count = 0
+                for offset in range(
+                        <unsigned long long> indptr[unfiltered_row],
+                        <unsigned long long> indptr[unfiltered_row + 1]):
+                    if column_map[indices[offset]] != -1:
+                        count = count + 1
+                subset_indptr[row_offset + row + 1] = count
+                if row % 8192 == 8191 and checker.interrupted():
+                    break
 
 
 cdef void count_subset_csc(const signed_integer[::1] indices,
@@ -546,6 +600,34 @@ cdef void count_subset_csc(const signed_integer[::1] indices,
         if rows is None:
             unfiltered_start = start
             unfiltered_end = end
+            if column_map is None:
+                for column in range(num_columns):
+                    offset = lower_bound(&indices[0] + indptr[column],
+                                         &indices[0] + indptr[column + 1],
+                                         unfiltered_start) - &indices[0]
+                    end_offset = indptr[column + 1]
+                    while offset < end_offset and \
+                            indices[offset] < unfiltered_end:
+                        subset_row = indices[offset]
+                        subset_indptr[row_offset + subset_row + 1] += 1
+                        offset = offset + 1
+                    if column % 1024 == 1023 and checker.interrupted():
+                        break
+            else:
+                for column in range(num_columns):
+                    if column_map[column] == -1:
+                        continue
+                    offset = lower_bound(&indices[0] + indptr[column],
+                                         &indices[0] + indptr[column + 1],
+                                         unfiltered_start) - &indices[0]
+                    end_offset = indptr[column + 1]
+                    while offset < end_offset and \
+                            indices[offset] < unfiltered_end:
+                        subset_row = indices[offset]
+                        subset_indptr[row_offset + subset_row + 1] += 1
+                        offset = offset + 1
+                    if column % 1024 == 1023 and checker.interrupted():
+                        break
         else:
             unfiltered_start = rows[start]
             unfiltered_end = rows[end - 1] + 1
@@ -553,21 +635,36 @@ cdef void count_subset_csc(const signed_integer[::1] indices,
                 row_map[row] = -1
             for row in range(start, end):
                 row_map[rows[row]] = row
-        for column in range(num_columns):
-            if column_map is not None and column_map[column] == -1:
-                continue
-            offset = lower_bound(&indices[0] + indptr[column],
-                                 &indices[0] + indptr[column + 1],
-                                 unfiltered_start) - &indices[0]
-            end_offset = indptr[column + 1]
-            while offset < end_offset and indices[offset] < unfiltered_end:
-                subset_row = indices[offset] if rows is None else \
-                    row_map[indices[offset]]
-                if subset_row != -1:
-                    subset_indptr[row_offset + subset_row + 1] += 1
-                offset = offset + 1
-            if column % 1024 == 1023 and checker.interrupted():
-                break
+            if column_map is None:
+                for column in range(num_columns):
+                    offset = lower_bound(&indices[0] + indptr[column],
+                                         &indices[0] + indptr[column + 1],
+                                         unfiltered_start) - &indices[0]
+                    end_offset = indptr[column + 1]
+                    while offset < end_offset and \
+                            indices[offset] < unfiltered_end:
+                        subset_row = row_map[indices[offset]]
+                        if subset_row != -1:
+                            subset_indptr[row_offset + subset_row + 1] += 1
+                        offset = offset + 1
+                    if column % 1024 == 1023 and checker.interrupted():
+                        break
+            else:
+                for column in range(num_columns):
+                    if column_map[column] == -1:
+                        continue
+                    offset = lower_bound(&indices[0] + indptr[column],
+                                         &indices[0] + indptr[column + 1],
+                                         unfiltered_start) - &indices[0]
+                    end_offset = indptr[column + 1]
+                    while offset < end_offset and \
+                            indices[offset] < unfiltered_end:
+                        subset_row = row_map[indices[offset]]
+                        if subset_row != -1:
+                            subset_indptr[row_offset + subset_row + 1] += 1
+                        offset = offset + 1
+                    if column % 1024 == 1023 and checker.interrupted():
+                        break
 
 
 cdef void copy_subset(const float[::1] data,
@@ -596,29 +693,61 @@ cdef void copy_subset(const float[::1] data,
     with nogil, parallel(num_threads=num_threads):
         thread_index = threadid()
         start, end = get_thread_offset(indptr, thread_index, num_threads)
-        if rows is not None:
+        if rows is None:
+            if column_map is None:
+                for row in range(start, end):
+                    row_start = <unsigned long long> indptr[row]
+                    row_end = <unsigned long long> indptr[row + 1]
+                    subset_offset = subset_indptr[row_offset + row]
+                    for offset in range(row_start, row_end):
+                        subset_data[subset_offset] = data[offset]
+                        subset_indices[subset_offset] = indices[offset]
+                        subset_offset = subset_offset + 1
+                    if row % 8192 == 8191 and checker.interrupted():
+                        break
+            else:
+                for row in range(start, end):
+                    row_start = <unsigned long long> indptr[row]
+                    row_end = <unsigned long long> indptr[row + 1]
+                    subset_offset = subset_indptr[row_offset + row]
+                    for offset in range(row_start, row_end):
+                        column = column_map[indices[offset]]
+                        if column != -1:
+                            subset_data[subset_offset] = data[offset]
+                            subset_indices[subset_offset] = column
+                            subset_offset = subset_offset + 1
+                    if row % 8192 == 8191 and checker.interrupted():
+                        break
+        else:
             start = lower_bound(&rows[0], &rows[0] + num_rows, start) - \
                 &rows[0]
             end = lower_bound(&rows[0], &rows[0] + num_rows, end) - &rows[0]
-        for row in range(start, end):
-            unfiltered_row = row if rows is None else rows[row]
-            row_start = <unsigned long long> indptr[unfiltered_row]
-            row_end = <unsigned long long> indptr[unfiltered_row + 1]
-            subset_offset = subset_indptr[row_offset + row]
             if column_map is None:
-                for offset in range(row_start, row_end):
-                    subset_data[subset_offset] = data[offset]
-                    subset_indices[subset_offset] = indices[offset]
-                    subset_offset = subset_offset + 1
-            else:
-                for offset in range(row_start, row_end):
-                    column = column_map[indices[offset]]
-                    if column != -1:
+                for row in range(start, end):
+                    unfiltered_row = rows[row]
+                    row_start = <unsigned long long> indptr[unfiltered_row]
+                    row_end = <unsigned long long> indptr[unfiltered_row + 1]
+                    subset_offset = subset_indptr[row_offset + row]
+                    for offset in range(row_start, row_end):
                         subset_data[subset_offset] = data[offset]
-                        subset_indices[subset_offset] = column
+                        subset_indices[subset_offset] = indices[offset]
                         subset_offset = subset_offset + 1
-            if row % 8192 == 8191 and checker.interrupted():
-                break
+                    if row % 8192 == 8191 and checker.interrupted():
+                        break
+            else:
+                for row in range(start, end):
+                    unfiltered_row = rows[row]
+                    row_start = <unsigned long long> indptr[unfiltered_row]
+                    row_end = <unsigned long long> indptr[unfiltered_row + 1]
+                    subset_offset = subset_indptr[row_offset + row]
+                    for offset in range(row_start, row_end):
+                        column = column_map[indices[offset]]
+                        if column != -1:
+                            subset_data[subset_offset] = data[offset]
+                            subset_indices[subset_offset] = column
+                            subset_offset = subset_offset + 1
+                    if row % 8192 == 8191 and checker.interrupted():
+                        break
 
 
 cdef void copy_subset_csc(const float[::1] data,
@@ -661,9 +790,46 @@ cdef void copy_subset_csc(const float[::1] data,
         thread_index = threadid()
         start = <unsigned long long> thread_index * num_rows / num_threads
         end = <unsigned long long> (thread_index + 1) * num_rows / num_threads
+        for row in range(start, end):
+            positions[row] = subset_indptr[row_offset + row]
         if rows is None:
             unfiltered_start = start
             unfiltered_end = end
+            if column_map is None:
+                for column in range(num_columns):
+                    offset = lower_bound(&indices[0] + indptr[column],
+                                         &indices[0] + indptr[column + 1],
+                                         unfiltered_start) - &indices[0]
+                    end_offset = indptr[column + 1]
+                    while offset < end_offset and \
+                            indices[offset] < unfiltered_end:
+                        subset_row = indices[offset]
+                        position = positions[subset_row]
+                        subset_data[position] = data[offset]
+                        subset_indices[position] = column
+                        positions[subset_row] = position + 1
+                        offset = offset + 1
+                    if column % 1024 == 1023 and checker.interrupted():
+                        break
+            else:
+                for column in range(num_columns):
+                    subset_column = column_map[column]
+                    if subset_column == -1:
+                        continue
+                    offset = lower_bound(&indices[0] + indptr[column],
+                                         &indices[0] + indptr[column + 1],
+                                         unfiltered_start) - &indices[0]
+                    end_offset = indptr[column + 1]
+                    while offset < end_offset and \
+                            indices[offset] < unfiltered_end:
+                        subset_row = indices[offset]
+                        position = positions[subset_row]
+                        subset_data[position] = data[offset]
+                        subset_indices[position] = subset_column
+                        positions[subset_row] = position + 1
+                        offset = offset + 1
+                    if column % 1024 == 1023 and checker.interrupted():
+                        break
         else:
             unfiltered_start = rows[start]
             unfiltered_end = rows[end - 1] + 1
@@ -671,28 +837,43 @@ cdef void copy_subset_csc(const float[::1] data,
                 row_map[row] = -1
             for row in range(start, end):
                 row_map[rows[row]] = row
-        for row in range(start, end):
-            positions[row] = subset_indptr[row_offset + row]
-        for column in range(num_columns):
-            subset_column = <int> column if column_map is None else \
-                column_map[column]
-            if subset_column == -1:
-                continue
-            offset = lower_bound(&indices[0] + indptr[column],
-                                 &indices[0] + indptr[column + 1],
-                                 unfiltered_start) - &indices[0]
-            end_offset = indptr[column + 1]
-            while offset < end_offset and indices[offset] < unfiltered_end:
-                subset_row = indices[offset] if rows is None else \
-                    row_map[indices[offset]]
-                if subset_row != -1:
-                    position = positions[subset_row]
-                    subset_data[position] = data[offset]
-                    subset_indices[position] = subset_column
-                    positions[subset_row] = position + 1
-                offset = offset + 1
-            if column % 1024 == 1023 and checker.interrupted():
-                break
+            if column_map is None:
+                for column in range(num_columns):
+                    offset = lower_bound(&indices[0] + indptr[column],
+                                         &indices[0] + indptr[column + 1],
+                                         unfiltered_start) - &indices[0]
+                    end_offset = indptr[column + 1]
+                    while offset < end_offset and \
+                            indices[offset] < unfiltered_end:
+                        subset_row = row_map[indices[offset]]
+                        if subset_row != -1:
+                            position = positions[subset_row]
+                            subset_data[position] = data[offset]
+                            subset_indices[position] = column
+                            positions[subset_row] = position + 1
+                        offset = offset + 1
+                    if column % 1024 == 1023 and checker.interrupted():
+                        break
+            else:
+                for column in range(num_columns):
+                    subset_column = column_map[column]
+                    if subset_column == -1:
+                        continue
+                    offset = lower_bound(&indices[0] + indptr[column],
+                                         &indices[0] + indptr[column + 1],
+                                         unfiltered_start) - &indices[0]
+                    end_offset = indptr[column + 1]
+                    while offset < end_offset and \
+                            indices[offset] < unfiltered_end:
+                        subset_row = row_map[indices[offset]]
+                        if subset_row != -1:
+                            position = positions[subset_row]
+                            subset_data[position] = data[offset]
+                            subset_indices[position] = subset_column
+                            positions[subset_row] = position + 1
+                        offset = offset + 1
+                    if column % 1024 == 1023 and checker.interrupted():
+                        break
 
 
 cdef void copy_subsets(list Xs,
@@ -1345,10 +1526,16 @@ def pca(list Xs,
                 if dataset_rows is None else dataset_rows.shape[0]
             if num_dataset_cells > 0:
                 dataset_num_threads = min(num_threads, num_dataset_cells)
-                for row in prange(num_dataset_cells, nogil=True,
-                                  num_threads=dataset_num_threads):
-                    stacked_rows[row_offset + row] = unfiltered_row_offset + (
-                        row if dataset_rows is None else dataset_rows[row])
+                if dataset_rows is None:
+                    for row in prange(num_dataset_cells, nogil=True,
+                                      num_threads=dataset_num_threads):
+                        stacked_rows[row_offset + row] = \
+                            unfiltered_row_offset + row
+                else:
+                    for row in prange(num_dataset_cells, nogil=True,
+                                      num_threads=dataset_num_threads):
+                        stacked_rows[row_offset + row] = \
+                            unfiltered_row_offset + dataset_rows[row]
             row_offset += num_dataset_cells
             unfiltered_row_offset += Xs[dataset_index].shape[0]
         rows = stacked_rows
