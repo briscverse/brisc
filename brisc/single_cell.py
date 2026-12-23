@@ -10345,7 +10345,6 @@ class SingleCell:
         obs_buffer = np.empty(num_genes * num_genes, dtype=np.uint32)
         S_buffer = np.zeros(num_genes * num_genes, dtype=np.float32)
         cxds_scores_buffer = np.empty(max_cells, dtype=np.float32)
-        sim_indptr_buffer = np.empty(max_cells + 1, dtype=X.indptr.dtype)
         cxds_scores_sim_buffer = np.empty(max_cells, dtype=np.float32)
 
         original_num_threads = X._num_threads
@@ -10428,14 +10427,10 @@ class SingleCell:
                 # zero genes.
                 max_nnz = get_simulated_doublets_max_nnz(
                     X_batch.indptr, num_cells, batch_index)
-                if max_nnz > 2_147_483_647 and \
-                        X_batch.indptr.dtype == np.int32:
-                    sim_indptr = np.empty(num_cells + 1, dtype=np.int64)
-                    sim_indices = np.empty(max_nnz, dtype=np.int64)
-                else:
-                    sim_indptr = sim_indptr_buffer[:num_cells + 1]
-                    sim_indices = np.empty(max_nnz,
-                                           dtype=X_batch.indices.dtype)
+                index_dtype = np.int64 if max_nnz > 2_147_483_647 else \
+                    X_batch.indptr.dtype
+                sim_indptr = np.empty(num_cells + 1, dtype=index_dtype)
+                sim_indices = np.empty(max_nnz, dtype=index_dtype)
                 simulate_doublets(data=unsigned_view(X_batch.data),
                                   indices=X_batch.indices,
                                   indptr=X_batch.indptr,
