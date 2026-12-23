@@ -4,8 +4,9 @@ from cython.parallel cimport parallel, prange, threadid
 from libc.limits cimport UINT_MAX
 from libc.string cimport memcpy, memset
 from libcpp.utility cimport pair
-from .cyutils cimport abs, ceil, floor, get_thread_offset, log10, \
-    lower_bound, nth_element, pow, sort, sqrt, upper_bound
+from .cyutils cimport abs, ceil, floor, get_thread_offset, \
+    get_thread_offset_indptr, log10, lower_bound, nth_element, pow, sort, \
+    sqrt, upper_bound
 from .numa cimport numa_num_sockets, numa_vector, uninitialized_vector
 from .types cimport signed_integer, unsigned_, unsigned_code, \
     unsigned_short_, unsigned_long_long_, unsigned_numeric
@@ -445,7 +446,8 @@ cdef inline void scan_csc_column(
 
 def group_cells_by_batch(const unsigned_code[::1] codes,
                          const unsigned char[::1] QC_mask,
-                         const signed_integer[::1] indptr,
+                         const int[::1] indptr32,
+                         const long long[::1] indptr64,
                          unsigned[::1] cell_map,
                          unsigned[::1] batch_num_cells,
                          unsigned[::1] segment_offsets,
@@ -477,7 +479,8 @@ def group_cells_by_batch(const unsigned_code[::1] codes,
     with nogil, parallel(num_threads=num_threads):
         thread_index = threadid()
         if is_csr:
-            start, end = get_thread_offset(indptr, thread_index, num_threads)
+            start, end = get_thread_offset_indptr(
+                indptr32, indptr64, thread_index, num_threads)
         else:
             start = <unsigned long long> thread_index * num_cells / num_threads
             end = (<unsigned long long> thread_index + 1) * num_cells / \
@@ -538,7 +541,8 @@ def group_cells_by_batch(const unsigned_code[::1] codes,
     # Pass 2 (CSR): scatter cell indices into contiguous ascending segments
     with nogil, parallel(num_threads=num_threads):
         thread_index = threadid()
-        start, end = get_thread_offset(indptr, thread_index, num_threads)
+        start, end = get_thread_offset_indptr(
+            indptr32, indptr64, thread_index, num_threads)
         for cell in range(start, end):
             if not has_QC or QC_mask[cell]:
                 code = codes[cell]

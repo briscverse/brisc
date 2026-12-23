@@ -331,6 +331,19 @@ cdef inline (unsigned, unsigned) get_thread_offset(
     return start, end
 
 
+cdef inline (unsigned, unsigned) get_thread_offset_indptr(
+        const int[::1] indptr32,
+        const long long[::1] indptr64,
+        const unsigned thread_index,
+        const unsigned num_threads) noexcept nogil:
+    # A variant of `get_thread_offset()` for kernels that take a sparse array's
+    # `indptr` as either `indptr32` or `indptr64`, with the other being `None`,
+    # instead of being compiled separately for each
+    if indptr64 is None:
+        return get_thread_offset(indptr32, thread_index, num_threads)
+    return get_thread_offset(indptr64, thread_index, num_threads)
+
+
 cdef inline void get_thread_offsets(const signed_integer[::1] indptr,
                                     unsigned* thread_offsets,
                                     const unsigned num_threads) noexcept nogil:

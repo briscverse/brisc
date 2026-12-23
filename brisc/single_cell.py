@@ -27,8 +27,8 @@ from .utils import array_equal, bincount, cast_to_Enum, check_bounds, \
     optional_dependencies, parallel_backproject_2d, parallel_copy, \
     parallel_split_2d, parallel_subset_1d, parallel_subset_2d, plural, \
     process_num_threads, sparse_equal, sparse_major_stack, \
-    sparse_minor_stack, subsample, to_tuple, to_tuple_checked, \
-    unsigned_view, INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
+    sparse_minor_stack, split_by_width, subsample, to_tuple, \
+    to_tuple_checked, unsigned_view, INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
 from .validated_dict import Obsm, Obsp, Uns, Varm, Varp
 import_cython({
     'cyutils': ('cast', 'check_finite', 'numa_zeros', 'split_by_group'),
@@ -11864,7 +11864,8 @@ class SingleCell:
                     segment_batch = np.empty(max_segments, dtype=np.uint32)
                 num_batches, num_segments = group_cells_by_batch(
                     codes=np.ascontiguousarray(raw_codes.to_numpy()),
-                    QC_mask=QC_mask, indptr=X.indptr, cell_map=cell_map,
+                    QC_mask=QC_mask, **split_by_width(indptr=X.indptr),
+                    cell_map=cell_map,
                     batch_num_cells=batch_num_cells,
                     segment_offsets=segment_offsets,
                     segment_batch=segment_batch,
@@ -12092,13 +12093,14 @@ class SingleCell:
         if isinstance(X, csr_array):
             normalize = normalize_csr
             sparse_array = csr_array
+            sparsity = {'indptr': X.indptr}
         else:
             normalize = normalize_csc
             sparse_array = csc_array
+            sparsity = {'indices': X.indices}
         num_cells = X.shape[0]
         if inplace:
-            normalize(data=X.data, indices=X.indices,
-                      indptr=X.indptr,
+            normalize(data=X.data, **sparsity,
                       QC_column=QC_column.to_numpy()
                                 if QC_column is not None else
                                 np.array([], dtype=bool),
@@ -12111,8 +12113,7 @@ class SingleCell:
             normalized_data = numa_zeros(len(X.data), dtype=np.float32,
                                          num_threads=num_threads)
             original_num_threads = X._num_threads
-            normalize(data=unsigned_view(X.data), indices=X.indices,
-                      indptr=X.indptr,
+            normalize(data=unsigned_view(X.data), **sparsity,
                       QC_column=QC_column.to_numpy()
                                 if QC_column is not None else
                                 np.array([], dtype=bool),

@@ -567,13 +567,13 @@ cdef inline void copy_indices(const signed_integer[::1] Aj,
 
 def csr_row_index_lengths(const unsigned_integer[::1] rows,
                           const signed_integer[::1] Ap,
-                          signed_integer2[::1] Bp,
+                          int[::1] Bp,
                           unsigned num_threads):
     # Write per-row nnz for major-axis fancy indexing into `Bp[1:]` and return
     # `total_nnz`
     cdef unsigned i, num_row_indices = rows.shape[0]
     cdef signed_integer row
-    cdef signed_integer2 row_len
+    cdef int row_len
     cdef long long total_nnz = 0
 
     Bp[0] = 0
@@ -590,13 +590,13 @@ def csr_row_slice_lengths(const long long start_index,
                           const long long step,
                           const unsigned num_iterations,
                           const signed_integer[::1] Ap,
-                          signed_integer2[::1] Bp,
+                          int[::1] Bp,
                           unsigned num_threads):
     # Write per-row nnz for major-axis strided slicing into `Bp[1:]` and
     # return `total_nnz`
     cdef unsigned i
     cdef long long row, total_nnz = 0
-    cdef signed_integer2 row_len
+    cdef int row_len
 
     Bp[0] = 0
     num_threads = min(num_threads, num_iterations)
@@ -750,7 +750,7 @@ def csr_build_column_map(const unsigned_integer[::1] column_indices,
 def csr_column_index1_unique(const int[::1] column_map,
                              const signed_integer[::1] Ap,
                              const signed_integer[::1] Aj,
-                             signed_integer2[::1] Bp,
+                             int[::1] Bp,
                              unsigned num_threads,
                              const unsigned[::1] row_indices=None):
     # Fast pass 1 for duplicate-free minor-axis / 2D outer fancy indexing using
@@ -759,7 +759,7 @@ def csr_column_index1_unique(const int[::1] column_map,
     cdef unsigned thread_index, start_row, end_row, i, row, \
         num_rows = Bp.shape[0] - 1
     cdef signed_integer jj
-    cdef signed_integer2 row_nnz
+    cdef int row_nnz
     cdef long long thread_sum, total_nnz = 0
 
     Bp[0] = 0
@@ -832,14 +832,15 @@ def csr_column_index2_unique(const int[::1] column_map,
                 break
 
 
-def csr_column_index1(const unsigned_integer[::1] col_idxs,
-                      const unsigned n_col,
+def csr_column_index1(const unsigned n_col,
                       const signed_integer[::1] Ap,
                       const signed_integer[::1] Aj,
                       long long[::1] col_offsets,
                       long long[::1] Bp,
                       unsigned num_threads,
-                      const unsigned[::1] row_indices=None):
+                      const unsigned[::1] row_indices,
+                      const unsigned[::1] col_idxs32,
+                      const unsigned long long[::1] col_idxs64):
     cdef unsigned i, j, thread_index, start_row, end_row, row, \
         num_rows = Bp.shape[0] - 1
     cdef signed_integer jj
@@ -847,9 +848,12 @@ def csr_column_index1(const unsigned_integer[::1] col_idxs,
 
     # bincount(col_idxs)
     col_offsets[:] = 0
-    for i in range(col_idxs.shape[0]):
-        j = col_idxs[i]
-        col_offsets[j] += 1
+    if col_idxs64 is None:
+        for i in range(col_idxs32.shape[0]):
+            col_offsets[col_idxs32[i]] += 1
+    else:
+        for i in range(col_idxs64.shape[0]):
+            col_offsets[col_idxs64[i]] += 1
 
     # Compute per-row nnz into `Bp[1:]`
     Bp[0] = 0

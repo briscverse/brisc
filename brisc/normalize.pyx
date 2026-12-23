@@ -130,7 +130,6 @@ cdef inline float fixed_point_mean(const unsigned long long* sums,
 
 
 def normalize_csr(const unsigned_numeric[::1] data,
-                  const signed_integer[::1] indices,
                   const signed_integer[::1] indptr,
                   char[::1] QC_column,
                   float[::1] normalized_data,
@@ -363,7 +362,6 @@ def normalize_csr(const unsigned_numeric[::1] data,
 
 def normalize_csc(const unsigned_numeric[::1] data,
                   const signed_integer[::1] indices,
-                  const signed_integer[::1] indptr,
                   char[::1] QC_column,
                   float[::1] normalized_data,
                   const unsigned long long num_cells,

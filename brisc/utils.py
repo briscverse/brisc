@@ -1520,6 +1520,22 @@ def sparse_minor_stack(arrays: Sequence['csr_array'] | Sequence['csc_array'],
     return result
 
 
+def split_by_width(**arrays: np.ndarray) -> dict[str, np.ndarray | None]:
+    """
+    Get keyword arguments for Cython functions that take an array as either a
+    32-bit or 64-bit version, with the other being `None`, so that they don't
+    have to be compiled separately for each.
+
+    Args:
+        arrays: 32- or 64-bit arrays, as keyword arguments
+
+    Returns:
+        A dictionary that maps e.g. `indptr` to `indptr32` and `indptr64`.
+    """
+    return {f'{name}{width}': array if array.itemsize * 8 == width else None
+            for name, array in arrays.items() for width in (32, 64)}
+
+
 def subsample(num_elements: int,
               *,
               n: int | None,

@@ -11,7 +11,7 @@ import sys
 from typing import Any
 from .utils import bitview, CASTABLE_DTYPES, import_cython, max_threads, \
     numa_zeros, optional_dependencies, parallel_copy, process_num_threads, \
-    unsigned_view, sparse_equal
+    sparse_equal, split_by_width, unsigned_view
 import_cython({'cysparse': (
     'check_bounds_only', 'check_bounds_and_negative_indices',
     'check_bounds_and_wrap_around', 'csr_build_column_map',
@@ -890,10 +890,8 @@ class cs_matrix(_SparsePlaceholder):
         has_duplicates, col_sorted, col_strictly_increasing = \
             csr_build_column_map(bitview(col), column_map)
         if not has_duplicates:
-            res_indptr = numa_zeros(
-                num_rows + 1,
-                dtype=np.int64 if k > 2_147_483_647 else np.int32,
-                num_threads=num_threads)
+            res_indptr = numa_zeros(num_rows + 1, dtype=np.int32,
+                                    num_threads=num_threads)
             nnz = csr_column_index1_unique(
                 column_map, indptr, indices, res_indptr, num_threads,
                 row_uint32)
@@ -911,8 +909,9 @@ class cs_matrix(_SparsePlaceholder):
             col_offsets = np.empty(N, dtype=np.int64)
             res_indptr = numa_zeros(num_rows + 1, dtype=np.int64,
                                     num_threads=num_threads)
-            csr_column_index1(bitview(col), N, indptr, indices, col_offsets,
-                              res_indptr, num_threads, row_uint32)
+            csr_column_index1(N, indptr, indices, col_offsets, res_indptr,
+                              num_threads, row_uint32,
+                              **split_by_width(col_idxs=bitview(col)))
             res_indptr = _finalize_indptr(res_indptr, num_rows, k, num_threads)
 
             # Pass 2: copy indices and data for selected columns
@@ -965,9 +964,7 @@ class cs_matrix(_SparsePlaceholder):
             result._has_canonical_format = self._has_canonical_format
             return result
         num_threads = self._num_threads
-        res_indptr = numa_zeros(
-            M + 1, dtype=np.int64 if N > 2_147_483_647 else np.int32,
-            num_threads=num_threads)
+        res_indptr = numa_zeros(M + 1, dtype=np.int32, num_threads=num_threads)
         nnz = csr_row_index_lengths(bitview(idx), indptr, res_indptr,
                                     num_threads)
         res_indptr = _finalize_indptr(res_indptr, M, N, num_threads, nnz)
@@ -1041,9 +1038,8 @@ class cs_matrix(_SparsePlaceholder):
         else:
             if M == 1:
                 step = 1
-            res_indptr = numa_zeros(
-                M + 1, dtype=np.int64 if N > 2_147_483_647 else np.int32,
-                num_threads=num_threads)
+            res_indptr = numa_zeros(M + 1, dtype=np.int32,
+                                    num_threads=num_threads)
             nnz = csr_row_slice_lengths(
                 start, step, M, self.indptr, res_indptr, num_threads)
             res_indptr = _finalize_indptr(res_indptr, M, N, num_threads, nnz)
