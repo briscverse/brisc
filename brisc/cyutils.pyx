@@ -15,9 +15,9 @@ from .cyutils cimport abs, atomic_or, betacf, cos, erfc, exp, \
     get_thread_offset, hypergeometric, lgamma, log, log1p, mix, nearbyint, \
     randint, sin, sort, sqrt
 from .numa cimport numa_allocate, numa_free, numa_vector, uninitialized_vector
-from .types cimport bit_width, castable, count_type, floating, \
-    signed_integer, signed_integer2, unsigned_, unsigned_char_, \
-    unsigned_code, unsigned_integer, unsigned_long_long_, unsigned_numeric
+from .types cimport bit_width, castable, floating, signed_integer, \
+    signed_integer2, unsigned_, unsigned_char_, unsigned_code, \
+    unsigned_index, unsigned_long_long_, unsigned_numeric
 
 
 cdef extern from "<omp.h>" nogil:
@@ -162,7 +162,7 @@ cdef class SigintChecker:
         return self.active and sigint_received
 
 
-def bin_count(const unsigned_integer[::1] arr,
+def bin_count(const unsigned_index[::1] arr,
               unsigned[::1] counts,
               unsigned num_threads):
     cdef unsigned long long start, end, i, num_bins, chunk_size, \
@@ -1221,11 +1221,10 @@ def getnnz_csr(const signed_integer[::1] indptr,
             output[i] = indptr[i + 1] - indptr[i]
 
 
-def greater_than_or_equal(
-        const count_type[::1] values,
-        const count_type threshold,
-        char[::1] output,
-        unsigned num_threads):
+def greater_than_or_equal(const unsigned_numeric[::1] values,
+                          const unsigned_numeric threshold,
+                          char[::1] output,
+                          unsigned num_threads):
     cdef unsigned long long i, num_major = output.shape[0]
 
     num_threads = min(num_threads, num_major)
@@ -1529,7 +1528,7 @@ def parallel_cumsum(signed_integer[::1] values,
 
 
 def parallel_subset_1d_cython(const bit_width[::1] input_arr,
-                              const unsigned_integer[::1] indices,
+                              const unsigned_index[::1] indices,
                               bit_width[::1] output_arr,
                               unsigned num_threads):
     cdef unsigned i, input_row, num_rows = indices.shape[0]

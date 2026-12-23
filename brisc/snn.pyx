@@ -8,7 +8,7 @@ from libcpp.vector cimport vector
 from .cyutils cimport atomic_or, sort
 from .numa cimport numa_current_socket, numa_num_sockets, numa_vector, \
     uninitialized_vector
-from .types cimport signed_integer, unsigned_, unsigned_integer
+from .types cimport signed_integer, unsigned_, unsigned_index
 import numpy as np
 from .cyutils import numa_zeros
 
@@ -59,7 +59,7 @@ cdef inline unsigned map_add(
 
 cdef unsigned long long build_snn_chunks(
         const unsigned[:, ::1] neighbors,
-        unsigned_integer[::1] reverse_indptr,
+        unsigned_index[::1] reverse_indptr,
         unsigned[::1] row_counts,
         vector[numa_vector[unsigned]]& chunk_indices,
         vector[numa_vector[unsigned char]]& chunk_num_shared,
@@ -94,15 +94,15 @@ cdef unsigned long long build_snn_chunks(
     cdef unsigned char* edge_bytes
     cdef HashSlot* table
     cdef HashSlot* slot
-    cdef unsigned_integer* socket_reverse_indptr
+    cdef unsigned_index* socket_reverse_indptr
     cdef unsigned* socket_reverse_indices
     cdef vector[unsigned long long] thread_bucket_counts_buffer, bucket_offsets
     cdef numa_vector[Edge] edge_buffer
     cdef numa_vector[unsigned] reverse_indices_buffer
-    cdef numa_vector[unsigned_integer] local_counts_buffer
-    cdef vector[numa_vector[unsigned_integer]] replica_indptrs
+    cdef numa_vector[unsigned_index] local_counts_buffer
+    cdef vector[numa_vector[unsigned_index]] replica_indptrs
     cdef vector[numa_vector[unsigned]] replica_indices
-    cdef vector[unsigned_integer*] replica_indptr_pointers
+    cdef vector[unsigned_index*] replica_indptr_pointers
     cdef vector[unsigned*] replica_indices_pointers
     cdef numa_vector[HashSlot] hash_tables
     cdef vector[unsigned short] thread_generations
@@ -110,7 +110,7 @@ cdef unsigned long long build_snn_chunks(
         thread_sort_buffers
     cdef vector[uninitialized_vector[unsigned long long]] thread_survivors
     cdef unsigned long long[:, ::1] thread_bucket_counts
-    cdef unsigned_integer[:, ::1] local_counts
+    cdef unsigned_index[:, ::1] local_counts
 
     # Phase 1: build the "reverse" mapping (which cells have each cell as a
     # neighbor) and check that all neighbor indices are in-range.
@@ -192,9 +192,9 @@ cdef unsigned long long build_snn_chunks(
     edge_buffer.resize(num_reverse_neighbors)
     reverse_indices_buffer = numa_vector[unsigned_](num_threads)
     reverse_indices_buffer.resize(num_reverse_neighbors)
-    local_counts_buffer = numa_vector[unsigned_integer](num_threads)
+    local_counts_buffer = numa_vector[unsigned_index](num_threads)
     local_counts_buffer.resize(<unsigned long long> num_threads * bucket_span)
-    local_counts = <unsigned_integer[:num_threads, :bucket_span]> \
+    local_counts = <unsigned_index[:num_threads, :bucket_span]> \
         local_counts_buffer.data()
 
     with nogil:
@@ -241,9 +241,9 @@ cdef unsigned long long build_snn_chunks(
                 for local_index in range(num_local_cells):
                     bucket_count = local_counts[thread_index, local_index]
                     reverse_indptr[start_cell + local_index] = \
-                        <unsigned_integer> offset
+                        <unsigned_index> offset
                     local_counts[thread_index, local_index] = \
-                        <unsigned_integer> offset
+                        <unsigned_index> offset
                     offset = offset + bucket_count
 
                 for edge_index in range(start_edge, end_edge):
@@ -252,9 +252,9 @@ cdef unsigned long long build_snn_chunks(
                     write_position = local_counts[thread_index, local_index]
                     reverse_indices_buffer[write_position] = edge.first
                     local_counts[thread_index, local_index] = \
-                        <unsigned_integer> (write_position + 1)
+                        <unsigned_index> (write_position + 1)
 
-        reverse_indptr[num_cells] = <unsigned_integer> num_reverse_neighbors
+        reverse_indptr[num_cells] = <unsigned_index> num_reverse_neighbors
         edge_buffer.clear()
         local_counts_buffer.clear()
 
@@ -276,7 +276,7 @@ cdef unsigned long long build_snn_chunks(
         replica_indptrs.resize(num_sockets)
         replica_indices.resize(num_sockets)
         for socket in range(num_sockets):
-            replica_indptrs[socket] = numa_vector[unsigned_integer](1, socket)
+            replica_indptrs[socket] = numa_vector[unsigned_index](1, socket)
             replica_indptrs[socket].resize(num_cells + 1)
             replica_indices[socket] = numa_vector[unsigned_](1, socket)
             replica_indices[socket].resize(num_reverse_neighbors)

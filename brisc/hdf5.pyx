@@ -11,7 +11,7 @@ from libc.string cimport memcmp, memcpy, memset
 from libcpp.vector cimport vector
 from .cyutils cimport SigintChecker, sort
 from .numa cimport uninitialized_vector
-from .types cimport unsigned_code, unsigned_value
+from .types cimport unsigned_code, unsigned_integer
 
 import math
 import mmap
@@ -260,7 +260,7 @@ cdef class _ArrowArray:
 
 
 def convert_categorical_codes(
-        const unsigned_value[::1] codes,
+        const unsigned_integer[::1] codes,
         unsigned_code[::1] physical,
         const unsigned num_threads):
     """
@@ -278,7 +278,7 @@ def convert_categorical_codes(
         An unsigned integer polars Series of the same data type as `physical`.
     """
     cdef unsigned thread_index, bit_index, \
-        sign_shift = 8 * sizeof(unsigned_value) - 1
+        sign_shift = 8 * sizeof(unsigned_integer) - 1
     cdef unsigned char validity_byte
     cdef unsigned long long i, start, end, is_missing, thread_null_count, \
         num_codes = codes.shape[0], num_bytes = (num_codes + 7) / 8, \

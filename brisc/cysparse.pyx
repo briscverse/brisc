@@ -8,8 +8,7 @@ from .cyutils cimport SigintChecker, atomic_add, atomic_and, \
     get_thread_offset, lower_bound
 from .numa cimport numa_vector, uninitialized_vector
 from .types cimport bit_width, signed_integer, signed_integer2, unsigned_, \
-    unsigned_integer, unsigned_integer2, unsigned_long_long_, \
-    unsigned_numeric
+    unsigned_index, unsigned_index2, unsigned_long_long_, unsigned_numeric
 np.import_array()
 
 
@@ -105,9 +104,9 @@ cdef extern from * nogil:
                                          T* Ax_start, T* Ax_end) noexcept
 
 
-def check_indices(const unsigned_integer[::1] x,
-                  const unsigned_integer length,
-                  unsigned_integer[::1] wrapped,
+def check_indices(const unsigned_index[::1] x,
+                  const unsigned_index length,
+                  unsigned_index[::1] wrapped,
                   unsigned num_threads):
     # Return whether any index in `x` is out of bounds. Signed indices must be
     # passed in as unsigned, so that negative indices look like huge ones. If
@@ -115,7 +114,7 @@ def check_indices(const unsigned_integer[::1] x,
     # `length` (which overflows back to the correct index), and store the
     # result in `wrapped`.
     cdef unsigned i, array_length = x.shape[0]
-    cdef unsigned_integer index
+    cdef unsigned_index index
     cdef bint out_of_bounds = False
 
     num_threads = min(num_threads, array_length)
@@ -484,7 +483,7 @@ cdef inline void copy_indices(const signed_integer[::1] Aj,
             Bj[dest_row_start + jj] = Aj[row_start + jj]
 
 
-def csr_row_index_lengths(const unsigned_integer[::1] rows,
+def csr_row_index_lengths(const unsigned_index[::1] rows,
                           const signed_integer[::1] Ap,
                           int[::1] Bp,
                           unsigned num_threads):
@@ -527,7 +526,7 @@ def csr_row_slice_lengths(const long long start_index,
     return total_nnz
 
 
-def csr_row_index(const unsigned_integer[::1] rows,
+def csr_row_index(const unsigned_index[::1] rows,
                   const signed_integer[::1] Ap,
                   const signed_integer[::1] Aj,
                   const unsigned char[::1] Ax,
@@ -670,7 +669,7 @@ def csr_row_slice(const long long start,
     return has_canonical_format, has_sorted_indices
 
 
-def csr_build_column_map(const unsigned_integer[::1] column_indices,
+def csr_build_column_map(const unsigned_index[::1] column_indices,
                          int[::1] column_map):
     # Build `column_map[old_column] = new_column` (or -1 if absent), while
     # detecting duplicates, sortedness, and strict monotonicity in one pass
@@ -921,8 +920,8 @@ def csr_sample_values(const signed_integer[::1] Ap,
                       const signed_integer[::1] Aj,
                       const unsigned_numeric[::1] Ax,
                       const signed_integer n_samples,
-                      const unsigned_integer[::1] Bi,
-                      const unsigned_integer2[::1] Bj,
+                      const unsigned_index[::1] Bi,
+                      const unsigned_index2[::1] Bj,
                       unsigned_numeric[::1] Bx,
                       unsigned num_threads,
                       const bint is_canonical,

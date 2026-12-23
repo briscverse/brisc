@@ -4,7 +4,7 @@ from cython.parallel cimport parallel, prange, threadid
 from libcpp.vector cimport vector
 from .cyutils cimport get_thread_offset, lower_bound
 from .numa cimport numa_vector
-from .types cimport column_index, signed_integer, unsigned_, \
+from .types cimport signed_integer, unsigned_, unsigned_gene, \
     unsigned_numeric, unsigned_short_
 
 
@@ -536,7 +536,7 @@ cdef void _qc_csc_accumulate(
         const unsigned long long mt_offset,
         unsigned[::1] thread_row_sums,
         unsigned[::1] thread_mt_sums,
-        column_index[::1] thread_num_genes,
+        unsigned_gene[::1] thread_num_genes,
         char[::1] mask,
         unsigned[::1] thread_stats,
         const unsigned thread_index) noexcept nogil:
@@ -621,7 +621,7 @@ cdef void _qc_csc_reduce_range(
         const unsigned long long cell_end,
         unsigned[::1] thread_row_sums,
         unsigned[::1] thread_mt_sums,
-        column_index[::1] thread_num_genes,
+        unsigned_gene[::1] thread_num_genes,
         char[::1] mask,
         unsigned[::1] num_counts,
         unsigned[::1] num_genes_per_cell,
@@ -737,7 +737,7 @@ cdef void _qc_csc_parallel(
         unsigned[::1] mt_thread_slots,
         unsigned[::1] thread_row_sums,
         unsigned[::1] thread_mt_sums,
-        column_index[::1] thread_num_genes,
+        unsigned_gene[::1] thread_num_genes,
         char[::1] mask,
         unsigned[::1] num_counts,
         unsigned[::1] num_genes_per_cell,
@@ -813,13 +813,13 @@ def qc_csc(
         need_full_scan = is_metrics or do_mito or do_genes or do_counts or \
         check_sorted, has_canonical_format = True, has_sorted_indices = True
     cdef numa_vector[unsigned] thread_stats_buffer, thread_row_sums_buffer, \
-        thread_mt_sums_buffer, mt_thread_slots_buffer
+        thread_mt_sums_buffer, mt_thread_slots_buffer, \
+        thread_num_genes_int_buffer
     cdef numa_vector[unsigned_short_] thread_num_genes_short_buffer
-    cdef numa_vector[int] thread_num_genes_int_buffer
     cdef unsigned[::1] thread_stats, thread_row_sums = None, \
-        thread_mt_sums = None, mt_thread_slots = None
+        thread_mt_sums = None, mt_thread_slots = None, \
+        thread_num_genes_int = None
     cdef unsigned short[::1] thread_num_genes_short = None
-    cdef int[::1] thread_num_genes_int = None
 
     if num_cells == 0:
         return 0, 0, 0, 0, 0, 0, True, True
@@ -918,7 +918,7 @@ def qc_csc(
             else:
                 thread_num_genes_int_buffer.resize(num_cells)
                 thread_num_genes_int = \
-                    <int[:num_cells]> thread_num_genes_int_buffer.data()
+                    <unsigned[:num_cells]> thread_num_genes_int_buffer.data()
         with nogil:
             if do_MALAT1:
                 for cell in range(num_cells):
@@ -996,9 +996,9 @@ def qc_csc(
                 <unsigned short[:num_threads * num_cells]> \
                 thread_num_genes_short_buffer.data()
         else:
-            thread_num_genes_int_buffer = numa_vector[int](num_threads)
+            thread_num_genes_int_buffer = numa_vector[unsigned_](num_threads)
             thread_num_genes_int_buffer.resize(num_threads * num_cells)
-            thread_num_genes_int = <int[:num_threads * num_cells]> \
+            thread_num_genes_int = <unsigned[:num_threads * num_cells]> \
                 thread_num_genes_int_buffer.data()
 
     with nogil:

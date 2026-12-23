@@ -27,7 +27,7 @@ from libcpp.utility cimport pair
 from .cyutils cimport atomic_or, get_thread_offset, lower_bound, sort
 from .numa cimport numa_num_sockets, numa_vector, uninitialized_vector
 from .types cimport signed_integer, unsigned_, unsigned_code, \
-    unsigned_integer, unsigned_long_long_, unsigned_numeric, unsigned_value
+    unsigned_integer, unsigned_long_long_, unsigned_numeric, unsigned_total
 
 
 ctypedef pair[unsigned_, unsigned_] index_pair
@@ -255,7 +255,7 @@ cdef inline void _accumulate_bucket_csr(
         const unsigned[::1] cell_map,
         const unsigned start,
         const unsigned end,
-        unsigned_integer[:, ::1] target,
+        unsigned_total[:, ::1] target,
         const unsigned target_row) noexcept nogil:
     cdef unsigned cell, row
     cdef unsigned long long index
@@ -264,7 +264,7 @@ cdef inline void _accumulate_bucket_csr(
         row = cell_map[cell]
         for index in range(<unsigned long long> indptr[row],
                            <unsigned long long> indptr[row + 1]):
-            if unsigned_integer is unsigned_:
+            if unsigned_total is unsigned_:
                 target[target_row, indices[index]] += 1
             elif unsigned_numeric is float or unsigned_numeric is double:
                 target[target_row, indices[index]] += <long long> data[index]
@@ -276,7 +276,7 @@ cdef void _groupby_bucketed_csr(const unsigned_numeric[::1] data,
                                 const signed_integer[::1] indices,
                                 const signed_integer[::1] indptr,
                                 const int[::1] group_map,
-                                unsigned_integer[:, ::1] output,
+                                unsigned_total[:, ::1] output,
                                 unsigned num_threads) except *:
     # Shared three-phase CSR group-by aggregation used by both
     # `groupby_getnnz_csr` (when `output` is `uint32`, adding 1 per non-zero)
@@ -297,16 +297,16 @@ cdef void _groupby_bucketed_csr(const unsigned_numeric[::1] data,
     cdef unsigned[::1] cell_map, bucket_offsets, bucket_group
     cdef numa_vector[unsigned] split_buffer_32, extra_buffer_32
     cdef numa_vector[unsigned long long] split_buffer_64, extra_buffer_64
-    cdef unsigned_integer[:, ::1] split_output, extra_output
+    cdef unsigned_total[:, ::1] split_output, extra_output
 
     # Allow extra per-socket buckets only while their scratch output rows stay
     # within 1/64 of the input matrix's memory footprint
     matrix_bytes = \
         <unsigned long long> indices.shape[0] * sizeof(signed_integer)
-    if unsigned_integer is unsigned_long_long_:
+    if unsigned_total is unsigned_long_long_:
         matrix_bytes += \
             <unsigned long long> data.shape[0] * sizeof(unsigned_numeric)
-    row_bytes = <unsigned long long> num_genes * sizeof(unsigned_integer)
+    row_bytes = <unsigned long long> num_genes * sizeof(unsigned_total)
     max_extra_buckets = min(
         <unsigned long long> UINT_MAX,
         matrix_bytes / (scratch_budget_divisor * row_bytes))
@@ -326,7 +326,7 @@ cdef void _groupby_bucketed_csr(const unsigned_numeric[::1] data,
         return
 
     if num_splits > 0:
-        if unsigned_integer is unsigned_:
+        if unsigned_total is unsigned_:
             split_buffer_32 = numa_vector[unsigned_](active_threads)
             split_buffer_32.resize(
                 <unsigned long long> 2 * active_threads * num_genes)
@@ -340,7 +340,7 @@ cdef void _groupby_bucketed_csr(const unsigned_numeric[::1] data,
                 <unsigned long long[:2 * active_threads, :num_genes]> \
                 split_buffer_64.data()
     if num_extra > 0:
-        if unsigned_integer is unsigned_:
+        if unsigned_total is unsigned_:
             extra_buffer_32 = numa_vector[unsigned_](active_threads)
             extra_buffer_32.resize(<unsigned long long> num_extra * num_genes)
             extra_output = \
@@ -478,7 +478,7 @@ def build_group_map(const unsigned_code[::1] codes,
 def check_constant_by_group(const unsigned_code[::1] codes,
                             const unsigned char[::1] QC_mask,
                             const int[::1] first_cell,
-                            const unsigned_value[::1] values,
+                            const unsigned_integer[::1] values,
                             const unsigned char[::1] valid_mask,
                             const bint is_float,
                             unsigned num_threads):
@@ -489,7 +489,7 @@ def check_constant_by_group(const unsigned_code[::1] codes,
     cdef unsigned code, thread_index, start, end, cell, \
         num_codes = first_cell.shape[0], num_cells = codes.shape[0]
     cdef unsigned char is_valid
-    cdef bint is_float64 = unsigned_value is unsigned_long_long_, \
+    cdef bint is_float64 = unsigned_integer is unsigned_long_long_, \
         has_valid = valid_mask is not None, not_constant = False, \
         has_QC = QC_mask is not None
     cdef unsigned long long value, reference_value, \

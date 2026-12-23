@@ -8,7 +8,7 @@ from .cyutils cimport THREAD_STRIDE, SigintChecker, barrier, dsyevd, \
     random_normal, sqrt, srand
 from .cyutils import parallel_cumsum
 from .numa cimport numa_vector, uninitialized_vector
-from .types cimport column_index, long_long_, signed_integer, \
+from .types cimport long_long_, signed_integer, unsigned_, unsigned_gene, \
     unsigned_long_long_, unsigned_short_
 
 
@@ -53,7 +53,7 @@ cdef inline void sum_blocks(double[:, ::1] block_sums,
 
 
 cdef noinline_void multiply_block(const float[::1] data,
-                                  const column_index[::1] indices,
+                                  const unsigned_gene[::1] indices,
                                   const long long[::1] indptr,
                                   const unsigned start_row,
                                   const unsigned end_row,
@@ -120,7 +120,7 @@ cdef noinline_void multiply_block(const float[::1] data,
 
 cdef void multiply_by_covariance(
         const float[::1] data,
-        const column_index[::1] indices,
+        const unsigned_gene[::1] indices,
         const long long[::1] indptr,
         const unsigned[::1] block_offsets,
         const double[::1] inv_stddev,
@@ -362,7 +362,7 @@ cdef unsigned random_block(double[::1, :] block,
 
 
 cdef noinline_void project_block(const float[::1] data,
-                                 const column_index[::1] indices,
+                                 const unsigned_gene[::1] indices,
                                  const long long[::1] indptr,
                                  const unsigned start_row,
                                  const unsigned end_row,
@@ -675,7 +675,7 @@ cdef void copy_subset(const float[::1] data,
                       const unsigned row_offset,
                       const long long[::1] subset_indptr,
                       float[::1] subset_data,
-                      column_index[::1] subset_indices,
+                      unsigned_gene[::1] subset_indices,
                       unsigned num_threads,
                       SigintChecker checker):
     # Copy the subset counted by `count_subset()` to `subset_data` and
@@ -759,7 +759,7 @@ cdef void copy_subset_csc(const float[::1] data,
                           const unsigned row_offset,
                           const long long[::1] subset_indptr,
                           float[::1] subset_data,
-                          column_index[::1] subset_indices,
+                          unsigned_gene[::1] subset_indices,
                           unsigned num_threads,
                           SigintChecker checker):
     # A version of `copy_subset()` for a CSC matrix whose row indices are
@@ -882,7 +882,7 @@ cdef void copy_subsets(list Xs,
                        const long long[::1] indptr,
                        const unsigned[::1] block_offsets,
                        float[::1] data,
-                       column_index[::1] indices,
+                       unsigned_gene[::1] indices,
                        const unsigned num_threads,
                        const unsigned num_solver_threads):
     # Write to one element per 4096-byte page of `data` and `indices`,
@@ -893,7 +893,7 @@ cdef void copy_subsets(list Xs,
     # and `indices`.
     cdef unsigned thread_index, first_block, last_block, dataset_index, \
         num_unfiltered_rows, num_blocks = block_offsets.shape[0] - 1, \
-        index_stride = 4096 / sizeof(column_index), num_datasets = len(Xs), \
+        index_stride = 4096 / sizeof(unsigned_gene), num_datasets = len(Xs), \
         row_offset = 0
     cdef unsigned long long start, end, offset
     cdef const float[::1] X_data
@@ -958,7 +958,7 @@ cdef void copy_subsets(list Xs,
 
 
 cdef bint run_pca(float[::1] data,
-                  const column_index[::1] indices,
+                  const unsigned_gene[::1] indices,
                   const long long[::1] indptr,
                   const unsigned[::1] block_offsets,
                   const unsigned[::1] rows,
@@ -1437,16 +1437,15 @@ def pca(list Xs,
     cdef numa_vector[long_long_] indptr_buffer
     cdef numa_vector[float] data_buffer
     cdef numa_vector[unsigned_short_] compact_indices_buffer
-    cdef numa_vector[int] indices_buffer
+    cdef numa_vector[unsigned] indices_buffer
     cdef uninitialized_vector[unsigned] block_offsets_buffer, rows_buffer
     cdef const unsigned[::1] dataset_rows, rows
     cdef const int[::1] column_map, X_indices_32, X_indptr_32
     cdef const long long[::1] X_indices_64, X_indptr_64
     cdef long long[::1] indptr
-    cdef unsigned[::1] block_offsets, stacked_rows
+    cdef unsigned[::1] block_offsets, stacked_rows, indices
     cdef float[::1] data
     cdef unsigned short[::1] compact_indices
-    cdef int[::1] indices
     cdef SigintChecker checker
 
     for dataset_index in range(num_datasets):
@@ -1556,9 +1555,9 @@ def pca(list Xs,
                        num_genes, num_PCs, tolerance, max_iterations, seed,
                        scale, clip, max_value, num_solver_threads, PCs)
     else:
-        indices_buffer = numa_vector[int](num_solver_threads)
+        indices_buffer = numa_vector[unsigned_](num_solver_threads)
         indices_buffer.resize(num_data_elements)
-        indices = <int[:num_data_elements]> indices_buffer.data()
+        indices = <unsigned[:num_data_elements]> indices_buffer.data()
         copy_subsets(Xs, column_maps, rows_per_dataset, indptr, block_offsets,
                      data, indices, num_threads, num_solver_threads)
         return run_pca(data, indices, indptr, block_offsets, rows, num_genes,

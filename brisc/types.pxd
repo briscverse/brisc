@@ -4,10 +4,12 @@ from libcpp cimport bool
 # Fused types. Functions are compiled once for every combination of fused types
 # in their inputs, which can be a lot of compile time, so where signedness
 # doesn't matter, pass unsigned views via `bitview()`: `bit_width` is used for
-# data that's only copied, `unsigned_value` for 1-, 2-, 4-, or 8-byte
-# bit-viewed values, `unsigned_integer`/`unsigned_integer2` for non-negative
-# (e.g. already bounds-checked) indices, and `unsigned_numeric` for
-# non-negative counts or sign-agnostic operations.
+# data that's only copied, `unsigned_gene` for gene indices or numbers of genes
+# (16-bit if they fit, 32-bit otherwise), `unsigned_index`/`unsigned_index2`
+# for non-negative (e.g. already bounds-checked) indices, `unsigned_integer`
+# for 1-, 2-, 4-, or 8-byte bit-viewed values, `unsigned_numeric` for
+# non-negative counts or sign-agnostic operations, and `unsigned_total` for
+# sums of counts.
 
 ctypedef fused bit_width:
     unsigned short
@@ -15,10 +17,17 @@ ctypedef fused bit_width:
     unsigned long long
 
 
-ctypedef fused unsigned_numeric:
-    unsigned short
-    unsigned
-    unsigned long long
+ctypedef fused castable:
+    bool
+    signed char
+    short
+    int
+    long long
+    float
+    double
+
+
+ctypedef fused floating:
     float
     double
 
@@ -33,54 +42,45 @@ ctypedef fused signed_integer2:
     long long
 
 
-ctypedef fused column_index:
-    unsigned short
-    int
-
-
 ctypedef fused unsigned_code:
     unsigned char
     unsigned short
     unsigned
 
 
-ctypedef fused unsigned_value:
+ctypedef fused unsigned_gene:
+    unsigned short
+    unsigned
+
+
+ctypedef fused unsigned_index:
+    unsigned
+    unsigned long long
+
+
+ctypedef fused unsigned_index2:
+    unsigned
+    unsigned long long
+
+
+ctypedef fused unsigned_integer:
     unsigned char
     unsigned short
     unsigned
     unsigned long long
 
 
-ctypedef fused unsigned_integer:
-    unsigned
-    unsigned long long
-
-
-ctypedef fused unsigned_integer2:
-    unsigned
-    unsigned long long
-
-
-ctypedef fused floating:
-    float
-    double
-
-
-ctypedef fused count_type:
+ctypedef fused unsigned_numeric:
+    unsigned short
     unsigned
     unsigned long long
     float
     double
 
 
-ctypedef fused castable:
-    bool
-    signed char
-    short
-    int
-    long long
-    float
-    double
+ctypedef fused unsigned_total:
+    unsigned
+    unsigned long long
 
 
 # Hack to allow Cython to parse `unsigned` and multi-word types as template
