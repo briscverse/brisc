@@ -570,7 +570,7 @@ cdef inline unsigned make_huffman_entry(
         const unsigned num_bits,
         const bint is_distance) noexcept nogil:
     # Each entry of a Huffman decoding table is a bit-packed integer:
-    # - bits 0-7: the number of bits to consume
+    # - bits 0-7: the number of bits to consume, including extra bits
     # - bits 8-23: the literal, base length, base distance, or subtable offset
     # - bits 24-27: the number of extra length or distance bits
     # - bit 29: is the symbol the end of the block?
@@ -598,7 +598,7 @@ cdef inline unsigned make_huffman_entry(
         num_extra_bits = 0 if symbol < 265 else (symbol - 261) >> 2
         base = symbol - 254 if symbol < 265 else \
             ((4 + ((symbol - 1) & 3)) << num_extra_bits) + 3
-    return (num_extra_bits << 24) | (base << 8) | num_bits
+    return (num_extra_bits << 24) | (base << 8) | (num_bits + num_extra_bits)
 
 
 cdef inline bint build_huffman_table(
@@ -682,6 +682,19 @@ cdef inline void refill_bits(
         num_bits += 8
 
 
+cdef inline void refill_bits_fast(
+        const unsigned char*& source,
+        unsigned long long& bit_buffer,
+        unsigned& num_bits) noexcept nogil:
+    # Refill `bit_buffer` to at least 56 bits without branching, when there are
+    # at least 8 bytes of input left
+    cdef unsigned long long word
+    memcpy(&word, source, 8)
+    bit_buffer |= word << num_bits
+    source += (63 - num_bits) >> 3
+    num_bits |= 56
+
+
 cdef inline unsigned take_bits(
         const unsigned count,
         unsigned long long& bit_buffer,
@@ -697,14 +710,26 @@ cdef inline unsigned decode_symbol(
         const unsigned* table,
         const unsigned table_bits,
         unsigned long long& bit_buffer,
-        unsigned& num_bits) noexcept nogil:
-    # Consume a Huffman code from `bit_buffer` and return its table entry
-    cdef unsigned entry = table[bit_buffer & ((1U << table_bits) - 1)]
+        unsigned& num_bits,
+        unsigned& value) noexcept nogil:
+    # Consume a Huffman code from `bit_buffer`, along with any extra bits.
+    # Return its table entry, and set `value` to the literal, length or
+    # distance it represents.
+    cdef unsigned num_extra_bits, \
+        entry = table[bit_buffer & ((1U << table_bits) - 1)]
+    cdef unsigned long long bits
     if entry & 0x40000000U:
         take_bits(table_bits, bit_buffer, num_bits)
         entry = table[((entry >> 8) & 65535) +
                       (bit_buffer & ((1U << (entry & 255)) - 1))]
-    take_bits(entry & 255, bit_buffer, num_bits)
+    # Consume the code and its extra bits in one step, instead of one after the
+    # other, since decoding can't go faster than the updates to `bit_buffer`
+    bits = bit_buffer
+    take_bits(entry & 63, bit_buffer, num_bits)
+    num_extra_bits = (entry >> 24) & 15
+    value = ((entry >> 8) & 65535) + (
+        (bits >> ((entry & 63) - num_extra_bits)) &
+        ((1U << num_extra_bits) - 1))
     return entry
 
 
@@ -715,14 +740,22 @@ cdef inline void copy_match(
     # Copy `length` bytes from `distance` bytes before `output`, 8 or 4 at a
     # time if this does not involve reading bytes that have not been written
     # yet. May write up to 16 bytes too many.
-    cdef unsigned i
+    cdef unsigned i, value
+    cdef unsigned long long pattern
     cdef const unsigned char* match = output - distance
     if distance >= 8:
         memcpy(output, match, 8)
         memcpy(output + 8, match + 8, 8)
         for i in range(16, length, 8):
             memcpy(output + i, match + i, 8)
-    elif distance >= 4:
+    elif distance == 4:
+        # Repeats of the same 4-byte value (e.g. a count) are very common, so
+        # write two at a time instead of reading back what was just written
+        memcpy(&value, match, 4)
+        pattern = value * 0x100000001ULL
+        for i in range(0, length, 8):
+            memcpy(output + i, &pattern, 8)
+    elif distance > 4:
         for i in range(0, length, 4):
             memcpy(output + i, match + i, 4)
     elif distance == 1:
@@ -743,9 +776,9 @@ cdef long long zlib_decompress(
     cdef unsigned i, entry, length, distance, count, value, num_lengths, \
         num_distances, num_code_lengths, block_type, bits, next_entry, \
         is_literal, has_length, num_literal_bits, num_code_bits, \
-        num_extra_bits, num_bits = 0, is_final = 0, checksum_1 = 1, \
-        checksum_2 = 0
-    cdef unsigned long long word, position, block_size, output_size, \
+        num_extra_bits, element_size, match_bits, num_match_bits, \
+        match_mask, num_bits = 0, is_final = 0, checksum_1 = 1, checksum_2 = 0
+    cdef unsigned long long element, position, block_size, output_size, \
         bit_buffer = 0
     cdef const unsigned char* source_end = source + source_size - 4
     cdef const unsigned char* checksum = source_end
@@ -815,9 +848,8 @@ cdef long long zlib_decompress(
             i = 0
             while i < num_lengths + num_distances:
                 refill_bits(source, source_end, bit_buffer, num_bits)
-                entry = \
-                    decode_symbol(code_length_table, 7, bit_buffer, num_bits)
-                value = (entry >> 8) & 255
+                entry = decode_symbol(
+                    code_length_table, 7, bit_buffer, num_bits, value)
                 count = 1
                 if entry == 0 or (value == 16 and i == 0):
                     return -1
@@ -857,9 +889,9 @@ cdef long long zlib_decompress(
             num_literal_bits = (entry & 255) * is_literal
             bits = i >> num_literal_bits
             next_entry = length_table[bits]
-            num_code_bits = next_entry & 255
             num_extra_bits = (next_entry >> 24) & 15
-            count = num_literal_bits + num_code_bits + num_extra_bits
+            num_code_bits = (next_entry & 255) - num_extra_bits
+            count = num_literal_bits + (next_entry & 255)
             length = ((next_entry >> 8) & 511) + \
                 ((bits >> num_code_bits) & ((1U << num_extra_bits) - 1))
             has_length = (next_entry - 1 < 0x1FFFFFFFU) & (count <= 11)
@@ -868,15 +900,60 @@ cdef long long zlib_decompress(
                     (length << 16) | count if has_length else
                     num_literal_bits if is_literal else 64)
 
+        # In sorted `indices`, usually only the lowest byte of each element
+        # differs from the element before. This is encoded as a literal, then a
+        # match that copies the other 3 or 7 bytes. If this match has a short
+        # code, handle these elements separately in the fast loop: checking
+        # whether the next bits are this exact match is much faster than
+        # decoding them, since the CPU can predict the outcome and move on to
+        # the next element without waiting for table lookups.
+        element_size = 0
+        entry = distance_table[0]
+        num_extra_bits = (entry >> 24) & 15
+        distance = ((entry >> 8) & 65535) + (1U << num_extra_bits) - 1
+        if (entry & 63) == num_extra_bits + 1 and \
+                (distance == 4 or distance == 8) and \
+                distance + 253 < num_lengths:
+            num_code_bits = code_lengths[distance + 253]
+            if 0 < num_code_bits <= 3:
+                element_size = distance
+                next_entry = \
+                    make_huffman_entry(distance + 253, num_code_bits, False)
+                match_bits = 0
+                while length_table[match_bits] != next_entry:
+                    match_bits += 1
+                match_bits |= \
+                    ((1U << num_extra_bits) - 1) << (num_code_bits + 1)
+                num_match_bits = num_code_bits + num_extra_bits + 1
+                match_mask = (1U << num_match_bits) - 1
+
         # Fast loop, used until near the end of the input or output. Bits of
         # `bit_buffer` past the first `num_bits` are always either zero or the
         # stream's actual next bits, so they do not need to be masked out.
         while source < fast_source_end and output < fast_output_end:
-            # Refill to at least 56 bits without branching
-            memcpy(&word, source, 8)
-            bit_buffer |= word << num_bits
-            source += (63 - num_bits) >> 3
-            num_bits |= 56
+            if element_size > 0 and output - output_start >= 8:
+                memcpy(&element, output - element_size, 8)
+                # Stop early enough to leave room for the rest of the fast
+                # loop's iteration
+                while source + 8 < fast_source_end and \
+                        output + 24 < fast_output_end:
+                    refill_bits_fast(source, bit_buffer, num_bits)
+                    # Three elements need up to 3 * (11 + 3 + 2) = 48 bits
+                    for i in range(3):
+                        entry = length_table[bit_buffer & 2047]
+                        count = entry & 63
+                        if not entry & 0x80000000U or \
+                                ((bit_buffer >> count) & match_mask) != \
+                                match_bits:
+                            break
+                        take_bits(count + num_match_bits, bit_buffer, num_bits)
+                        element = (element & ~255ULL) | ((entry >> 8) & 255)
+                        memcpy(output, &element, 8)
+                        output += element_size
+                    else:
+                        continue
+                    break
+            refill_bits_fast(source, bit_buffer, num_bits)
 
             # Decode up to three literals, until reaching a length
             for i in range(3):
@@ -890,27 +967,21 @@ cdef long long zlib_decompress(
                 if length > 0:
                     break
             if entry & 64:
-                entry = decode_symbol(length_table, 11, bit_buffer, num_bits)
+                entry = decode_symbol(
+                    length_table, 11, bit_buffer, num_bits, length)
                 if entry & 0x80000000U:
                     output[0] = entry >> 8
                     output += 1
                     continue
                 if entry & 0x20000000U:
                     break
-                length = ((entry >> 8) & 65535) + \
-                    take_bits((entry >> 24) & 15, bit_buffer, num_bits)
             elif length == 0:
                 continue
 
             # Decode a distance, which needs up to 28 bits
             if num_bits < 28:
-                memcpy(&word, source, 8)
-                bit_buffer |= word << num_bits
-                source += (63 - num_bits) >> 3
-                num_bits |= 56
-            entry = decode_symbol(distance_table, 8, bit_buffer, num_bits)
-            distance = ((entry >> 8) & 65535) + \
-                take_bits((entry >> 24) & 15, bit_buffer, num_bits)
+                refill_bits_fast(source, bit_buffer, num_bits)
+            decode_symbol(distance_table, 8, bit_buffer, num_bits, distance)
             if distance == 0 or \
                     distance > <unsigned long long> (output - output_start):
                 return -1
@@ -921,7 +992,8 @@ cdef long long zlib_decompress(
             # Careful loop for the end of the input or output
             while True:
                 refill_bits(source, source_end, bit_buffer, num_bits)
-                entry = decode_symbol(length_table, 11, bit_buffer, num_bits)
+                entry = decode_symbol(
+                    length_table, 11, bit_buffer, num_bits, length)
                 if entry & 0x20000000U:
                     break
                 if entry == 0 or output == output_end:
@@ -930,11 +1002,8 @@ cdef long long zlib_decompress(
                     output[0] = entry >> 8
                     output += 1
                     continue
-                length = ((entry >> 8) & 65535) + \
-                    take_bits((entry >> 24) & 15, bit_buffer, num_bits)
-                entry = decode_symbol(distance_table, 8, bit_buffer, num_bits)
-                distance = ((entry >> 8) & 65535) + \
-                    take_bits((entry >> 24) & 15, bit_buffer, num_bits)
+                decode_symbol(
+                    distance_table, 8, bit_buffer, num_bits, distance)
                 if distance == 0 or distance > output - output_start or \
                         length > output_end - output:
                     return -1
