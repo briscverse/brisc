@@ -10882,10 +10882,24 @@ class SingleCell:
                          counts=ID_counts, first_cell=ID_first_cell,
                          secondary_first_cell=None, num_threads=num_threads)
 
+        # Reject most non-constant columns by checking a small prefix of cells
+        prefix_length = min(len(obs), 4096)
+        prefix = obs.select(ID_column_name, *other_names)\
+            .slice(0, prefix_length)
+        if QC_column is not None:
+            prefix = prefix.filter(QC_column.slice(0, prefix_length))
+        if len(prefix) > 1:
+            constant_prefix = prefix.group_by(ID_column_name).agg(
+                pl.exclude(ID_column_name).n_unique().eq(1))
+            other_names = [column_name for column_name in other_names
+                           if constant_prefix[column_name].all()]
+
         # Fast-path constancy check in Cython for fixed-width columns (with or
-        # without nulls); fall back to Polars (prefiltered on a small slice)
-        # for strings and other variable-width types
-        constant_columns = []
+        # without nulls); fall back to Polars for strings and other
+        # variable-width types
+        fixed_width_columns = []
+        arrays = []
+        valid_masks = []
         polars_candidates = []
         for column_name in other_names:
             series = obs[column_name]
@@ -10912,32 +10926,26 @@ class SingleCell:
                             False if dtype == pl.Boolean else 0)
                 else:
                     valid_mask = None
-                array = np.ascontiguousarray(base.to_numpy())
-                if check_constant_by_group(
-                        codes=ID_codes, QC_mask=QC_mask,
-                        first_cell=ID_first_cell,
-                        values=array.view(f'u{array.dtype.itemsize}'),
-                        valid_mask=valid_mask,
-                        is_float=dtype in (pl.Float32, pl.Float64),
-                        num_threads=num_threads):
-                    constant_columns.append(column_name)
+                fixed_width_columns.append(column_name)
+                arrays.append(np.ascontiguousarray(base.to_numpy()))
+                valid_masks.append(valid_mask)
             else:
                 polars_candidates.append(column_name)
-
-        if polars_candidates:
-            # Prefilter on a small prefix to reject high-cardinality string
-            # columns (e.g. cell barcodes) without copying all rows
-            prefix_length = min(len(obs), 4096)
-            prefix = obs.select(ID_column_name, *polars_candidates)\
-                .slice(0, prefix_length)
-            if QC_column is not None:
-                prefix = prefix.filter(QC_column.slice(0, prefix_length))
-            if len(prefix) > 1:
-                constant_prefix = prefix.group_by(ID_column_name).agg(
-                    pl.exclude(ID_column_name).n_unique().eq(1))
-                polars_candidates = [
-                    column_name for column_name in polars_candidates
-                    if constant_prefix[column_name].all()]
+        constant_columns = []
+        if fixed_width_columns:
+            not_constant = np.zeros(len(arrays), dtype=np.int32)
+            check_constant_by_group(
+                codes=ID_codes, QC_mask=QC_mask, first_cell=ID_first_cell,
+                columns=[array.view(np.uint8) for array in arrays],
+                valid_masks=valid_masks,
+                itemsizes=np.array([array.itemsize for array in arrays],
+                                   dtype=np.uint32),
+                is_float=np.array([array.dtype.kind == 'f'
+                                   for array in arrays]).view(np.uint8),
+                not_constant=not_constant, num_threads=num_threads)
+            constant_columns = [
+                column_name for column_name, varies in
+                zip(fixed_width_columns, not_constant) if not varies]
 
         if polars_candidates:
             lazy_frame = obs.select(ID_column_name, *polars_candidates).lazy()

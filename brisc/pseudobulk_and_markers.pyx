@@ -475,82 +475,113 @@ def build_group_map(const unsigned_code[::1] codes,
             group_map[cell] = code_to_group[code]
 
 
-def check_constant_by_group(const unsigned_code[::1] codes,
-                            const unsigned char[::1] QC_mask,
-                            const int[::1] first_cell,
-                            const unsigned_integer[::1] values,
-                            const unsigned char[::1] valid_mask,
-                            const bint is_float,
-                            unsigned num_threads):
-    # Return True if and only if `values` (with optional `valid_mask` for
-    # nulls) has the same value for every QC-passing cell sharing a code in
-    # `codes`. Compares each cell against `first_cell[code]`, treating null ==
-    # null, NaN == NaN, and -0.0 == +0.0.
-    cdef unsigned code, thread_index, start, end, cell, \
-        num_codes = first_cell.shape[0], num_cells = codes.shape[0]
-    cdef unsigned char is_valid
+cdef void check_constant_range(const unsigned_code[::1] codes,
+                               const unsigned char[::1] QC_mask,
+                               const int[::1] first_cell,
+                               const unsigned_integer* values,
+                               const unsigned char* valid_mask,
+                               const bint is_float,
+                               const unsigned start,
+                               const unsigned end,
+                               bint& not_constant) noexcept nogil:
+    # Set `not_constant` to True if any QC-passing cell from `start` to `end`
+    # has a different value than the first cell with the same code. Treats
+    # null == null, NaN == NaN, and -0.0 == +0.0.
+    cdef unsigned cell, reference_cell
     cdef bint is_float64 = unsigned_integer is unsigned_long_long_, \
-        has_valid = valid_mask is not None, not_constant = False, \
-        has_QC = QC_mask is not None
+        has_valid = valid_mask != NULL, has_QC = QC_mask is not None
     cdef unsigned long long value, reference_value, \
         float_magnitude_mask = \
             0x7fffffffffffffff if is_float64 else 0x7fffffff, \
         float_infinity_bits = \
             0x7ff0000000000000 if is_float64 else 0x7f800000, \
         float_sign_bit = 0x8000000000000000 if is_float64 else 0x80000000
-    cdef uninitialized_vector[unsigned long long] reference_buffer
-    cdef uninitialized_vector[unsigned char] reference_valid_buffer
-    cdef unsigned long long[::1] reference_values
-    cdef unsigned char[::1] reference_valid
 
-    reference_buffer.resize(num_codes)
-    reference_values = <unsigned long long[:num_codes]> reference_buffer.data()
-    if has_valid:
-        reference_valid_buffer.resize(num_codes)
-        reference_valid = \
-            <unsigned char[:num_codes]> reference_valid_buffer.data()
+    for cell in range(start, end):
+        if cell % 4096 == 0 and not_constant:
+            break
+        if has_QC and not QC_mask[cell]:
+            continue
+        reference_cell = first_cell[codes[cell]]
+        if has_valid:
+            if valid_mask[cell] != valid_mask[reference_cell]:
+                atomic_or(not_constant, True)
+                break
+            if not valid_mask[cell]:
+                continue
+        value = values[cell]
+        reference_value = values[reference_cell]
+        if value != reference_value:
+            if is_float and (
+                    ((value & float_magnitude_mask) > float_infinity_bits and
+                     (reference_value & float_magnitude_mask) >
+                     float_infinity_bits) or
+                    (value | reference_value) == float_sign_bit):
+                continue
+            atomic_or(not_constant, True)
+            break
+
+
+def check_constant_by_group(const unsigned_code[::1] codes,
+                            const unsigned char[::1] QC_mask,
+                            const int[::1] first_cell,
+                            list columns,
+                            list valid_masks,
+                            const unsigned[::1] itemsizes,
+                            const unsigned char[::1] is_float,
+                            bint[::1] not_constant,
+                            unsigned num_threads):
+    # Set `not_constant[column]` to True for each of `columns` (with optional
+    # `valid_masks` for nulls) where any two QC-passing cells sharing a code in
+    # `codes` have different values. Checks all columns in a single parallel
+    # region, without synchronizing between columns, since threads that wait
+    # for each other too often may fall asleep and be slow to wake up.
+    cdef unsigned column, thread_index, start, end, \
+        num_columns = itemsizes.shape[0], num_cells = codes.shape[0]
+    cdef const unsigned char* values
+    cdef const unsigned char* valid_mask
+    cdef const unsigned char[::1] view
+    cdef uninitialized_vector[const unsigned char*] value_pointers, \
+        valid_mask_pointers
+
+    value_pointers.resize(num_columns)
+    valid_mask_pointers.resize(num_columns)
+    for column in range(num_columns):
+        view = columns[column]
+        value_pointers[column] = &view[0]
+        view = valid_masks[column]
+        if view is None:
+            valid_mask_pointers[column] = NULL
+        else:
+            valid_mask_pointers[column] = &view[0]
 
     num_threads = min(num_threads, num_cells)
-    with nogil:
-        for code in range(num_codes):
-            if first_cell[code] >= 0:
-                reference_values[code] = values[first_cell[code]]
-                if has_valid:
-                    reference_valid[code] = valid_mask[first_cell[code]]
-
-        with parallel(num_threads=num_threads):
-            thread_index = threadid()
-            start = <unsigned long long> thread_index * num_cells / num_threads
-            end = \
-                <unsigned long long> (thread_index + 1) * num_cells / \
-                num_threads
-            for cell in range(start, end):
-                if cell % 4096 == 0 and not_constant:
-                    break
-                if has_QC and not QC_mask[cell]:
-                    continue
-                code = codes[cell]
-                if has_valid:
-                    is_valid = valid_mask[cell]
-                    if is_valid != reference_valid[code]:
-                        atomic_or(not_constant, True)
-                        break
-                    if not is_valid:
-                        continue
-                value = values[cell]
-                reference_value = reference_values[code]
-                if value != reference_value:
-                    if is_float and (
-                            ((value & float_magnitude_mask) >
-                             float_infinity_bits and
-                             (reference_value & float_magnitude_mask) >
-                             float_infinity_bits) or
-                            (value | reference_value) == float_sign_bit):
-                        continue
-                    atomic_or(not_constant, True)
-                    break
-
-    return not not_constant
+    with nogil, parallel(num_threads=num_threads):
+        thread_index = threadid()
+        start = <unsigned long long> thread_index * num_cells / num_threads
+        end = <unsigned long long> (thread_index + 1) * num_cells / num_threads
+        for column in range(num_columns):
+            values = value_pointers[column]
+            valid_mask = valid_mask_pointers[column]
+            if itemsizes[column] == 1:
+                check_constant_range(
+                    codes, QC_mask, first_cell, values, valid_mask,
+                    is_float[column], start, end, not_constant[column])
+            elif itemsizes[column] == 2:
+                check_constant_range(
+                    codes, QC_mask, first_cell, <const unsigned short*> values,
+                    valid_mask, is_float[column], start, end,
+                    not_constant[column])
+            elif itemsizes[column] == 4:
+                check_constant_range(
+                    codes, QC_mask, first_cell, <const unsigned*> values,
+                    valid_mask, is_float[column], start, end,
+                    not_constant[column])
+            else:
+                check_constant_range(
+                    codes, QC_mask, first_cell,
+                    <const unsigned long long*> values, valid_mask,
+                    is_float[column], start, end, not_constant[column])
 
 
 def compute_markers(const unsigned[:, ::1] detection_count,
