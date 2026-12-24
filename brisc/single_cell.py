@@ -4824,7 +4824,7 @@ class SingleCell:
             memory. This means modifying the AnnData object's count matrix
             will also modify the original SingleCell dataset. If this behavior
             is undesirable, explicitly copy the dataset before converting with
-            `sc.copy().to_scanpy()`.
+            `sc.copy(deep=True).to_scanpy()`.
 
         Note:
             String columns will have the pandas data type `string`, not
@@ -5269,7 +5269,8 @@ class SingleCell:
             copied during the conversion to save memory. This means modifying
             the Seurat object's count matrix will also modify the original
             SingleCell dataset. If this behavior is undesirable, explicitly
-            copy the dataset before converting with `sc.copy().to_seurat()`.
+            copy the dataset before converting with
+            `sc.copy(deep=True).to_seurat()`.
         """
         # Check that `empty_X` is `True` when `X` is absent, and vice versa.
         # If `empty_X` is `True`, make an empty R-compatible count matrix.
@@ -5735,7 +5736,7 @@ class SingleCell:
             the SinglecellExperiment object's count matrix will also modify the
             original SingleCell dataset. If this behavior is undesirable,
             explicitly copy the dataset before converting with
-            `sc.copy().to_sce()`.
+            `sc.copy(deep=True).to_sce()`.
         """
         # Check that `empty_X` is `True` when `X` is absent, and vice versa.
         # If `empty_X` is `True`, make an empty R-compatible count matrix.
