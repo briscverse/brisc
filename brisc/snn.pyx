@@ -36,25 +36,27 @@ cdef inline unsigned map_add(
         unsigned num_survivors) noexcept nogil:
     # Open-addressing insert with Fibonacci hashing. Records the slot index
     # the first time `candidate`'s shared-neighbor count reaches `threshold`.
+    #
+    # Whether a slot is empty (i.e. from an earlier generation) is
+    # unpredictable, so avoid branching on it: only branch on collisions, which
+    # are rare, and otherwise always write all of the slot's fields.
     cdef HashSlot* slot
-    cdef unsigned slot_index = (candidate * 2654435769U) >> shift
+    cdef unsigned occupied_mask, count, \
+        slot_index = (candidate * 2654435769U) >> shift
     while True:
         slot = table + slot_index
-        if slot.generation != generation:
-            slot.key = candidate
-            slot.count = 1
-            slot.generation = generation
-            if threshold == 1:
-                survivor_slots[num_survivors] = slot_index
-                num_survivors += 1
-            return num_survivors
-        if slot.key == candidate:
-            slot.count += 1
-            if slot.count == threshold:
-                survivor_slots[num_survivors] = slot_index
-                num_survivors += 1
-            return num_survivors
-        slot_index = (slot_index + 1) & mask
+        occupied_mask = -<unsigned> (slot.generation == generation)
+        if (slot.key ^ candidate) & occupied_mask:
+            slot_index = (slot_index + 1) & mask
+            continue
+        count = (slot.count & occupied_mask) + 1
+        slot.key = candidate
+        slot.generation = generation
+        slot.count = count
+        if count == threshold:
+            survivor_slots[num_survivors] = slot_index
+            num_survivors += 1
+        return num_survivors
 
 
 cdef unsigned long long build_snn_chunks(
@@ -398,20 +400,23 @@ cdef unsigned long long build_snn_chunks(
                         reverse_start = socket_reverse_indptr[neighbor]
                         reverse_end = socket_reverse_indptr[neighbor + 1]
                         for reverse_index in range(reverse_start, reverse_end):
-                            candidate = socket_reverse_indices[reverse_index]
-                            if candidate == cell_index:
-                                continue
                             num_survivors = map_add(
                                 table, mask, shift, generation, threshold,
-                                candidate, thread_survivor_slots[thread_index],
+                                socket_reverse_indices[reverse_index],
+                                thread_survivor_slots[thread_index],
                                 num_survivors)
 
-                    degree = num_survivors
-                    for entry_index in range(degree):
+                    # `cell_index` was itself counted once per neighbor, which
+                    # is faster than skipping it above, so skip it here
+                    degree = 0
+                    for entry_index in range(num_survivors):
                         slot = table + \
                             thread_survivor_slots[thread_index][entry_index]
-                        thread_survivors[thread_index][entry_index] = \
-                            (<unsigned long long> slot.key << 32) | slot.count
+                        if slot.key != cell_index:
+                            thread_survivors[thread_index][degree] = \
+                                (<unsigned long long> slot.key << 32) | \
+                                slot.count
+                            degree = degree + 1
                     sort(thread_survivors[thread_index].data(),
                          thread_survivors[thread_index].data() + degree)
                 else:

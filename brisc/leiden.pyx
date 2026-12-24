@@ -27,11 +27,12 @@ cdef inline unsigned next_pow2_minus_1(unsigned x) noexcept nogil:
 # nodes) to each community it's connected to: an open-addressing hash table
 # with linear probing, stored in three arrays. `keys[slot]` is the community in
 # each slot (`UINT_MAX` for empty slots) and `weights[slot]` is its total edge
-# weight; the number of slots is a power of 2. `slots` lists the occupied slots
-# in order of first insertion, so iterating over it visits communities in the
-# order a sequential scan over the node's edges first encounters them. This
-# makes ties break the same way as in a scan over a dense array indexed by
-# community, and makes clearing the table proportional to its occupancy.
+# weight (0 for empty slots); the number of slots is a power of 2. The first
+# `num_entries` elements of `slots` list the occupied slots in order of first
+# insertion, so iterating over them visits communities in the order a
+# sequential scan over the node's edges first encounters them. This makes ties
+# break the same way as in a scan over a dense array indexed by community, and
+# makes clearing the table proportional to its occupancy.
 #
 # `map_grow()` and `map_add()` (along with `append_unsigned()`, `append_move()`
 # and `append_edge()` below) allocate memory inside parallel regions. When a
@@ -44,7 +45,8 @@ cdef inline unsigned next_pow2_minus_1(unsigned x) noexcept nogil:
 
 cdef bint map_grow(vector[unsigned]& keys,
                    vector[double]& weights,
-                   vector[unsigned]& slots) noexcept nogil:
+                   vector[unsigned]& slots,
+                   const unsigned num_entries) noexcept nogil:
     # Double the number of slots, preserving the insertion order. Build the
     # bigger table separately, so the table is left as is if this runs out of
     # memory.
@@ -55,8 +57,8 @@ cdef bint map_grow(vector[unsigned]& keys,
         grown_shift = 32 - count_trailing_zeros(grown_size)
     grown_keys.assign(grown_size, UINT_MAX)
     grown_weights.resize(grown_size)
-    grown_slots.reserve(keys.size())
-    for entry_index in range(slots.size()):
+    grown_slots.resize(keys.size())
+    for entry_index in range(num_entries):
         old_slot = slots[entry_index]
         key = keys[old_slot]
         slot = (key * 2654435769U) >> grown_shift
@@ -64,52 +66,54 @@ cdef bint map_grow(vector[unsigned]& keys,
             slot = (slot + 1) & grown_mask
         grown_keys[slot] = key
         grown_weights[slot] = weights[old_slot]
-        grown_slots.push_back(slot)
+        grown_slots[entry_index] = slot
     keys.swap(grown_keys)
     weights.swap(grown_weights)
     slots.swap(grown_slots)
     return True
 
 
-cdef inline int map_add(vector[unsigned]& keys,
-                        vector[double]& weights,
-                        vector[unsigned]& slots,
-                        unsigned& map_mask,
-                        unsigned& map_shift,
-                        const unsigned key,
-                        const double weight) noexcept nogil:
+cdef inline bint map_add(vector[unsigned]& keys,
+                         vector[double]& weights,
+                         vector[unsigned]& slots,
+                         unsigned& num_entries,
+                         unsigned& map_mask,
+                         unsigned& map_shift,
+                         const unsigned key,
+                         const double weight) noexcept nogil:
     # Add `weight` to the total edge weight for `key` using Fibonacci hashing
-    # (`(key * 2^32 / phi) >> map_shift`). Returns 1 if `key` was already
-    # present, 2 if newly inserted (so callers can prefetch only new keys), or
-    # 0 on allocation failure.
-    cdef unsigned slot = (key * 2654435769U) >> map_shift
-    while keys[slot] != key and keys[slot] != UINT_MAX:
-        slot = (slot + 1) & map_mask
-    if keys[slot] == key:
-        weights[slot] += weight
-        return 1
-    # Keep the load factor at most 1/2. `slots` has room for that many keys, so
-    # `push_back()` only allocates when the table grows.
-    if 2 * (slots.size() + 1) > map_mask + 1:
-        if not map_grow(keys, weights, slots):
-            return 0
+    # (`(key * 2^32 / phi) >> map_shift`). Returns `False` on allocation
+    # failure.
+    #
+    # Whether `key` is already present is unpredictable, so avoid branching on
+    # it: only branch on collisions, which are rare, and otherwise always write
+    # the slot, only incrementing `num_entries` if it was empty.
+    cdef unsigned slot
+    # Keep the load factor at most 1/2
+    if 2 * (num_entries + 1) > map_mask + 1:
+        if not map_grow(keys, weights, slots, num_entries):
+            return False
         map_mask = keys.size() - 1
         map_shift = 32 - count_trailing_zeros(keys.size())
-        slot = (key * 2654435769U) >> map_shift
-        while keys[slot] != UINT_MAX:
-            slot = (slot + 1) & map_mask
+    slot = (key * 2654435769U) >> map_shift
+    while (keys[slot] ^ key) & -<unsigned> (keys[slot] != UINT_MAX):
+        slot = (slot + 1) & map_mask
+    slots[num_entries] = slot
+    num_entries += keys[slot] == UINT_MAX
     keys[slot] = key
-    weights[slot] = weight
-    slots.push_back(slot)
-    return 2
+    weights[slot] += weight
+    return True
 
 
 cdef inline void map_clear(vector[unsigned]& keys,
-                           vector[unsigned]& slots) noexcept nogil:
+                           vector[double]& weights,
+                           vector[unsigned]& slots,
+                           unsigned& num_entries) noexcept nogil:
     cdef unsigned entry_index
-    for entry_index in range(slots.size()):
+    for entry_index in range(num_entries):
         keys[slots[entry_index]] = UINT_MAX
-    slots.clear()
+        weights[slots[entry_index]] = 0
+    num_entries = 0
 
 
 cdef inline double aggregate_community_edges(
@@ -124,7 +128,8 @@ cdef inline double aggregate_community_edges(
         const unsigned community,
         vector[unsigned]& map_keys,
         vector[double]& map_weights,
-        vector[unsigned]& map_slots) noexcept nogil:
+        vector[unsigned]& map_slots,
+        unsigned& num_entries) noexcept nogil:
     # Sum all outgoing edges of `community`'s constituent nodes into
     # `(map_keys, map_weights, map_slots)` (in order of first encounter) and
     # return the halved self-edge weight (or `-1` on allocation failure)
@@ -168,8 +173,9 @@ cdef inline double aggregate_community_edges(
             other_community = refined_communities[indices[j]]
             if other_community == community:
                 self_weight += <double> data[j]
-            elif not map_add(map_keys, map_weights, map_slots, map_mask,
-                             map_shift, other_community, <double> data[j]):
+            elif not map_add(map_keys, map_weights, map_slots, num_entries,
+                             map_mask, map_shift, other_community,
+                             <double> data[j]):
                 out_of_memory = True
     # Halve the intra-community edges, which will become self-edges in the
     # supergraph (undoing the double-counting of symmetric edges i -> j and
@@ -331,10 +337,9 @@ cdef tuple leiden_serial(const float[::1] data,
     cdef unsigned i, resolution_index, leiden_iteration, k, queue_head, \
         queue_tail, future_i, community, other, other_community, \
         new_community, map_mask, map_shift, unrefined_community, entry_index, \
-        slot, num_refined_communities, root, \
+        slot, num_refined_communities, root, num_entries = 0, \
         num_resolutions = resolutions.shape[0], \
         queue_size_minus_1 = next_pow2_minus_1(indptr.shape[0] - 1)
-    cdef int insert_status
     cdef unsigned long long state, num_nodes, word_index, bit_index, \
         num_edges, edges_written, num_cells = indptr.shape[0] - 1
     cdef signed_integer j, start_index, end_index
@@ -342,7 +347,7 @@ cdef tuple leiden_serial(const float[::1] data,
     cdef double weighted_degree, scaled_resolution, community_weight, \
         node_to_community_weight, scaled_resolution_times_weighted_degree, \
         base_delta, best_delta_objective, other_node_to_community_weight, \
-        other_community_weight, delta_objective, total_weighted_degree = 0
+        delta_objective, total_weighted_degree = 0
     cdef bint any_moved, too_large, self_neighbors, out_of_memory = False
     cdef str error_message
     cdef SigintChecker checker
@@ -384,7 +389,7 @@ cdef tuple leiden_serial(const float[::1] data,
     bitset_buffer.resize((num_cells + 63) / 64)
     map_keys.assign(1024, UINT_MAX)
     map_weights.resize(1024)
-    map_slots.reserve(512)
+    map_slots.resize(512)
 
     # Share memory between arrays used in mutually exclusive phases:
     # - `contiguous` (refinement) and `community_sizes` (final merge)
@@ -573,6 +578,10 @@ cdef tuple leiden_serial(const float[::1] data,
                 # optimization: initialize `best_delta_objective` to
                 # `base_delta` instead of 0, to avoid subtracting `base_delta`
                 # from `delta_objective` within the loop.
+                # Whether a community was already visited (and so has a weight
+                # of 0) is unpredictable, so avoid branching on it: a repeat
+                # visit's `delta_objective` is always lower than the first's,
+                # so it can never be selected.
                 scaled_resolution_times_weighted_degree = \
                     scaled_resolution * weighted_degree
                 base_delta = node_to_community_weight + \
@@ -584,17 +593,13 @@ cdef tuple leiden_serial(const float[::1] data,
                     other_community = communities[other]
                     other_node_to_community_weight = \
                         node_to_community_weights[other_community]
-                    if other_node_to_community_weight > 0:
-                        node_to_community_weights[other_community] = 0
-                        other_community_weight = \
-                            community_weights[other_community]
-                        delta_objective = \
-                            other_node_to_community_weight - \
-                            scaled_resolution_times_weighted_degree * \
-                            other_community_weight
-                        if delta_objective > best_delta_objective:
-                            best_delta_objective = delta_objective
-                            new_community = other_community
+                    node_to_community_weights[other_community] = 0
+                    delta_objective = other_node_to_community_weight - \
+                        scaled_resolution_times_weighted_degree * \
+                        community_weights[other_community]
+                    if delta_objective > best_delta_objective:
+                        best_delta_objective = delta_objective
+                        new_community = other_community
 
                 # If a move increases the objective, move the node, update
                 # community weights, and enqueue neighbors outside its new
@@ -687,17 +692,14 @@ cdef tuple leiden_serial(const float[::1] data,
                         if communities[other] != unrefined_community:
                             continue
                         other_community = refined_communities[other]
-                        insert_status = map_add(
-                            map_keys, map_weights, map_slots, map_mask,
-                            map_shift, other_community,
-                            <double> current_data[j])
-                        if insert_status == 0:
+                        PREFETCH(&refined_community_weights[other_community])
+                        if not map_add(map_keys, map_weights, map_slots,
+                                       num_entries, map_mask, map_shift,
+                                       other_community,
+                                       <double> current_data[j]):
                             out_of_memory = True
                             break
-                        elif insert_status == 2:
-                            PREFETCH(
-                                &refined_community_weights[other_community])
-                    if map_slots.empty():
+                    if num_entries == 0:
                         continue
                     # Unlike in the move phase, `base_delta` (the change in the
                     # objective from leaving the node where it is) is always
@@ -706,7 +708,7 @@ cdef tuple leiden_serial(const float[::1] data,
                     scaled_resolution_times_weighted_degree = \
                         scaled_resolution * weighted_degree
                     best_delta_objective = 0
-                    for entry_index in range(map_slots.size()):
+                    for entry_index in range(num_entries):
                         slot = map_slots[entry_index]
                         other_community = map_keys[slot]
                         delta_objective = map_weights[slot] - \
@@ -715,7 +717,7 @@ cdef tuple leiden_serial(const float[::1] data,
                         if delta_objective > best_delta_objective:
                             best_delta_objective = delta_objective
                             new_community = other_community
-                    map_clear(map_keys, map_slots)
+                    map_clear(map_keys, map_weights, map_slots, num_entries)
                     if best_delta_objective > 0:
                         refined_communities[i] = new_community
                         refined_community_weights[new_community] += \
@@ -810,7 +812,8 @@ cdef tuple leiden_serial(const float[::1] data,
                         &current_indptr[0], leiden_iteration,
                         refined_communities, group_members,
                         group_offsets[community], group_offsets[community + 1],
-                        community, map_keys, map_weights, map_slots)
+                        community, map_keys, map_weights, map_slots,
+                        num_entries)
                     if node_to_community_weight < 0:
                         out_of_memory = True
                         node_to_community_weight = 0
@@ -819,13 +822,13 @@ cdef tuple leiden_serial(const float[::1] data,
                             <float> node_to_community_weight
                         next_indices[edges_written] = community
                         edges_written += 1
-                    for entry_index in range(map_slots.size()):
+                    for entry_index in range(num_entries):
                         slot = map_slots[entry_index]
                         next_data[edges_written] = <float> map_weights[slot]
                         next_indices[edges_written] = map_keys[slot]
                         edges_written += 1
                     next_indptr[community + 1] = edges_written
-                    map_clear(map_keys, map_slots)
+                    map_clear(map_keys, map_weights, map_slots, num_entries)
 
             if out_of_memory:
                 raise MemoryError
@@ -1415,8 +1418,8 @@ cdef noinline_void team_run_sweeps(
     cdef unsigned next_color, sweep, color, color_block_start, \
         num_color_blocks, steal_chunk, group_offset, chunk_index, num_chunks, \
         first_block, last_block, work_start, work_end, block, num_active, k, \
-        i, active_index, community, other_community, num_entries, \
-        new_community, entry_index, slot, neighbor, count, \
+        i, active_index, community, other_community, new_community, \
+        entry_index, slot, neighbor, count, num_entries = 0, \
         map_mask = thread_map_keys.size() - 1, \
         map_shift = 32 - count_trailing_zeros(thread_map_keys.size()), \
         steal_group_size = 1 if team_size <= 48 else (team_size + 23) / 24, \
@@ -1433,7 +1436,6 @@ cdef noinline_void team_run_sweeps(
     cdef double node_to_community_weight, \
         scaled_resolution_times_weighted_degree, base_delta, \
         best_delta_objective, delta_objective
-    cdef int insert_status
     cdef bint sequential_sweep, use_steal
 
     if team_size > 1:
@@ -1558,19 +1560,15 @@ cdef noinline_void team_run_sweeps(
                                     node_to_community_weight += \
                                         <double> data[j]
                                     continue
-                                insert_status = map_add(
-                                    thread_map_keys, thread_map_weights,
-                                    thread_map_slots, map_mask, map_shift,
-                                    other_community, <double> data[j])
-                                if insert_status == 0:
+                                PREFETCH(
+                                    &community_weights_fixed[other_community])
+                                if not map_add(
+                                        thread_map_keys, thread_map_weights,
+                                        thread_map_slots, num_entries,
+                                        map_mask, map_shift, other_community,
+                                        <double> data[j]):
                                     atomic_or(state.out_of_memory, True)
                                     break
-                                elif insert_status == 2:
-                                    PREFETCH(
-                                        &community_weights_fixed[
-                                            other_community])
-
-                            num_entries = thread_map_slots.size()
                             if num_entries == 0:
                                 continue
 
@@ -1595,7 +1593,8 @@ cdef noinline_void team_run_sweeps(
                                     best_delta_objective = delta_objective
                                     new_community = other_community
                                 thread_map_keys[slot] = UINT_MAX
-                            thread_map_slots.clear()
+                                thread_map_weights[slot] = 0
+                            num_entries = 0
 
                             # Move the node, record its weight update for
                             # Step 2, and activate neighbors (on sweep 0, color
@@ -1724,7 +1723,7 @@ cdef noinline_void team_run_refinement(
     #    refined communities, followed by a second barrier.
     cdef unsigned next_color, color_index, color, color_start, color_length, \
         steal_chunk, group_offset, work_start, work_end, i, community, other, \
-        num_entries, entry_index, slot, new_community, count, \
+        entry_index, slot, new_community, count, num_entries = 0, \
         map_mask = thread_map_keys.size() - 1, \
         map_shift = 32 - count_trailing_zeros(thread_map_keys.size()), \
         steal_group_size = 1 if team_size <= 48 else (team_size + 23) / 24, \
@@ -1736,7 +1735,6 @@ cdef noinline_void team_run_refinement(
     cdef long long weighted_degree_fixed
     cdef double scaled_resolution_times_weighted_degree, \
         best_delta_objective, delta_objective
-    cdef int insert_status
     cdef bint use_steal
 
     if team_size > 1:
@@ -1833,16 +1831,12 @@ cdef noinline_void team_run_refinement(
                     if communities[other] != community:
                         continue
                     other = refined_communities[other]
-                    insert_status = map_add(
-                        thread_map_keys, thread_map_weights, thread_map_slots,
-                        map_mask, map_shift, other, <double> data[j])
-                    if insert_status == 0:
+                    PREFETCH(&refined_community_weights_fixed[other])
+                    if not map_add(thread_map_keys, thread_map_weights,
+                                   thread_map_slots, num_entries, map_mask,
+                                   map_shift, other, <double> data[j]):
                         atomic_or(state.out_of_memory, True)
                         break
-                    elif insert_status == 2:
-                        PREFETCH(&refined_community_weights_fixed[other])
-
-                num_entries = thread_map_slots.size()
                 if num_entries == 0:
                     continue
 
@@ -1859,7 +1853,8 @@ cdef noinline_void team_run_refinement(
                         best_delta_objective = delta_objective
                         new_community = other
                     thread_map_keys[slot] = UINT_MAX
-                thread_map_slots.clear()
+                    thread_map_weights[slot] = 0
+                num_entries = 0
                 if best_delta_objective > 0:
                     refined_communities[i] = new_community
                     if not append_move(thread_moved_pairs,
@@ -1942,7 +1937,7 @@ cdef noinline_void team_aggregate_graph(
     #    place.
     cdef unsigned batch_size, batch_start, batch_end, chunk, work_end, \
         work_start, community, entry_index, slot, source_slot, \
-        num_aggregation_batches = 16, \
+        num_entries = 0, num_aggregation_batches = 16, \
         global_slot = (team_start + local_thread_index) * THREAD_STRIDE
     cdef unsigned long long edges_written, first, last
     cdef double node_to_community_weight
@@ -1989,7 +1984,7 @@ cdef noinline_void team_aggregate_graph(
                     refined_communities, group_members,
                     group_offsets[community], group_offsets[community + 1],
                     community, thread_map_keys, thread_map_weights,
-                    thread_map_slots)
+                    thread_map_slots, num_entries)
                 if node_to_community_weight < 0:
                     atomic_or(state.out_of_memory, True)
                     node_to_community_weight = 0
@@ -2004,7 +1999,7 @@ cdef noinline_void team_aggregate_graph(
                         thread_data[global_slot], thread_indices[global_slot],
                         <float> node_to_community_weight, community):
                     atomic_or(state.out_of_memory, True)
-                for entry_index in range(thread_map_slots.size()):
+                for entry_index in range(num_entries):
                     slot = thread_map_slots[entry_index]
                     if not append_edge(
                             thread_data[global_slot],
@@ -2014,7 +2009,8 @@ cdef noinline_void team_aggregate_graph(
                         atomic_or(state.out_of_memory, True)
                 row_lengths[community] = \
                     thread_data[global_slot].size() - row_offsets[community]
-                map_clear(thread_map_keys, thread_map_slots)
+                map_clear(thread_map_keys, thread_map_weights,
+                          thread_map_slots, num_entries)
             if team_size == 1 or state.interrupted:
                 break
         barrier(barrier_flags, team_size, local_thread_index, epoch)
@@ -2425,7 +2421,7 @@ cdef tuple leiden_parallel(const float[::1] data,
 
         map_keys[global_slot].assign(1024, UINT_MAX)
         map_weights[global_slot].resize(1024)
-        map_slots[global_slot].reserve(512)
+        map_slots[global_slot].resize(512)
 
         while True:
             if local_thread_index == 0:
