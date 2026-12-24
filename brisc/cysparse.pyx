@@ -4,7 +4,7 @@ cimport numpy as np
 from cpython.exc cimport PyErr_CheckSignals
 from cython.parallel cimport parallel, prange, threadid
 from libc.string cimport memcpy
-from .cyutils cimport SigintChecker, atomic_add, atomic_and, \
+from .cyutils cimport PREFETCH, SigintChecker, atomic_add, atomic_and, \
     get_thread_offset, lower_bound
 from .numa cimport numa_vector, uninitialized_vector
 from .types cimport bit_width, indices_type, indices_type2, indptr_type, \
@@ -1207,6 +1207,72 @@ def csr_column_index2(const long long[::1] col_order,
                            num_threads, row_indices)
 
 
+cdef void _csr_sample_sorted_values(
+        const indptr_type[::1] Ap,
+        const indices_type[::1] Aj,
+        const unsigned_numeric[::1] Ax,
+        const unsigned long long start,
+        const unsigned long long end,
+        const unsigned_index[::1] Bi,
+        const unsigned_index2[::1] Bj,
+        unsigned_numeric[::1] Bx,
+        SigintChecker checker) noexcept nogil:
+    # Look up samples `start` to `end` for `_csr_sample_values()`, when
+    # `indices` are sorted within each row. Almost all the time in a binary
+    # search is spent waiting for memory, so do 32 searches at once: advance
+    # each by one step in turn, prefetching the element it needs next, so that
+    # it's already in cache by the time we come back to it.
+    cdef unsigned k, batch_size
+    cdef unsigned long long n
+    cdef indices_type j
+    cdef indptr_type i_start, i_end, half, max_length, offset, \
+        last = Aj.shape[0] - 1
+    cdef unsigned_numeric x
+    cdef indptr_type[32] offsets, lengths
+
+    for n in range(start, end, 32):
+        batch_size = min(end - n, 32ULL)
+        for k in range(batch_size):
+            PREFETCH(&Ap[Bi[n + k]])
+        max_length = 0
+        for k in range(batch_size):
+            # Clip to `last` so that `Aj[offsets[k]]` is always in bounds, even
+            # for empty rows at the end
+            offset = Ap[Bi[n + k]]
+            offsets[k] = min(offset, last)
+            lengths[k] = Ap[Bi[n + k] + 1] - offset
+            max_length = max(max_length, lengths[k])
+            PREFETCH(&Aj[offsets[k] + lengths[k] / 2])
+
+        # Find the last element of each row that's at most `j`. This is
+        # branchless, since each comparison's outcome is unpredictable.
+        while max_length > 1:
+            for k in range(batch_size):
+                j = Bj[n + k]
+                half = lengths[k] / 2
+                offsets[k] += half * (Aj[offsets[k] + half] <= j)
+                lengths[k] -= half
+                PREFETCH(&Aj[offsets[k] + lengths[k] / 2])
+            max_length -= max_length / 2
+
+        # Sum the element with any duplicates, which are just before it
+        for k in range(batch_size):
+            j = Bj[n + k]
+            i_start = Ap[Bi[n + k]]
+            i_end = Ap[Bi[n + k] + 1]
+            offset = offsets[k]
+            x = 0
+            if i_start < i_end:
+                while offset >= i_start and Aj[offset] == j:
+                    x += Ax[offset]
+                    offset -= 1
+            Bx[n + k] = x
+
+        # Check for KeyboardInterrupts
+        if (n - start) % 8192 == 0 and checker.interrupted():
+            break
+
+
 cdef void _csr_sample_values(const indptr_type[::1] Ap,
                              const indices_type[::1] Aj,
                              const unsigned_numeric[::1] Ax,
@@ -1215,125 +1281,40 @@ cdef void _csr_sample_values(const indptr_type[::1] Ap,
                              const unsigned_index2[::1] Bj,
                              unsigned_numeric[::1] Bx,
                              unsigned num_threads,
-                             const bint is_canonical,
                              const bint is_sorted) except *:
     # Look up the values at `(Bi[n], Bj[n])`, summing any duplicates. Use
-    # binary search if `is_canonical` or `is_sorted`; otherwise, scan each row.
+    # binary search if `is_sorted`; otherwise, scan each row.
     cdef SigintChecker checker
     cdef unsigned long long n
-    cdef unsigned i
+    cdef unsigned thread_index
     cdef indices_type j
-    cdef indptr_type row_start, row_end, offset, jj
+    cdef indptr_type jj
     cdef unsigned_numeric x
 
+    if Aj.shape[0] == 0:
+        Bx[:] = 0
+        return
     num_threads = min(num_threads, n_samples)
-    if is_canonical:
-        if num_threads <= 1:
-            for n in range(n_samples):
-                i = Bi[n]
-                j = Bj[n]
-                row_start = Ap[i]
-                row_end = Ap[i + 1]
-                if row_start < row_end:
-                    offset = lower_bound(
-                        &Aj[0] + row_start, &Aj[0] + row_end, j) - &Aj[0]
-                    if offset < row_end and Aj[offset] == j:
-                        Bx[n] = Ax[offset]
-                    else:
-                        Bx[n] = 0
-                else:
-                    Bx[n] = 0
+    with SigintChecker() as checker, nogil:
+        if is_sorted:
+            with parallel(num_threads=num_threads):
+                thread_index = threadid()
+                _csr_sample_sorted_values(
+                    Ap, Aj, Ax, thread_index * n_samples / num_threads,
+                    (thread_index + 1) * n_samples / num_threads, Bi, Bj, Bx,
+                    checker)
         else:
-            for n in prange(n_samples, nogil=True, num_threads=num_threads):
-                i = Bi[n]
+            for n in prange(n_samples, num_threads=num_threads):
                 j = Bj[n]
-                row_start = Ap[i]
-                row_end = Ap[i + 1]
-                if row_start < row_end:
-                    offset = lower_bound(
-                        &Aj[0] + row_start, &Aj[0] + row_end, j) - &Aj[0]
-                    if offset < row_end and Aj[offset] == j:
-                        Bx[n] = Ax[offset]
-                    else:
-                        Bx[n] = 0
-                else:
-                    Bx[n] = 0
-    elif is_sorted:
-        if num_threads <= 1:
-            for n in range(n_samples):
-                i = Bi[n]
-                j = Bj[n]
-                row_start = Ap[i]
-                row_end = Ap[i + 1]
                 x = 0
-                if row_start < row_end:
-                    offset = lower_bound(
-                        &Aj[0] + row_start, &Aj[0] + row_end, j) - &Aj[0]
-                    while offset < row_end and Aj[offset] == j:
-                        x = x + Ax[offset]
-                        offset = offset + 1
-                Bx[n] = x
-
-                # Check for KeyboardInterrupts
-                if n % 8192 == 8191:
-                    PyErr_CheckSignals()
-        else:
-            with SigintChecker() as checker:
-                for n in prange(n_samples, nogil=True,
-                                num_threads=num_threads):
-                    i = Bi[n]
-                    j = Bj[n]
-                    row_start = Ap[i]
-                    row_end = Ap[i + 1]
-                    x = 0
-                    if row_start < row_end:
-                        offset = lower_bound(
-                            &Aj[0] + row_start, &Aj[0] + row_end, j) - &Aj[0]
-                        while offset < row_end and Aj[offset] == j:
-                            x = x + Ax[offset]
-                            offset = offset + 1
-                    Bx[n] = x
-
-                    # Check for KeyboardInterrupts
-                    if n % 8192 == 8191 and checker.interrupted():
-                        break
-    else:
-        if num_threads <= 1:
-            for n in range(n_samples):
-                i = Bi[n]  # sample row
-                j = Bj[n]  # sample column
-
-                row_start = Ap[i]
-                row_end = Ap[i + 1]
-
-                x = 0
-                for jj in range(row_start, row_end):
+                for jj in range(Ap[Bi[n]], Ap[Bi[n] + 1]):
                     if Aj[jj] == j:
-                        x += Ax[jj]
+                        x = x + Ax[jj]
                 Bx[n] = x
 
                 # Check for KeyboardInterrupts
-                if n % 8192 == 8191:
-                    PyErr_CheckSignals()
-        else:
-            with SigintChecker() as checker:
-                for n in prange(n_samples, nogil=True,
-                                num_threads=num_threads):
-                    i = Bi[n]  # sample row
-                    j = Bj[n]  # sample column
-
-                    row_start = Ap[i]
-                    row_end = Ap[i + 1]
-
-                    x = 0
-                    for jj in range(row_start, row_end):
-                        if Aj[jj] == j:
-                            x = x + Ax[jj]
-                    Bx[n] = x
-
-                    # Check for KeyboardInterrupts
-                    if n % 8192 == 8191 and checker.interrupted():
-                        break
+                if n % 8192 == 8191 and checker.interrupted():
+                    break
 
 
 def csr_sample_values(const indices_type[::1] Aj,
@@ -1343,16 +1324,15 @@ def csr_sample_values(const indices_type[::1] Aj,
                       const unsigned_index2[::1] Bj,
                       unsigned_numeric[::1] Bx,
                       unsigned num_threads,
-                      const bint is_canonical,
                       const bint is_sorted,
                       const int[::1] Ap32,
                       const long long[::1] Ap64):
     if sizeof(indices_type) == 8 or Ap32 is None:
         _csr_sample_values(Ap64, Aj, Ax, n_samples, Bi, Bj, Bx, num_threads,
-                           is_canonical, is_sorted)
+                           is_sorted)
     else:
         _csr_sample_values(Ap32, Aj, Ax, n_samples, Bi, Bj, Bx, num_threads,
-                           is_canonical, is_sorted)
+                           is_sorted)
 
 
 def csr_split_major1(const unsigned[::1] group_ids,

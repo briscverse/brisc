@@ -871,13 +871,20 @@ class cs_matrix(_SparsePlaceholder):
         # inner indexing
         major, minor = self._swap((row, col))
         val = np.empty(major.size, dtype=self.dtype)
+        # Binary search requires sorted `indices`. If we don't know whether they
+        # are, find out if there are at least as many lookups as rows, since
+        # scanning every row once is no slower than scanning one per lookup.
+        if major.size >= len(self.indptr) - 1:
+            is_canonical = self.has_canonical_format
+            is_sorted = self.has_sorted_indices
+        else:
+            is_canonical = bool(self._has_canonical_format)
+            is_sorted = is_canonical or bool(self._has_sorted_indices)
         # Values are only copied, not summed, if there are no duplicates
-        is_canonical = bool(self._has_canonical_format)
         view = bitview if is_canonical else unsigned_view
         csr_sample_values(self.indices, view(self.data), major.size,
                           bitview(major.ravel()), bitview(minor.ravel()),
-                          view(val), self._num_threads, is_canonical,
-                          bool(self._has_sorted_indices),
+                          view(val), self._num_threads, is_sorted,
                           **split_by_width(Ap=self.indptr))
         if major.ndim == 1:
             return val
