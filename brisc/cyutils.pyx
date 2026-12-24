@@ -22,6 +22,7 @@ from .types cimport bit_width, castable, floating, indices_type, \
 
 cdef extern from "<omp.h>" nogil:
     int omp_get_dynamic() noexcept
+    int omp_get_proc_bind() noexcept
     int omp_get_thread_limit() noexcept
 
 
@@ -1240,6 +1241,10 @@ def get_count_at_least_threshold_csr(const unsigned_numeric[::1] data,
 
 def get_omp_dynamic():
     return omp_get_dynamic()
+
+
+def get_omp_proc_bind():
+    return omp_get_proc_bind()
 
 
 def get_omp_thread_limit():

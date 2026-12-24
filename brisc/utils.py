@@ -72,13 +72,13 @@ import_cython({'cyutils': (
     'bin_count', 'cast', 'concatenate_dense', 'concatenate_dense_cols',
     'csr_hstack', 'csr_hstack_indptr', 'csr_vstack_subset_cols',
     'csr_vstack_subset_cols_indptr', 'get_count_at_least_threshold_csr',
-    'get_omp_dynamic', 'get_omp_thread_limit', 'getnnz_csr',
-    'getnnz_at_least_threshold_csr', 'greater_than_or_equal', 'has_duplicates',
-    'init_blas', 'numa_zeros', 'parallel_backproject_2d_cython',
-    'parallel_cumsum', 'parallel_subset_1d_cython',
-    'parallel_subset_2d_cython', 'split_by_group', 'subsample_grouped',
-    'subsample_ungrouped', 'weighted_bin_count_float',
-    'weighted_bin_count_uint')})
+    'get_omp_dynamic', 'get_omp_proc_bind', 'get_omp_thread_limit',
+    'getnnz_csr', 'getnnz_at_least_threshold_csr', 'greater_than_or_equal',
+    'has_duplicates', 'init_blas', 'numa_zeros',
+    'parallel_backproject_2d_cython', 'parallel_cumsum',
+    'parallel_subset_1d_cython', 'parallel_subset_2d_cython',
+    'split_by_group', 'subsample_grouped', 'subsample_ungrouped',
+    'weighted_bin_count_float', 'weighted_bin_count_uint')})
 from .threadpoolctl import _resolve_blas_and_lapack
 init_blas(*_resolve_blas_and_lapack()[1:])
 
@@ -572,7 +572,8 @@ def check_unique_names(series: pl.Series,
             for start in range(0, len(chunk), chunk_size)]
         has_nulls = series.null_count() > 0
         with ThreadPoolExecutor(
-                max_workers=min(len(slices), num_workers)) as executor:
+                max_workers=min(len(slices), num_workers),
+                initializer=use_all_cores) as executor:
             hash_chunks = list(executor.map(
                 lambda chunk: (chunk.hash().fill_null(0) if has_nulls else
                                chunk.hash()).to_numpy(),
@@ -1708,3 +1709,13 @@ def to_tuple_checked(variable: Any,
                    f'{expected_type_name} (or a sequence thereof)')
         variable = variable,
     return variable
+
+
+def use_all_cores() -> None:
+    """
+    Let the current thread use all cores. Use as the `initializer` of thread
+    pools, since with thread pinning enabled, their threads would otherwise all
+    be pinned to the same core as the main thread, which started them.
+    """
+    if hasattr(os, 'sched_setaffinity'):
+        os.sched_setaffinity(0, range(os.cpu_count()))

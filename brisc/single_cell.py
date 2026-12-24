@@ -29,7 +29,8 @@ from .utils import array_equal, bincount, cast_to_Enum, check_bounds, \
     parallel_split_2d, parallel_subset_1d, parallel_subset_2d, plural, \
     process_num_threads, sparse_equal, sparse_major_stack, \
     sparse_minor_stack, split_by_width, subsample, to_tuple, \
-    to_tuple_checked, unsigned_view, INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
+    to_tuple_checked, unsigned_view, use_all_cores, INTEGER_DTYPES, \
+    NUMERIC_DTYPES, X_DTYPES
 from .validated_dict import Obsm, Obsp, Uns, Varm, Varp
 import_cython({
     'cyutils': ('cast', 'check_finite', 'concatenate_dense', 'numa_zeros',
@@ -2375,7 +2376,8 @@ class SingleCell:
                 data[column] = data[column].cat.to(enum_type)
         elif deferred_enum_casts:
             max_workers = min(len(deferred_enum_casts), num_threads)
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            with ThreadPoolExecutor(max_workers=max_workers,
+                                    initializer=use_all_cores) as executor:
                 converted = list(executor.map(
                     lambda item: data[item[0]].cat.to(item[1]),
                     deferred_enum_casts))
