@@ -1270,7 +1270,7 @@ cdef void _csr_sample_sorted_values(
         SigintChecker checker) noexcept nogil:
     # Look up samples `start` to `end` for `_csr_sample_values()`, when
     # `indices` are sorted within each row. Almost all the time in a binary
-    # search is spent waiting for memory, so do 32 searches at once: advance
+    # search is spent waiting for memory, so do 128 searches at once: advance
     # each by one step in turn, prefetching the element it needs next, so that
     # it's already in cache by the time we come back to it.
     cdef unsigned k, batch_size
@@ -1279,10 +1279,10 @@ cdef void _csr_sample_sorted_values(
     cdef indptr_type i_start, i_end, half, max_length, offset, \
         last = Aj.shape[0] - 1
     cdef unsigned_numeric x
-    cdef indptr_type[32] offsets, lengths
+    cdef indptr_type[128] offsets, lengths
 
-    for n in range(start, end, 32):
-        batch_size = min(end - n, 32ULL)
+    for n in range(start, end, 128):
+        batch_size = min(end - n, 128ULL)
         for k in range(batch_size):
             PREFETCH(&Ap[Bi[n + k]])
         max_length = 0
