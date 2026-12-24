@@ -39,7 +39,7 @@ import_cython({
     'umap': ('umap', 'umap_curve_fit'),
     'harmonize': ('harmony', 'normalize_rows'),
     'hdf5': ('HDF5Dataset', 'HDF5Empty', 'HDF5File', 'HDF5Group',
-             'convert_categorical_codes'),
+             'convert_categorical_codes', 'make_nullable_series'),
     'hvg': ('group_cells_by_batch', 'hvg', 'rank_hvgs'),
     'kmeans': 'kmeans',
     'knn': ('knn', 'label_transfer', 'sort_clusters', 'invert_permutation'),
@@ -2147,7 +2147,8 @@ class SingleCell:
         # structured array (`dtype=void`)
         if isinstance(group, HDF5Dataset) and \
                 np.issubdtype(group.dtype, np.void):
-            data = pl.from_numpy(group[:])
+            data = pl.from_numpy(
+                SingleCell._read_dataset(group, loaded_datasets))
             data = data.with_columns(pl.col(pl.Binary).cast(pl.String))
             return data
 
@@ -2260,14 +2261,16 @@ class SingleCell:
                     if codes.dtype not in (np.int8, np.int16, np.int32,
                                            np.int64):
                         codes = codes.astype(np.int64)
-                    physical = numa_zeros(
-                        len(codes),
+                    codes = codes.view(f'u{codes.itemsize}')
+                    physical_dtype = np.dtype(
                         np.uint8 if num_categories <= 256 else
-                        np.uint16 if num_categories <= 65536 else np.uint32,
-                        num_threads=num_threads)
+                        np.uint16 if num_categories <= 65536 else np.uint32)
+                    # Convert in-place if possible, to avoid a copy
+                    physical = codes if codes.dtype == physical_dtype else \
+                        numa_zeros(len(codes), physical_dtype,
+                                   num_threads=num_threads)
                     data[column] = convert_categorical_codes(
-                        np.ascontiguousarray(codes)
-                          .view(f'u{codes.itemsize}'), physical, num_threads)
+                        codes, physical, num_threads)
                     deferred_enum_casts.append((column, enum_type))
                 else:
                     encoding = \
@@ -2287,8 +2290,7 @@ class SingleCell:
                     value['values'], loaded_datasets)
                 mask = SingleCell._read_dataset(
                     value['mask'], loaded_datasets)
-                data[column] = pl.Series(values).set(
-                    pl.Series(mask), None)
+                data[column] = make_nullable_series(values, mask)
             elif encoding_type == 'array' or (
                     isinstance(value, HDF5Dataset) and
                     value.dtype != object):
@@ -2517,18 +2519,15 @@ class SingleCell:
 
         # Load `obs`, using a similar approach to loading the full `.h5ad` file
         with HDF5File(filename) as f:
-            if num_threads == 1:
-                loaded_datasets = {}
-            else:
-                # 1. Tabulate which HDF5 datasets need to be loaded
-                datasets_to_load = set()
-                SingleCell._tabulate_h5ad_dataframe(
-                    f, 'obs', datasets_to_load, columns=columns)
-                # 2. Load datasets in parallel
-                loaded_datasets = f.read_datasets_parallel(
-                    datasets_to_load,
-                    num_cells=SingleCell._get_h5ad_num_cells(f),
-                    num_threads=num_threads)
+            # 1. Tabulate which HDF5 datasets need to be loaded
+            datasets_to_load = set()
+            SingleCell._tabulate_h5ad_dataframe(
+                f, 'obs', datasets_to_load, columns=columns)
+            # 2. Load datasets in parallel
+            loaded_datasets = f.read_datasets_parallel(
+                datasets_to_load,
+                num_cells=SingleCell._get_h5ad_num_cells(f),
+                num_threads=num_threads)
             # 3. Assemble `obs`
             obs = SingleCell._read_h5ad_dataframe(
                 f, 'obs', loaded_datasets, columns=columns,
@@ -2574,18 +2573,15 @@ class SingleCell:
 
         # Load `var`, using a similar approach to loading the full `.h5ad` file
         with HDF5File(filename) as f:
-            if num_threads == 1:
-                loaded_datasets = {}
-            else:
-                # 1. Tabulate which HDF5 datasets need to be loaded
-                datasets_to_load = set()
-                SingleCell._tabulate_h5ad_dataframe(
-                    f, 'var', datasets_to_load, columns=columns)
-                # 2. Load datasets in parallel
-                loaded_datasets = f.read_datasets_parallel(
-                    datasets_to_load,
-                    num_cells=SingleCell._get_h5ad_num_cells(f),
-                    num_threads=num_threads)
+            # 1. Tabulate which HDF5 datasets need to be loaded
+            datasets_to_load = set()
+            SingleCell._tabulate_h5ad_dataframe(
+                f, 'var', datasets_to_load, columns=columns)
+            # 2. Load datasets in parallel
+            loaded_datasets = f.read_datasets_parallel(
+                datasets_to_load,
+                num_cells=SingleCell._get_h5ad_num_cells(f),
+                num_threads=num_threads)
             # 3. Assemble `var`
             var = SingleCell._read_h5ad_dataframe(
                 f, 'var', loaded_datasets, columns=columns,
@@ -2647,31 +2643,28 @@ class SingleCell:
                             f'keys[{key_index}] is {key!r}, which is '
                             f'not a key of obsm')
                         raise ValueError(error_message)
-            if num_threads == 1:
-                loaded_datasets = {}
+            # 1. Tabulate which HDF5 datasets need to be loaded
+            datasets_to_load = set()
+            if keys is None:
+                for key, value in obsm_group.items():
+                    if isinstance(value, HDF5Dataset):
+                        datasets_to_load.add(f'obsm/{key}')
+                    else:
+                        SingleCell._tabulate_h5ad_dataframe(
+                            f, f'obsm/{key}', datasets_to_load)
             else:
-                # 1. Tabulate which HDF5 datasets need to be loaded
-                datasets_to_load = set()
-                if keys is None:
-                    for key, value in obsm_group.items():
-                        if isinstance(value, HDF5Dataset):
-                            datasets_to_load.add(f'obsm/{key}')
-                        else:
-                            SingleCell._tabulate_h5ad_dataframe(
-                                f, f'obsm/{key}', datasets_to_load)
-                else:
-                    for key in keys:
-                        value = obsm_group[key]
-                        if isinstance(value, HDF5Dataset):
-                            datasets_to_load.add(f'obsm/{key}')
-                        else:
-                            SingleCell._tabulate_h5ad_dataframe(
-                                f, f'obsm/{key}', datasets_to_load)
-                # 2. Load datasets in parallel
-                loaded_datasets = f.read_datasets_parallel(
-                    datasets_to_load,
-                    num_cells=SingleCell._get_h5ad_num_cells(f),
-                    num_threads=num_threads)
+                for key in keys:
+                    value = obsm_group[key]
+                    if isinstance(value, HDF5Dataset):
+                        datasets_to_load.add(f'obsm/{key}')
+                    else:
+                        SingleCell._tabulate_h5ad_dataframe(
+                            f, f'obsm/{key}', datasets_to_load)
+            # 2. Load datasets in parallel
+            loaded_datasets = f.read_datasets_parallel(
+                datasets_to_load,
+                num_cells=SingleCell._get_h5ad_num_cells(f),
+                num_threads=num_threads)
             # 3. Assemble `obsm`
             if keys is None:
                 obsm = {
@@ -2746,31 +2739,28 @@ class SingleCell:
                             f'keys[{key_index}] is {key!r}, which is '
                             f'not a key of varm')
                         raise ValueError(error_message)
-            if num_threads == 1:
-                loaded_datasets = {}
+            # 1. Tabulate which HDF5 datasets need to be loaded
+            datasets_to_load = set()
+            if keys is None:
+                for key, value in varm_group.items():
+                    if isinstance(value, HDF5Dataset):
+                        datasets_to_load.add(f'varm/{key}')
+                    else:
+                        SingleCell._tabulate_h5ad_dataframe(
+                            f, f'varm/{key}', datasets_to_load)
             else:
-                # 1. Tabulate which HDF5 datasets need to be loaded
-                datasets_to_load = set()
-                if keys is None:
-                    for key, value in varm_group.items():
-                        if isinstance(value, HDF5Dataset):
-                            datasets_to_load.add(f'varm/{key}')
-                        else:
-                            SingleCell._tabulate_h5ad_dataframe(
-                                f, f'varm/{key}', datasets_to_load)
-                else:
-                    for key in keys:
-                        value = varm_group[key]
-                        if isinstance(value, HDF5Dataset):
-                            datasets_to_load.add(f'varm/{key}')
-                        else:
-                            SingleCell._tabulate_h5ad_dataframe(
-                                f, f'varm/{key}', datasets_to_load)
-                # 2. Load datasets in parallel
-                loaded_datasets = f.read_datasets_parallel(
-                    datasets_to_load,
-                    num_cells=SingleCell._get_h5ad_num_cells(f),
-                    num_threads=num_threads)
+                for key in keys:
+                    value = varm_group[key]
+                    if isinstance(value, HDF5Dataset):
+                        datasets_to_load.add(f'varm/{key}')
+                    else:
+                        SingleCell._tabulate_h5ad_dataframe(
+                            f, f'varm/{key}', datasets_to_load)
+            # 2. Load datasets in parallel
+            loaded_datasets = f.read_datasets_parallel(
+                datasets_to_load,
+                num_cells=SingleCell._get_h5ad_num_cells(f),
+                num_threads=num_threads)
             # 3. Assemble `varm`
             if keys is None:
                 varm = {
@@ -2843,27 +2833,24 @@ class SingleCell:
                             f'keys[{key_index}] is {key!r}, which is '
                             f'not a key of obsp')
                         raise ValueError(error_message)
-            if num_threads == 1:
-                loaded_datasets = {}
+            # 1. Tabulate which HDF5 datasets need to be loaded
+            datasets_to_load = set()
+            if keys is None:
+                for value in obsp_group.values():
+                    datasets_to_load.add(value['data'].name)
+                    datasets_to_load.add(value['indices'].name)
+                    datasets_to_load.add(value['indptr'].name)
             else:
-                # 1. Tabulate which HDF5 datasets need to be loaded
-                datasets_to_load = set()
-                if keys is None:
-                    for value in obsp_group.values():
-                        datasets_to_load.add(value['data'].name)
-                        datasets_to_load.add(value['indices'].name)
-                        datasets_to_load.add(value['indptr'].name)
-                else:
-                    for key in keys:
-                        value = obsp_group[key]
-                        datasets_to_load.add(value['data'].name)
-                        datasets_to_load.add(value['indices'].name)
-                        datasets_to_load.add(value['indptr'].name)
-                # 2. Load datasets in parallel
-                loaded_datasets = f.read_datasets_parallel(
-                    datasets_to_load,
-                    num_cells=SingleCell._get_h5ad_num_cells(f),
-                    num_threads=num_threads)
+                for key in keys:
+                    value = obsp_group[key]
+                    datasets_to_load.add(value['data'].name)
+                    datasets_to_load.add(value['indices'].name)
+                    datasets_to_load.add(value['indptr'].name)
+            # 2. Load datasets in parallel
+            loaded_datasets = f.read_datasets_parallel(
+                datasets_to_load,
+                num_cells=SingleCell._get_h5ad_num_cells(f),
+                num_threads=num_threads)
             # 3. Assemble `obsp`
             if keys is None:
                 obsp = {
@@ -2944,27 +2931,24 @@ class SingleCell:
                             f'keys[{key_index}] is {key!r}, which is '
                             f'not a key of varp')
                         raise ValueError(error_message)
-            if num_threads == 1:
-                loaded_datasets = {}
+            # 1. Tabulate which HDF5 datasets need to be loaded
+            datasets_to_load = set()
+            if keys is None:
+                for value in varp_group.values():
+                    datasets_to_load.add(value['data'].name)
+                    datasets_to_load.add(value['indices'].name)
+                    datasets_to_load.add(value['indptr'].name)
             else:
-                # 1. Tabulate which HDF5 datasets need to be loaded
-                datasets_to_load = set()
-                if keys is None:
-                    for value in varp_group.values():
-                        datasets_to_load.add(value['data'].name)
-                        datasets_to_load.add(value['indices'].name)
-                        datasets_to_load.add(value['indptr'].name)
-                else:
-                    for key in keys:
-                        value = varp_group[key]
-                        datasets_to_load.add(value['data'].name)
-                        datasets_to_load.add(value['indices'].name)
-                        datasets_to_load.add(value['indptr'].name)
-                # 2. Load datasets in parallel
-                loaded_datasets = f.read_datasets_parallel(
-                    datasets_to_load,
-                    num_cells=SingleCell._get_h5ad_num_cells(f),
-                    num_threads=num_threads)
+                for key in keys:
+                    value = varp_group[key]
+                    datasets_to_load.add(value['data'].name)
+                    datasets_to_load.add(value['indices'].name)
+                    datasets_to_load.add(value['indptr'].name)
+            # 2. Load datasets in parallel
+            loaded_datasets = f.read_datasets_parallel(
+                datasets_to_load,
+                num_cells=SingleCell._get_h5ad_num_cells(f),
+                num_threads=num_threads)
             # 3. Assemble `varp`
             if keys is None:
                 varp = {

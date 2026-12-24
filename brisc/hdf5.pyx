@@ -270,8 +270,9 @@ def convert_categorical_codes(
 
     Args:
         codes: the codes, bit-viewed as unsigned integers
-        physical: an uninitialized or zeroed array of the same length as
-                  `codes`, which will back the returned Series
+        physical: an array of the same length as `codes`, which will back the
+                  returned Series. If its data type is as wide as `codes`',
+                  must be `codes` itself, which is then converted in-place.
         num_threads: the number of threads to use
 
     Returns:
@@ -297,7 +298,8 @@ def convert_categorical_codes(
         for i in range(start, end):
             is_missing = codes[i] >> sign_shift
             thread_null_count = thread_null_count + is_missing
-            physical[i] = 0 if is_missing else codes[i]
+            if sizeof(unsigned_integer) != sizeof(unsigned_code):
+                physical[i] = 0 if is_missing else codes[i]
         null_counts[thread_index] = thread_null_count
 
     for thread_index in range(num_threads):
@@ -318,10 +320,43 @@ def convert_categorical_codes(
                 validity_byte = validity_byte | (
                     (codes[8 * i + bit_index] >> sign_shift ^ 1) << bit_index)
             validity[i] = validity_byte
+        if sizeof(unsigned_integer) == sizeof(unsigned_code):
+            # Zero out missing codes, now that their signs are in `validity`
+            for i in range(8 * start, min(8 * end, num_codes)):
+                physical[i] &= (physical[i] >> sign_shift) - 1
 
     return pl.from_arrow(_ArrowArray(
         format_code, [validity_array, np.asarray(physical)], num_codes,
         null_count))
+
+
+def make_nullable_series(values, np.ndarray mask):
+    """
+    Convert an array of values to a polars Series, with nulls where `mask` is
+    `True`. Unlike `pl.Series(values).set(pl.Series(mask), None)`, share memory
+    with `values` instead of copying it, unless it is Boolean or strings.
+
+    Args:
+        values: the values, as a NumPy array or (for strings) polars Series
+        mask: a Boolean array of the same length as `values`
+
+    Returns:
+        A polars Series of the values.
+    """
+    format_code = {
+        '|b1': b'b', '|i1': b'c', '|u1': b'C', '<i2': b's', '<u2': b'S',
+        '<i4': b'i', '<u4': b'I', '<i8': b'l', '<u8': b'L', '<f4': b'f',
+        '<f8': b'g'}.get(values.dtype.str) \
+        if isinstance(values, np.ndarray) else None
+    if format_code is None:
+        return pl.Series(values).set(pl.Series(mask), None)
+    if format_code == b'b':
+        values = np.packbits(values, bitorder='little')
+    null_count = np.count_nonzero(mask)
+    validity = None if null_count == 0 else \
+        ~np.packbits(mask, bitorder='little')
+    return pl.from_arrow(_ArrowArray(
+        format_code, [validity, values], len(mask), null_count))
 
 
 ###############################################################################
