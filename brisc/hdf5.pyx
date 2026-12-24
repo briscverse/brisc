@@ -3403,9 +3403,11 @@ cdef class _HDF5Writer(_ParallelFile):
         cdef HDF5WriterGroup group
         if isinstance(item, HDF5WriterGroup):
             group = item
-            # A link info message without dense storage, then one message per
-            # link
-            messages = [(0x02, struct.pack('<2B2Q', 0, 0, ~0ULL, ~0ULL))]
+            # A link info message without dense storage, then an empty group
+            # info message (without which the HDF5 library can't add to the
+            # group), then one message per link
+            messages = [(0x02, struct.pack('<2B2Q', 0, 0, ~0ULL, ~0ULL)),
+                        (0x0A, struct.pack('<2B', 0, 0))]
             for name, child in group.children.items():
                 address = self.write_object(child)
                 name = name.encode()
