@@ -15,7 +15,7 @@ from libcpp.vector cimport vector
 # split across NUMA nodes, so it is eligible for huge pages. Otherwise, we
 # bind the mapping to `MPOL_LOCAL` so Linux AutoNUMA won't migrate pages away
 # from their first-touch nodes, and use huge pages only if each NUMA node's
-# share is at least 8 huge pages (16 MB on x86): below that, the huge page
+# share is at least 4 huge pages (8 MB on x86): below that, the huge page
 # straddling each boundary between NUMA nodes is a large fraction of a node's
 # share and is placed entirely on one node, risking NUMA imbalance.
 #
@@ -50,7 +50,7 @@ cdef extern from * nogil:
 
     // Multi-threaded allocations split across NUMA nodes only use huge pages
     // if each node's share is at least this many huge pages
-    constexpr size_t NUMA_MIN_HUGE_PAGES_PER_NODE = 8;
+    constexpr size_t NUMA_MIN_HUGE_PAGES_PER_NODE = 4;
 
     struct numa_system_info {
         size_t huge_page_size = 2ULL << 20;      // fallback if unreadable
