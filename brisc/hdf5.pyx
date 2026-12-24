@@ -1136,6 +1136,7 @@ cdef struct ChunkedDataset:
     bint shrink_indices
     unsigned long long itemsize
     unsigned long long raw_chunk_size
+    unsigned long long first_row
     unsigned long long[8] shape
     unsigned long long[8] chunk_shape
     unsigned[8] filter_ids
@@ -2926,6 +2927,10 @@ cdef class HDF5Dataset:
         return self.reader.read_attributes(self.address)
 
     @property
+    def chunk_shape(self):
+        return self.metadata['chunk_shape']
+
+    @property
     def dtype(self):
         return self.metadata['dtype']
 
@@ -2964,6 +2969,21 @@ cdef class HDF5Dataset:
         elif not shape:
             data = data.reshape(())
         return data[(0,) * len(shape)] if is_first else data[key]
+
+    def read_rows(self,
+                  const unsigned long long start,
+                  const unsigned long long end,
+                  const unsigned num_threads):
+        """
+        Read rows `start` to `end`. For chunked datasets, `start` must be a
+        multiple of the number of rows per chunk.
+        """
+        # Pretend the dataset only has these rows
+        dataset = HDF5Dataset(
+            self.reader, self.name, self.address, self.metadata | {
+                'shape': (end - start, *self.shape[1:]), 'first_row': start})
+        return read_datasets_parallel(
+            self.reader, [dataset], 0, num_threads)[self.name]
 
 
 cdef class HDF5Group:
@@ -3069,13 +3089,15 @@ cdef dict read_datasets_parallel(
         scalar datasets, these have length 1.
     """
     cdef unsigned i, num_dimensions
-    cdef unsigned long long max_read_size
+    cdef unsigned long long max_read_size, first_row, \
+        first_element, chunk_index, num_kept = 0
     cdef bint shrink_indices
     cdef HDF5Dataset dataset
     cdef np.ndarray array
     cdef vector[ReadTask] read_tasks
     cdef vector[ChunkedDataset] chunked_datasets
     cdef vector[ChunkTask] b_tree_nodes, chunk_tasks
+    cdef ChunkTask chunk_task
     cdef ReadTask task
     cdef ChunkedDataset chunked_dataset
 
@@ -3093,6 +3115,8 @@ cdef dict read_datasets_parallel(
             continue
         shape = metadata['shape'] or (1,)
         count = math.prod(shape)
+        first_row = metadata.get('first_row', 0)
+        first_element = first_row * math.prod(shape[1:])
         dtype = metadata['dtype']
         layout = metadata['layout']
         address = metadata['address']
@@ -3117,8 +3141,9 @@ cdef dict read_datasets_parallel(
             continue
 
         if layout == 'compact':
-            array[...] = np.frombuffer(metadata['data'], dtype, count)\
-                .reshape(shape)
+            array[...] = np.frombuffer(
+                metadata['data'], dtype, count,
+                first_element * dtype.itemsize).reshape(shape)
             continue
         if any(fill_value) and (address == reader.undefined_address or
                                 layout != 'contiguous'):
@@ -3127,7 +3152,8 @@ cdef dict read_datasets_parallel(
             continue
         if layout == 'contiguous':
             task.destination = <char*> np.PyArray_DATA(array)
-            task.file_offset = reader.base_address + address
+            task.file_offset = reader.base_address + address + \
+                first_element * dtype.itemsize
             task.size = count * dtype.itemsize
             task.itemsize = 1
             task.indices_itemsize = dtype.itemsize if shrink_indices else 0
@@ -3151,6 +3177,7 @@ cdef dict read_datasets_parallel(
             chunk_shape[1:num_dimensions] == shape[1:num_dimensions]
         chunked_dataset.shrink_indices = shrink_indices
         chunked_dataset.itemsize = dtype.itemsize
+        chunked_dataset.first_row = first_row
         chunked_dataset.raw_chunk_size = \
             dtype.itemsize * math.prod(chunk_shape)
         for i in range(num_dimensions):
@@ -3169,6 +3196,17 @@ cdef dict read_datasets_parallel(
         read_b_trees(reader.fd, b_tree_nodes, chunked_datasets, chunk_tasks,
                      reader.offset_size, reader.base_address, reader.file_size,
                      reader.max_requests, num_threads)
+    # When reading only some of a dataset's rows, the output array starts at
+    # `first_row`, so drop the chunks before it and make the remaining chunks'
+    # origins relative to it. `read_datasets()` skips those after the last row.
+    for chunk_index in range(chunk_tasks.size()):
+        chunk_task = chunk_tasks[chunk_index]
+        first_row = chunked_datasets[chunk_task.dataset_index].first_row
+        if chunk_task.origin[0] >= first_row:
+            chunk_task.origin[0] -= first_row
+            chunk_tasks[num_kept] = chunk_task
+            num_kept += 1
+    chunk_tasks.resize(num_kept)
     max_read_size = reader.open_direct(num_threads)
     read_datasets(reader.direct_fds, read_tasks, chunked_datasets, chunk_tasks,
                   reader.file_size, max_read_size, num_threads)

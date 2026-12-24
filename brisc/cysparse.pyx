@@ -252,6 +252,57 @@ def csr_sort_indices(const unsigned n_row,
         _csr_sort_indices(n_row, Ap32, Aj, Ax, num_threads)
 
 
+def dense_to_csr1(const bit_width[:, ::1] dense,
+                  const bint is_float,
+                  int[::1] indptr,
+                  unsigned num_threads):
+    # Pass 1 of converting a bit-viewed dense matrix to CSR: write the number
+    # of non-zero elements in each row to `indptr[1:]` and return their total.
+    # `indptr` is always int32 here, since no row has over 2^31 - 1 elements;
+    # `_finalize_indptr()` makes it int64 if the cumulative sum needs it. For
+    # floats, ignore the sign bit, so that -0.0 counts as zero.
+    cdef unsigned i, j, row_nnz, num_rows = dense.shape[0], \
+        num_cols = dense.shape[1]
+    cdef unsigned long long nnz = 0
+    cdef bit_width mask = <bit_width>(~(<bit_width> 0)) >> is_float
+
+    for i in prange(num_rows, nogil=True,
+                    num_threads=min(num_threads, num_rows)):
+        row_nnz = 0
+        for j in range(num_cols):
+            row_nnz = row_nnz + ((dense[i, j] & mask) != 0)
+        indptr[i + 1] = row_nnz
+        nnz += row_nnz
+    return nnz
+
+
+def dense_to_csr2(const bit_width[:, ::1] dense,
+                  const bint is_float,
+                  const indptr_type[::1] indptr,
+                  indices_type[::1] indices,
+                  bit_width[::1] data,
+                  unsigned num_threads):
+    # Pass 2 of converting a bit-viewed dense matrix to CSR: populate `indices`
+    # and `data`
+    cdef unsigned i, j, num_rows = dense.shape[0]
+    cdef indptr_type dest, row_end
+    cdef bit_width x, mask = <bit_width>(~(<bit_width> 0)) >> is_float
+
+    for i in prange(num_rows, nogil=True,
+                    num_threads=min(num_threads, num_rows)):
+        dest = indptr[i]
+        row_end = indptr[i + 1]
+        j = 0
+        # Whether an element is zero is unpredictable, so avoid branching on
+        # it: always write it, then overwrite it if it was zero
+        while dest < row_end:
+            x = dense[i, j]
+            indices[dest] = j
+            data[dest] = x
+            dest = dest + ((x & mask) != 0)
+            j = j + 1
+
+
 cdef long long _get_csr_submatrix1(const indptr_type[::1] Ap,
                                    const indices_type[::1] Aj,
                                    const unsigned ir0,

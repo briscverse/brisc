@@ -14,7 +14,7 @@ from typing import Any
 from .utils import bitview, CASTABLE_DTYPES, get_indices_dtype, \
     import_cython, max_threads, numa_zeros, optional_dependencies, \
     parallel_copy, process_num_threads, sparse_equal, split_by_width, \
-    unsigned_view
+    unsigned_view, X_DTYPES
 import_cython({'cysparse': (
     'check_indices', 'csr_build_column_map', 'csr_column_index1',
     'csr_column_index1_unique', 'csr_column_index2',
@@ -23,9 +23,9 @@ import_cython({'cysparse': (
     'csr_row_index_lengths', 'csr_row_slice', 'csr_row_slice_lengths',
     'csr_sample_values', 'csr_sort_indices', 'csr_split_major1',
     'csr_split_major2', 'csr_split_minor1', 'csr_split_minor2', 'csr_tocsc',
-    'get_csr_submatrix1', 'get_csr_submatrix1_check',
-    'get_csr_submatrix1_sorted', 'get_csr_submatrix2',
-    'get_csr_submatrix2_sorted'),
+    'dense_to_csr1', 'dense_to_csr2', 'get_csr_submatrix1',
+    'get_csr_submatrix1_check', 'get_csr_submatrix1_sorted',
+    'get_csr_submatrix2', 'get_csr_submatrix2_sorted'),
     'cyutils': ('cast', 'parallel_cumsum')})
 
 
@@ -56,6 +56,39 @@ def _split_by_type(Bj: np.ndarray,
     # output `indices` as the former if they have the same data type as the
     # input `indices`, `Aj`, and as the latter if they are int32 instead
     return (Bj, None) if Bj.dtype == Aj.dtype else (None, Bj)
+
+
+def dense_to_csr(dense: np.ndarray,
+                 num_threads: int,
+                 *,
+                 shrink_indices: bool = False) -> \
+        tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Convert a dense matrix to CSR.
+
+    Args:
+        dense: a 2D C-contiguous array with one of the data types in `X_DTYPES`
+        num_threads: the number of threads to use
+        shrink_indices: whether to use `uint16` `indices` if they fit, instead
+                        of the same data type as `indptr`
+
+    Returns:
+        The CSR array's `data`, `indices` and `indptr`.
+    """
+    num_rows, num_cols = dense.shape
+    is_float = dense.dtype.kind == 'f'
+    dense_bits = bitview(dense)
+    indptr = numa_zeros(num_rows + 1, dtype=np.int32, num_threads=num_threads)
+    nnz = dense_to_csr1(dense_bits, is_float, indptr, num_threads)
+    indptr = _finalize_indptr(indptr, num_threads, nnz)
+    indices = numa_zeros(
+        nnz, num_threads=num_threads,
+        dtype=np.uint16 if shrink_indices and num_cols <= 65_536 else
+        indptr.dtype)
+    data = numa_zeros(nnz, dtype=dense.dtype, num_threads=num_threads)
+    dense_to_csr2(dense_bits, is_float, indptr, indices, bitview(data),
+                  num_threads)
+    return data, indices, indptr
 
 
 def get_csr_submatrix(Ap, Aj, Ax, ir0, ir1, ic0, ic1, num_threads,
@@ -303,15 +336,29 @@ class cs_matrix(_SparsePlaceholder):
             major_arr = arr.reshape(1, -1) if arr.ndim == 1 else \
                 (arr if self.format == 'csr' else arr.T)
             M, N = major_arr.shape
-            nz_major, nz_minor = np.nonzero(major_arr)
-            data = major_arr[nz_major, nz_minor]
-            index_dtype = np.int64 if max(M, N, len(data)) > 2_147_483_647 \
-                else np.int32
-            indptr = np.empty(M + 1, dtype=index_dtype)
-            indptr[0] = 0
-            if M > 0:
-                np.cumsum(np.bincount(nz_major, minlength=M), out=indptr[1:])
-            indices = nz_minor.astype(index_dtype, copy=False)
+            if arr.dtype in X_DTYPES and arr.size > 0 and \
+                    max(M, N) <= 2_147_483_647:
+                if major_arr.flags.c_contiguous or \
+                        not major_arr.flags.f_contiguous:
+                    data, indices, indptr = dense_to_csr(
+                        np.ascontiguousarray(major_arr), self._num_threads)
+                else:
+                    # Convert to the format that matches the order `arr` is
+                    # stored in, then from there to this one
+                    other_class = \
+                        csc_array if self.format == 'csr' else csr_array
+                    data, indices, indptr = other_class(arr)._convert_format()
+            else:
+                nz_major, nz_minor = np.nonzero(major_arr)
+                data = major_arr[nz_major, nz_minor]
+                index_dtype = np.int64 \
+                    if max(M, N, len(data)) > 2_147_483_647 else np.int32
+                indptr = np.empty(M + 1, dtype=index_dtype)
+                indptr[0] = 0
+                if M > 0:
+                    np.cumsum(np.bincount(nz_major, minlength=M),
+                              out=indptr[1:])
+                indices = nz_minor.astype(index_dtype, copy=False)
             self._has_sorted_indices = self._has_canonical_format = True
 
         self.data = np.ascontiguousarray(data)

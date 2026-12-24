@@ -1,5 +1,6 @@
 from __future__ import annotations
 import ctypes
+import math
 import numpy as np
 import os
 import polars as pl
@@ -15,7 +16,7 @@ from pathlib import Path
 from textwrap import fill
 from typing import Any, Callable, Literal, Mapping, NoReturn, Sequence
 from .pseudobulk import Pseudobulk
-from .sparse import cs_matrix, csc_array, csr_array
+from .sparse import cs_matrix, csc_array, csr_array, dense_to_csr
 from .threadpoolctl import brisc_blas, threadpool_limits
 from .type_aliases import Color, Indexer, Scalar, UnsDict, UnsItem, \
     SingleCellColumn
@@ -31,7 +32,8 @@ from .utils import array_equal, bincount, cast_to_Enum, check_bounds, \
     to_tuple_checked, unsigned_view, INTEGER_DTYPES, NUMERIC_DTYPES, X_DTYPES
 from .validated_dict import Obsm, Obsp, Uns, Varm, Varp
 import_cython({
-    'cyutils': ('cast', 'check_finite', 'numa_zeros', 'split_by_group'),
+    'cyutils': ('cast', 'check_finite', 'concatenate_dense', 'numa_zeros',
+                'split_by_group'),
     'doublets': ('call_doublets', 'compute_cxds', 'compute_obs', 'compute_S',
                  'get_hvgs', 'get_simulated_doublets_max_nnz',
                  'simulate_doublets'),
@@ -628,9 +630,7 @@ class SingleCell:
                     # `X`
                     if load_X:
                         X = h5ad_file[X_key]
-                        if isinstance(X, HDF5Dataset):
-                            datasets_to_load.add(X.name)
-                        else:
+                        if not isinstance(X, HDF5Dataset):
                             datasets_to_load.add(X['data'].name)
                             datasets_to_load.add(X['indices'].name)
                             datasets_to_load.add(X['indptr'].name)
@@ -712,8 +712,9 @@ class SingleCell:
                                 f'{X_key!r} is stored as a dense matrix; '
                                 f'auto-converting to a sparse csr_array')
                             warnings.warn(warning_message)
-                            X = SingleCell._read_dataset(X, loaded_datasets)
-                            self.X = csr_array(X)
+                            self.X = SingleCell._read_dense_X(
+                                X, shrink_indices=shrink_indices,
+                                num_threads=num_threads)
                         else:
                             matrix_class = X.attrs['encoding-type'] \
                                 if 'encoding-type' in X.attrs else \
@@ -896,9 +897,7 @@ class SingleCell:
                                     f'X_key than {X_key!r}')
                                 raise ValueError(error_message)
                         X = assay_group[X_key]
-                        if isinstance(X, HDF5Dataset):
-                            datasets_to_load.add(X.name)
-                        else:
+                        if not isinstance(X, HDF5Dataset):
                             datasets_to_load.add(X['data'].name)
                             datasets_to_load.add(X['indices'].name)
                             datasets_to_load.add(X['indptr'].name)
@@ -960,8 +959,9 @@ class SingleCell:
                                 f'{X_key!r} is stored as a dense matrix; '
                                 f'auto-converting to a sparse csr_array')
                             warnings.warn(warning_message)
-                            X = SingleCell._read_dataset(X, loaded_datasets)
-                            self.X = csr_array(X.T)
+                            self.X = SingleCell._read_dense_X(
+                                X, shrink_indices=shrink_indices,
+                                num_threads=num_threads)
                         else:
                             data = SingleCell._read_dataset(
                                 X['data'], loaded_datasets)
@@ -1887,6 +1887,67 @@ class SingleCell:
         matrix_class = attrs['encoding-type' if 'encoding-type' in attrs else
                              'h5sparse_format']
         return shape[int(matrix_class.startswith('csr'))] <= 65_536
+
+    @staticmethod
+    def _read_dense_X(dataset: HDF5Dataset,
+                      *,
+                      shrink_indices: bool,
+                      num_threads: int) -> csr_array:
+        """
+        Read a dense count matrix from an HDF5 file as a sparse `csr_array`.
+
+        To save memory, read a block of rows at a time and convert it to sparse
+        before reading the next, so that only 1/16th of the dense matrix is
+        ever in memory.
+
+        Args:
+            dataset: the dataset to read
+            shrink_indices: whether to use `uint16` `indices` if they fit
+            num_threads: the number of threads to use
+
+        Returns:
+            The count matrix.
+        """
+        if dataset.ndim != 2 or dataset.dtype not in X_DTYPES or \
+                dataset.size == 0:
+            return csr_array(dataset[:])
+
+        # Never split a chunk across blocks, to avoid reading it twice
+        num_rows = dataset.shape[0]
+        rows_per_chunk = dataset.chunk_shape[0] if dataset.chunk_shape else 1
+        rows_per_block = \
+            math.ceil(num_rows / 16 / rows_per_chunk) * rows_per_chunk
+        blocks = [
+            dense_to_csr(dataset.read_rows(
+                start, min(start + rows_per_block, num_rows), num_threads),
+                num_threads, shrink_indices=shrink_indices)
+            for start in range(0, num_rows, rows_per_block)]
+
+        # Concatenate the blocks, freeing each once it's been copied
+        nnz = sum(len(data) for data, _, _ in blocks)
+        indptr = numa_zeros(
+            num_rows + 1, num_threads=num_threads,
+            dtype=np.int64 if nnz > 2_147_483_647 else np.int32)
+        indices = numa_zeros(
+            nnz, num_threads=num_threads,
+            dtype=np.uint16 if blocks[0][1].dtype == np.uint16 else
+            indptr.dtype)
+        data = numa_zeros(nnz, dtype=dataset.dtype, num_threads=num_threads)
+        row = offset = 0
+        blocks.reverse()
+        while blocks:
+            block_data, block_indices, block_indptr = blocks.pop()
+            next_row = row + len(block_indptr) - 1
+            next_offset = offset + len(block_data)
+            concatenate_dense(
+                [block_data], data[offset:next_offset], num_threads)
+            concatenate_dense(
+                [block_indices], indices[offset:next_offset], num_threads)
+            concatenate_dense(
+                [block_indptr[1:]], indptr[row + 1:next_row + 1], num_threads,
+                np.array([offset]))
+            row, offset = next_row, next_offset
+        return csr_array((data, indices, indptr), shape=dataset.shape)
 
     @staticmethod
     def _read_dataset(dataset: HDF5Dataset,
