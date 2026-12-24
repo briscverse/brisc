@@ -111,6 +111,25 @@ def test_read_hdf5(libver, tmp_path):
             assert np.array_equal(g.attrs[f'{i}'], np.arange(i))
 
 
+def test_decompression(tmp_path):
+    """Compare with h5py on gzipped integers with a wide range of sizes."""
+    h5py = pytest.importorskip('h5py')
+    path = tmp_path / 'test.h5'
+    rng = np.random.default_rng(0)
+    with h5py.File(path, 'w') as f:
+        for i in range(2000):
+            array = rng.integers(2 ** rng.integers(1, 25),
+                                 size=rng.integers(1, 2000),
+                                 dtype=rng.choice(['int32', 'int64']))
+            if i % 2:
+                array.sort()
+            f.create_dataset(f'{i}', data=array, chunks=array.shape,
+                             compression=int(rng.integers(1, 10)))
+    with h5py.File(path) as f, HDF5File(path) as g:
+        for name in f:
+            assert np.array_equal(g[name][:], f[name][:]), name
+
+
 def test_corrupted_hdf5(tmp_path):
     """Corrupted files should give Python errors rather than crashes."""
     path = tmp_path / 'test.h5'
