@@ -48,6 +48,8 @@ sc = SingleCell(
 
 By default, loading uses all cores available on your machine, as detected by `os.cpu_count()`. You can change this via the `num_threads` parameter. `num_threads` also controls parallelism for every subsequent operation on the dataset. This can be overridden per step (e.g. `sc.pca(num_threads=8)`) or changed for the dataset as a whole (e.g. `sc.num_threads = 8` or `sc = sc.set_num_threads(8)`).
 
+`num_threads` does not apply to the [polars](https://pola.rs) operations brisc uses internally, mostly on `obs` and `var`, which use all available cores by default. To limit these as well, set the `POLARS_MAX_THREADS` environment variable before starting Python (e.g. `export POLARS_MAX_THREADS=8`).
+
 `obs_columns` loads only the named metadata columns; omit it to load all of them. For efficiency, we load just the columns used later in the workflow.
 
 For simplicity, speed, and memory efficiency, only a single count matrix is loaded. Because brisc requires the raw counts, we load `X` from `adata.layers['UMIs']` or `adata.raw.X` if present, and `adata.X` otherwise. You can override this with the `X_key` argument to {class}`~brisc.SingleCell`.
