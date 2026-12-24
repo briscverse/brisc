@@ -8,8 +8,10 @@ from .cyutils cimport THREAD_STRIDE, SigintChecker, barrier, dsyevd, \
     random_normal, sqrt, srand
 from .cyutils import parallel_cumsum
 from .numa cimport numa_vector, uninitialized_vector
-from .types cimport long_long_, signed_integer, unsigned_, unsigned_gene, \
-    unsigned_long_long_, unsigned_short_
+from .types cimport indices_type, indptr_type, long_long_, unsigned_, \
+    unsigned_gene, unsigned_long_long_, unsigned_short_
+
+from brisc.utils import split_by_width
 
 
 cdef struct Status:
@@ -503,14 +505,14 @@ cdef inline int eigh(double[::1, :] matrix,
                   &eigenvalues[0], &work[0], lwork, &integer_work[0], liwork)
 
 
-cdef void count_subset(const signed_integer[::1] indices,
-                       const signed_integer[::1] indptr,
-                       const int[::1] column_map,
-                       const unsigned[::1] rows,
-                       const unsigned row_offset,
-                       long long[::1] subset_indptr,
-                       unsigned num_threads,
-                       SigintChecker checker):
+cdef void _count_subset(const indices_type[::1] indices,
+                        const indptr_type[::1] indptr,
+                        const int[::1] column_map,
+                        const unsigned[::1] rows,
+                        const unsigned row_offset,
+                        long long[::1] subset_indptr,
+                        unsigned num_threads,
+                        SigintChecker checker):
     # Count the non-zero elements in a subset of a CSR matrix: its rows `rows`
     # (which must be sorted, or all rows if `None`) and its columns with
     # `column_map[column] != -1` (or all columns if `None`). Store the counts
@@ -564,16 +566,16 @@ cdef void count_subset(const signed_integer[::1] indices,
                     break
 
 
-cdef void count_subset_csc(const signed_integer[::1] indices,
-                           const signed_integer[::1] indptr,
-                           const int[::1] column_map,
-                           const unsigned[::1] rows,
-                           const unsigned num_unfiltered_rows,
-                           const unsigned row_offset,
-                           long long[::1] subset_indptr,
-                           unsigned num_threads,
-                           SigintChecker checker):
-    # A version of `count_subset()` for a CSC matrix whose row indices are
+cdef void _count_subset_csc(const indices_type[::1] indices,
+                            const indptr_type[::1] indptr,
+                            const int[::1] column_map,
+                            const unsigned[::1] rows,
+                            const unsigned num_unfiltered_rows,
+                            const unsigned row_offset,
+                            long long[::1] subset_indptr,
+                            unsigned num_threads,
+                            SigintChecker checker):
+    # A version of `_count_subset()` for a CSC matrix whose row indices are
     # sorted within each column, adding the counts to `subset_indptr`, which
     # must start at 0. Go through the subset's columns, using binary search to
     # find the part of each column in the range of the matrix's rows that each
@@ -581,7 +583,7 @@ cdef void count_subset_csc(const signed_integer[::1] indices,
     cdef unsigned thread_index, start, end, row, column, \
         num_columns = indptr.shape[0] - 1, \
         num_rows = num_unfiltered_rows if rows is None else rows.shape[0]
-    cdef signed_integer unfiltered_start, unfiltered_end
+    cdef int unfiltered_start, unfiltered_end
     cdef unsigned long long offset, end_offset
     cdef int subset_row
     cdef uninitialized_vector[int] row_map_buffer
@@ -667,18 +669,47 @@ cdef void count_subset_csc(const signed_integer[::1] indices,
                         break
 
 
-cdef void copy_subset(const float[::1] data,
-                      const signed_integer[::1] indices,
-                      const signed_integer[::1] indptr,
-                      const int[::1] column_map,
-                      const unsigned[::1] rows,
-                      const unsigned row_offset,
-                      const long long[::1] subset_indptr,
-                      float[::1] subset_data,
-                      unsigned_gene[::1] subset_indices,
-                      unsigned num_threads,
-                      SigintChecker checker):
-    # Copy the subset counted by `count_subset()` to `subset_data` and
+def count_subset(const indices_type[::1] indices,
+                 const int[::1] column_map,
+                 const unsigned[::1] rows,
+                 const unsigned num_unfiltered_rows,
+                 const unsigned row_offset,
+                 long long[::1] subset_indptr,
+                 unsigned num_threads,
+                 SigintChecker checker,
+                 const bint is_csc,
+                 const int[::1] indptr32,
+                 const long long[::1] indptr64):
+    if is_csc:
+        if sizeof(indices_type) == 8 or indptr32 is None:
+            _count_subset_csc(indices, indptr64, column_map, rows,
+                              num_unfiltered_rows, row_offset, subset_indptr,
+                              num_threads, checker)
+        else:
+            _count_subset_csc(indices, indptr32, column_map, rows,
+                              num_unfiltered_rows, row_offset, subset_indptr,
+                              num_threads, checker)
+    else:
+        if sizeof(indices_type) == 8 or indptr32 is None:
+            _count_subset(indices, indptr64, column_map, rows, row_offset,
+                          subset_indptr, num_threads, checker)
+        else:
+            _count_subset(indices, indptr32, column_map, rows, row_offset,
+                          subset_indptr, num_threads, checker)
+
+
+cdef void _copy_subset(const float[::1] data,
+                       const indices_type[::1] indices,
+                       const indptr_type[::1] indptr,
+                       const int[::1] column_map,
+                       const unsigned[::1] rows,
+                       const unsigned row_offset,
+                       const long long[::1] subset_indptr,
+                       float[::1] subset_data,
+                       unsigned_gene[::1] subset_indices,
+                       unsigned num_threads,
+                       SigintChecker checker):
+    # Copy the subset counted by `_count_subset()` to `subset_data` and
     # `subset_indices`, starting each row at `subset_indptr[row_offset + row]`
     # and mapping each column to `column_map[column]` (if `column_map` is not
     # `None`)
@@ -750,27 +781,27 @@ cdef void copy_subset(const float[::1] data,
                         break
 
 
-cdef void copy_subset_csc(const float[::1] data,
-                          const signed_integer[::1] indices,
-                          const signed_integer[::1] indptr,
-                          const int[::1] column_map,
-                          const unsigned[::1] rows,
-                          const unsigned num_unfiltered_rows,
-                          const unsigned row_offset,
-                          const long long[::1] subset_indptr,
-                          float[::1] subset_data,
-                          unsigned_gene[::1] subset_indices,
-                          unsigned num_threads,
-                          SigintChecker checker):
-    # A version of `copy_subset()` for a CSC matrix whose row indices are
-    # sorted within each column. Like `count_subset_csc()`, go through the
+cdef void _copy_subset_csc(const float[::1] data,
+                           const indices_type[::1] indices,
+                           const indptr_type[::1] indptr,
+                           const int[::1] column_map,
+                           const unsigned[::1] rows,
+                           const unsigned num_unfiltered_rows,
+                           const unsigned row_offset,
+                           const long long[::1] subset_indptr,
+                           float[::1] subset_data,
+                           unsigned_gene[::1] subset_indices,
+                           unsigned num_threads,
+                           SigintChecker checker):
+    # A version of `_copy_subset()` for a CSC matrix whose row indices are
+    # sorted within each column. Like `_count_subset_csc()`, go through the
     # subset's columns in order, so the copy has the same order of non-zero
     # elements within each row as if the matrix were CSR. `positions[row]`
     # holds the position to copy each row's next non-zero element to.
     cdef unsigned thread_index, start, end, row, column, \
         num_columns = indptr.shape[0] - 1, \
         num_rows = num_unfiltered_rows if rows is None else rows.shape[0]
-    cdef signed_integer unfiltered_start, unfiltered_end
+    cdef int unfiltered_start, unfiltered_end
     cdef unsigned long long offset, end_offset, position
     cdef int subset_column, subset_row
     cdef uninitialized_vector[int] row_map_buffer
@@ -876,6 +907,40 @@ cdef void copy_subset_csc(const float[::1] data,
                         break
 
 
+def copy_subset(const float[::1] data,
+                const indices_type[::1] indices,
+                const int[::1] column_map,
+                const unsigned[::1] rows,
+                const unsigned num_unfiltered_rows,
+                const unsigned row_offset,
+                const long long[::1] subset_indptr,
+                float[::1] subset_data,
+                unsigned_gene[::1] subset_indices,
+                unsigned num_threads,
+                SigintChecker checker,
+                const bint is_csc,
+                const int[::1] indptr32,
+                const long long[::1] indptr64):
+    if is_csc:
+        if sizeof(indices_type) == 8 or indptr32 is None:
+            _copy_subset_csc(data, indices, indptr64, column_map, rows,
+                             num_unfiltered_rows, row_offset, subset_indptr,
+                             subset_data, subset_indices, num_threads, checker)
+        else:
+            _copy_subset_csc(data, indices, indptr32, column_map, rows,
+                             num_unfiltered_rows, row_offset, subset_indptr,
+                             subset_data, subset_indices, num_threads, checker)
+    else:
+        if sizeof(indices_type) == 8 or indptr32 is None:
+            _copy_subset(data, indices, indptr64, column_map, rows, row_offset,
+                         subset_indptr, subset_data, subset_indices,
+                         num_threads, checker)
+        else:
+            _copy_subset(data, indices, indptr32, column_map, rows, row_offset,
+                         subset_indptr, subset_data, subset_indices,
+                         num_threads, checker)
+
+
 cdef void copy_subsets(list Xs,
                        list column_maps,
                        list rows_per_dataset,
@@ -896,10 +961,7 @@ cdef void copy_subsets(list Xs,
         index_stride = 4096 / sizeof(unsigned_gene), num_datasets = len(Xs), \
         row_offset = 0
     cdef unsigned long long start, end, offset
-    cdef const float[::1] X_data
-    cdef const int[::1] column_map, X_indices_32, X_indptr_32
     cdef const unsigned[::1] dataset_rows
-    cdef const long long[::1] X_indices_64, X_indptr_64
     cdef SigintChecker checker
 
     if indptr[indptr.shape[0] - 1] == 0:
@@ -921,36 +983,12 @@ cdef void copy_subsets(list Xs,
     with SigintChecker() as checker:
         for dataset_index in range(num_datasets):
             X = Xs[dataset_index]
-            X_data = X.data
-            column_map = column_maps[dataset_index]
             dataset_rows = rows_per_dataset[dataset_index]
             num_unfiltered_rows = X.shape[0]
-            if X.indices.itemsize == 8:
-                X_indices_64 = X.indices
-                X_indptr_64 = X.indptr
-                if X.format == 'csc':
-                    copy_subset_csc(
-                        X_data, X_indices_64, X_indptr_64, column_map,
+            copy_subset(X.data, X.indices, column_maps[dataset_index],
                         dataset_rows, num_unfiltered_rows, row_offset, indptr,
-                        data, indices, num_threads, checker)
-                else:
-                    copy_subset(
-                        X_data, X_indices_64, X_indptr_64, column_map,
-                        dataset_rows, row_offset, indptr, data, indices,
-                        num_threads, checker)
-            else:
-                X_indices_32 = X.indices
-                X_indptr_32 = X.indptr
-                if X.format == 'csc':
-                    copy_subset_csc(
-                        X_data, X_indices_32, X_indptr_32, column_map,
-                        dataset_rows, num_unfiltered_rows, row_offset, indptr,
-                        data, indices, num_threads, checker)
-                else:
-                    copy_subset(
-                        X_data, X_indices_32, X_indptr_32, column_map,
-                        dataset_rows, row_offset, indptr, data, indices,
-                        num_threads, checker)
+                        data, indices, num_threads, checker, X.format == 'csc',
+                        **split_by_width(indptr=X.indptr))
             if checker.interrupted():
                 break
             row_offset += num_unfiltered_rows if dataset_rows is None else \
@@ -1440,8 +1478,6 @@ def pca(list Xs,
     cdef numa_vector[unsigned] indices_buffer
     cdef uninitialized_vector[unsigned] block_offsets_buffer, rows_buffer
     cdef const unsigned[::1] dataset_rows, rows
-    cdef const int[::1] column_map, X_indices_32, X_indptr_32
-    cdef const long long[::1] X_indices_64, X_indptr_64
     cdef long long[::1] indptr
     cdef unsigned[::1] block_offsets, stacked_rows, indices
     cdef float[::1] data
@@ -1459,33 +1495,12 @@ def pca(list Xs,
     with SigintChecker() as checker:
         for dataset_index in range(num_datasets):
             X = Xs[dataset_index]
-            column_map = column_maps[dataset_index]
             dataset_rows = rows_per_dataset[dataset_index]
             num_unfiltered_rows = X.shape[0]
-            if X.indices.itemsize == 8:
-                X_indices_64 = X.indices
-                X_indptr_64 = X.indptr
-                if X.format == 'csc':
-                    count_subset_csc(
-                        X_indices_64, X_indptr_64, column_map, dataset_rows,
-                        num_unfiltered_rows, row_offset, indptr, num_threads,
-                        checker)
-                else:
-                    count_subset(
-                        X_indices_64, X_indptr_64, column_map, dataset_rows,
-                        row_offset, indptr, num_threads, checker)
-            else:
-                X_indices_32 = X.indices
-                X_indptr_32 = X.indptr
-                if X.format == 'csc':
-                    count_subset_csc(
-                        X_indices_32, X_indptr_32, column_map, dataset_rows,
-                        num_unfiltered_rows, row_offset, indptr, num_threads,
-                        checker)
-                else:
-                    count_subset(
-                        X_indices_32, X_indptr_32, column_map, dataset_rows,
-                        row_offset, indptr, num_threads, checker)
+            count_subset(X.indices, column_maps[dataset_index], dataset_rows,
+                         num_unfiltered_rows, row_offset, indptr, num_threads,
+                         checker, X.format == 'csc',
+                         **split_by_width(indptr=X.indptr))
             if checker.interrupted():
                 break
             row_offset += num_unfiltered_rows if dataset_rows is None else \

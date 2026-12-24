@@ -11,7 +11,8 @@ from .cyutils cimport PREFETCH, THREAD_STRIDE, SigintChecker, atomic_add, \
     count_trailing_zeros, fill, mix, noinline_void, randint, sort, srand
 from .numa cimport numa_current_socket, numa_num_sockets, numa_vector, \
     uninitialized_vector
-from .types cimport long_long_, signed_integer, unsigned_, unsigned_long_long_
+from .types cimport indices_type, indptr_type, long_long_, unsigned_, \
+    unsigned_long_long_
 
 
 cdef inline unsigned next_pow2_minus_1(unsigned x) noexcept nogil:
@@ -118,8 +119,8 @@ cdef inline void map_clear(vector[unsigned]& keys,
 
 cdef inline double aggregate_community_edges(
         const float* data,
-        const signed_integer* indices,
-        const signed_integer* indptr,
+        const indices_type* indices,
+        const indptr_type* indptr,
         const unsigned leiden_iteration,
         const unsigned[::1] refined_communities,
         const unsigned[::1] group_members,
@@ -136,7 +137,7 @@ cdef inline double aggregate_community_edges(
     cdef unsigned k, future_i, i, other_community, \
         map_mask = map_keys.size() - 1, \
         map_shift = 32 - count_trailing_zeros(map_keys.size())
-    cdef signed_integer start_index, end_index, j
+    cdef indptr_type start_index, end_index, j
     cdef double self_weight = 0
     cdef bint out_of_memory = False
     for k in range(group_start, group_end):
@@ -309,8 +310,8 @@ cdef tuple finalize_clusters(unsigned[::1] final_communities_row,
 
 
 cdef tuple leiden_serial(const float[::1] data,
-                         const signed_integer[::1] indices,
-                         const signed_integer[::1] indptr,
+                         const indices_type[::1] indices,
+                         const indptr_type[::1] indptr,
                          const unsigned[:, ::1] neighbors,
                          unsigned[:, ::1] final_communities,
                          const float[::1] resolutions,
@@ -342,7 +343,7 @@ cdef tuple leiden_serial(const float[::1] data,
         queue_size_minus_1 = next_pow2_minus_1(indptr.shape[0] - 1)
     cdef unsigned long long state, num_nodes, word_index, bit_index, \
         num_edges, edges_written, num_cells = indptr.shape[0] - 1
-    cdef signed_integer j, start_index, end_index
+    cdef indptr_type j, start_index, end_index
     cdef float resolution
     cdef double weighted_degree, scaled_resolution, community_weight, \
         node_to_community_weight, scaled_resolution_times_weighted_degree, \
@@ -369,11 +370,12 @@ cdef tuple leiden_serial(const float[::1] data,
     cdef numa_vector[float] \
         data_buffer = numa_vector[float](1), \
         data_buffer_alt = numa_vector[float](1)
-    cdef numa_vector[signed_integer] \
-        indices_buffer = numa_vector[signed_integer](1), \
-        indices_buffer_alt = numa_vector[signed_integer](1), \
-        indptr_buffer = numa_vector[signed_integer](1), \
-        indptr_buffer_alt = numa_vector[signed_integer](1)
+    cdef numa_vector[indices_type] \
+        indices_buffer = numa_vector[indices_type](1), \
+        indices_buffer_alt = numa_vector[indices_type](1)
+    cdef numa_vector[indptr_type] \
+        indptr_buffer = numa_vector[indptr_type](1), \
+        indptr_buffer_alt = numa_vector[indptr_type](1)
     cdef vector[unsigned] map_keys, map_slots
     cdef vector[double] map_weights
 
@@ -417,9 +419,11 @@ cdef tuple leiden_serial(const float[::1] data,
     cdef unsigned long long[::1] bitset = \
         <unsigned long long[:(num_cells + 63) / 64]> bitset_buffer.data()
     cdef const float[::1] current_data
-    cdef const signed_integer[::1] current_indices, current_indptr
+    cdef const indices_type[::1] current_indices
+    cdef const indptr_type[::1] current_indptr
     cdef float[::1] next_data
-    cdef signed_integer[::1] next_indices, next_indptr
+    cdef indices_type[::1] next_indices
+    cdef indptr_type[::1] next_indptr
 
     # Get the weighted degree (total edge weight) of each cell in the SNN
     # graph, and `2m`, twice the total edge weight. Since the graph is
@@ -765,9 +769,9 @@ cdef tuple leiden_serial(const float[::1] data,
                     indptr_buffer.resize(num_refined_communities + 1)
                 next_data = <float[:num_edges]> data_buffer.data()
                 next_indices = \
-                    <signed_integer[:num_edges]> indices_buffer.data()
+                    <indices_type[:num_edges]> indices_buffer.data()
                 next_indptr = \
-                    <signed_integer[:num_refined_communities + 1]> \
+                    <indptr_type[:num_refined_communities + 1]> \
                     indptr_buffer.data()
             else:
                 if data_buffer_alt.size() < num_edges:
@@ -777,9 +781,9 @@ cdef tuple leiden_serial(const float[::1] data,
                     indptr_buffer_alt.resize(num_refined_communities + 1)
                 next_data = <float[:num_edges]> data_buffer_alt.data()
                 next_indices = \
-                    <signed_integer[:num_edges]> indices_buffer_alt.data()
+                    <indices_type[:num_edges]> indices_buffer_alt.data()
                 next_indptr = \
-                    <signed_integer[:num_refined_communities + 1]> \
+                    <indptr_type[:num_refined_communities + 1]> \
                     indptr_buffer_alt.data()
 
             with SigintChecker() as checker, nogil:
@@ -894,9 +898,9 @@ cdef inline bint append_move(
 
 cdef inline bint append_edge(
         uninitialized_vector[float]& thread_data,
-        uninitialized_vector[signed_integer]& thread_indices,
+        uninitialized_vector[indices_type]& thread_indices,
         const float weight,
-        const signed_integer index) noexcept nogil:
+        const indices_type index) noexcept nogil:
     cdef unsigned long long next_capacity
     if thread_data.size() == thread_data.capacity():
         next_capacity = thread_data.capacity() * 2 \
@@ -1082,9 +1086,9 @@ cdef inline bint claim_steal_chunk(
 
 
 cdef inline unsigned pick_node_color(
-        const signed_integer* indices,
-        const signed_integer start_index,
-        const signed_integer end_index,
+        const indices_type* indices,
+        const indptr_type start_index,
+        const indptr_type end_index,
         const unsigned long long priority,
         const unsigned long long color_seed,
         const unsigned[::1] colors,
@@ -1092,7 +1096,7 @@ cdef inline unsigned pick_node_color(
         const unsigned long long bitset_start) noexcept nogil:
     # Mark the colors of higher-priority neighbors in the thread's bitset,
     # pick the smallest unused color, and clear the touched bitset words
-    cdef signed_integer j
+    cdef indptr_type j
     cdef unsigned other, color, word_index, max_word = 0
     for j in range(start_index, end_index):
         other = indices[j]
@@ -1113,8 +1117,8 @@ cdef inline unsigned pick_node_color(
 
 
 cdef unsigned team_color_and_block(
-        const signed_integer* indices,
-        const signed_integer* indptr,
+        const indices_type* indices,
+        const indptr_type* indptr,
         const unsigned long long num_nodes,
         const unsigned leiden_iteration,
         const long long seed,
@@ -1152,7 +1156,7 @@ cdef unsigned team_color_and_block(
     # lower-priority neighbors into per-thread lists; once `num_ready <
     # team_size` (or on a single thread), thread 0 finishes the remaining
     # priority DAG with a sequential queue.
-    cdef signed_integer start_index, end_index, j
+    cdef indptr_type start_index, end_index, j
     cdef unsigned i, count, thread_index, word_index, color, other, stride, \
         position, block, num_colors = 0, block_size = 64, \
         local_slot = local_thread_index * THREAD_STRIDE, \
@@ -1363,8 +1367,8 @@ cdef unsigned team_color_and_block(
 
 cdef noinline_void team_run_sweeps(
         const float* data,
-        const signed_integer* indices,
-        const signed_integer* indptr,
+        const indices_type* indices,
+        const indptr_type* indptr,
         const unsigned leiden_iteration,
         unsigned[::1] communities,
         const long long[::1] weighted_degrees_fixed,
@@ -1431,7 +1435,7 @@ cdef noinline_void team_run_sweeps(
     cdef unsigned active_nodes[64]
     cdef unsigned long long num_evaluated, local_evaluations, color_end, \
         block_start, block_end, pair, num_moved, evaluations_since_check = 0
-    cdef signed_integer start_index, end_index, j
+    cdef indptr_type start_index, end_index, j
     cdef long long weighted_degree_fixed
     cdef double node_to_community_weight, \
         scaled_resolution_times_weighted_degree, base_delta, \
@@ -1690,8 +1694,8 @@ cdef noinline_void team_run_sweeps(
 
 cdef noinline_void team_run_refinement(
         const float* data,
-        const signed_integer* indices,
-        const signed_integer* indptr,
+        const indices_type* indices,
+        const indptr_type* indptr,
         const unsigned leiden_iteration,
         const unsigned[::1] communities,
         unsigned[::1] refined_communities,
@@ -1731,7 +1735,7 @@ cdef noinline_void team_run_refinement(
             steal_group_size, \
         thread_group = local_thread_index / steal_group_size
     cdef unsigned long long first, last, k, pair
-    cdef signed_integer start_index, end_index, j
+    cdef indptr_type start_index, end_index, j
     cdef long long weighted_degree_fixed
     cdef double scaled_resolution_times_weighted_degree, \
         best_delta_objective, delta_objective
@@ -1895,21 +1899,21 @@ cdef noinline_void team_run_refinement(
 
 cdef noinline_void team_aggregate_graph(
         const float* data,
-        const signed_integer* indices,
-        const signed_integer* indptr,
+        const indices_type* indices,
+        const indptr_type* indptr,
         const unsigned leiden_iteration,
         const unsigned[::1] refined_communities,
         const unsigned[::1] group_offsets,
         const unsigned[::1] group_members,
         const unsigned long long num_refined_communities,
         numa_vector[float]& next_data,
-        numa_vector[signed_integer]& next_indices,
-        signed_integer[::1] next_indptr,
+        numa_vector[indices_type]& next_indices,
+        indptr_type[::1] next_indptr,
         unsigned[::1] row_threads,
         long long[::1] row_offsets,
         unsigned[::1] row_lengths,
         vector[uninitialized_vector[float]]& thread_data,
-        vector[uninitialized_vector[signed_integer]]& thread_indices,
+        vector[uninitialized_vector[indices_type]]& thread_indices,
         vector[unsigned]& thread_map_keys,
         vector[double]& thread_map_weights,
         vector[unsigned]& thread_map_slots,
@@ -2042,14 +2046,14 @@ cdef noinline_void team_aggregate_graph(
                    row_lengths[community] * sizeof(float))
             memcpy(next_indices.data() + next_indptr[community],
                    thread_indices[source_slot].data() + row_offsets[community],
-                   row_lengths[community] * sizeof(signed_integer))
+                   row_lengths[community] * sizeof(indices_type))
         barrier(barrier_flags, team_size, local_thread_index, epoch)
         batch_start = batch_end
 
 
 cdef tuple leiden_parallel(const float[::1] data,
-                           const signed_integer[::1] indices,
-                           const signed_integer[::1] indptr,
+                           const indices_type[::1] indices,
+                           const indptr_type[::1] indptr,
                            const unsigned[:, ::1] neighbors,
                            unsigned[:, ::1] final_communities,
                            const float[::1] resolutions,
@@ -2080,7 +2084,7 @@ cdef tuple leiden_parallel(const float[::1] data,
     cdef unsigned long long epoch, start, end, num_nodes, first, last, \
         num_edges, num_cells = indptr.shape[0] - 1, \
         total_edges = indptr[num_cells]
-    cdef signed_integer j
+    cdef indptr_type j
     cdef float resolution
     cdef double weighted_degree, scale, scaled_resolution, \
         scaled_resolution_fixed, total_weighted_degree = 0
@@ -2110,8 +2114,8 @@ cdef tuple leiden_parallel(const float[::1] data,
     cdef numa_vector[char] \
         active_buffer = numa_vector[char](num_threads), \
         dirty_buffer = numa_vector[char](num_threads)
-    cdef numa_vector[signed_integer] indptr_pair_buffer = \
-        numa_vector[signed_integer](num_threads)
+    cdef numa_vector[indptr_type] indptr_pair_buffer = \
+        numa_vector[indptr_type](num_threads)
     cdef uninitialized_vector[unsigned_] original_color_offsets, \
         original_block_offsets, original_block_to_color
     cdef double[::1] original_weighted_degrees
@@ -2127,7 +2131,7 @@ cdef tuple leiden_parallel(const float[::1] data,
         community_weights_fixed_all, row_offsets_all
     cdef unsigned long long[:, ::1] thread_counts_all
     cdef char[:, ::1] active_all, dirty_all
-    cdef signed_integer[:, ::1] indptr_pair
+    cdef indptr_type[:, ::1] indptr_pair
     cdef vector[unsigned] init_thread_positions, team_starts, thread_to_team, \
         thread_to_local, chunk_sums_buffer, work_cursors_buffer
     cdef vector[int] statuses_buffer
@@ -2136,7 +2140,7 @@ cdef tuple leiden_parallel(const float[::1] data,
     cdef vector[TeamState] team_states
     cdef TeamState init_state
     cdef vector[numa_vector[float]] replica_data, supergraph_data_buffers
-    cdef vector[numa_vector[signed_integer]] replica_indices, \
+    cdef vector[numa_vector[indices_type]] replica_indices, \
         supergraph_indices_buffers
     cdef vector[uninitialized_vector[unsigned_]] thread_ready, color_offsets, \
         block_offsets, block_to_color
@@ -2144,15 +2148,15 @@ cdef tuple leiden_parallel(const float[::1] data,
     cdef vector[uninitialized_vector[unsigned_long_long_]] moved_pairs
     cdef vector[uninitialized_vector[long_long_]] moved_weights
     cdef vector[uninitialized_vector[float]] thread_data
-    cdef vector[uninitialized_vector[signed_integer]] thread_indices
+    cdef vector[uninitialized_vector[indices_type]] thread_indices
     cdef vector[vector[unsigned_long_long_]] barrier_flags, color_bitsets
     cdef vector[vector[unsigned]] thread_positions, map_keys, map_slots
     cdef vector[vector[double]] map_weights
     cdef vector[const float*] socket_data_pointers
-    cdef vector[const signed_integer*] socket_indices_pointers
+    cdef vector[const indices_type*] socket_indices_pointers
     cdef const float* current_data_pointer
-    cdef const signed_integer* current_indices_pointer
-    cdef const signed_integer* current_indptr_pointer
+    cdef const indices_type* current_indices_pointer
+    cdef const indptr_type* current_indptr_pointer
 
     # Get the weighted degree (total edge weight) of each cell in the SNN
     # graph, and `2m`, twice the total edge weight (summed sequentially so
@@ -2257,7 +2261,7 @@ cdef tuple leiden_parallel(const float[::1] data,
         for socket in range(num_sockets):
             replica_data.push_back(numa_vector[float](num_threads, socket))
             replica_indices.push_back(
-                numa_vector[signed_integer](num_threads, socket))
+                numa_vector[indices_type](num_threads, socket))
             if not replica_data[socket].try_resize(total_edges) or \
                     not replica_indices[socket].try_resize(total_edges):
                 replica_ok = False
@@ -2272,7 +2276,7 @@ cdef tuple leiden_parallel(const float[::1] data,
                            (end - start) * sizeof(float))
                     memcpy(replica_indices[socket].data() + start,
                            &indices[start],
-                           (end - start) * sizeof(signed_integer))
+                           (end - start) * sizeof(indices_type))
             for socket in range(num_sockets):
                 socket_data_pointers[socket] = replica_data[socket].data()
                 socket_indices_pointers[socket] = \
@@ -2355,7 +2359,7 @@ cdef tuple leiden_parallel(const float[::1] data,
     row_offsets_all = community_weights_fixed_all
     active_all = <char[:num_teams, :num_cells]> active_buffer.data()
     dirty_all = <char[:num_teams, :num_cells]> dirty_buffer.data()
-    indptr_pair = <signed_integer[:2 * num_teams, :num_cells + 1]> \
+    indptr_pair = <indptr_type[:2 * num_teams, :num_cells + 1]> \
         indptr_pair_buffer.data()
 
     thread_counts_buffer.assign(num_teams * max_team_size * THREAD_STRIDE, 0)
@@ -2398,7 +2402,7 @@ cdef tuple leiden_parallel(const float[::1] data,
         for k in range(2):
             supergraph_data_buffers.push_back(numa_vector[float](team_size))
             supergraph_indices_buffers.push_back(
-                numa_vector[signed_integer](team_size))
+                numa_vector[indices_type](team_size))
         for thread_index in range(team_starts[team_index],
                                   team_starts[team_index + 1]):
             thread_to_team[thread_index] = team_index
@@ -2801,8 +2805,9 @@ cdef tuple leiden_parallel(const float[::1] data,
 
 
 def leiden(const float[::1] data,
-           const signed_integer[::1] indices,
-           const signed_integer[::1] indptr,
+           const indices_type[::1] indices,
+           const int[::1] indptr32,
+           const long long[::1] indptr64,
            const unsigned[:, ::1] neighbors,
            unsigned[:, ::1] final_communities,
            const float[::1] resolutions,
@@ -2813,11 +2818,24 @@ def leiden(const float[::1] data,
            const bint match_parallel,
            const unsigned num_threads):
     if num_threads == 1 and not match_parallel:
-        return leiden_serial(
-            data, indices, indptr, neighbors, final_communities, resolutions,
-            num_final_communities, min_cluster_size, seed, verbose)
+        if sizeof(indices_type) == 8 or indptr32 is None:
+            return leiden_serial(data, indices, indptr64, neighbors,
+                                 final_communities, resolutions,
+                                 num_final_communities, min_cluster_size, seed,
+                                 verbose)
+        else:
+            return leiden_serial(data, indices, indptr32, neighbors,
+                                 final_communities, resolutions,
+                                 num_final_communities, min_cluster_size, seed,
+                                 verbose)
     else:
-        return leiden_parallel(
-            data, indices, indptr, neighbors, final_communities, resolutions,
-            num_final_communities, min_cluster_size, seed, verbose,
-            num_threads)
+        if sizeof(indices_type) == 8 or indptr32 is None:
+            return leiden_parallel(data, indices, indptr64, neighbors,
+                                   final_communities, resolutions,
+                                   num_final_communities, min_cluster_size,
+                                   seed, verbose, num_threads)
+        else:
+            return leiden_parallel(data, indices, indptr32, neighbors,
+                                   final_communities, resolutions,
+                                   num_final_communities, min_cluster_size,
+                                   seed, verbose, num_threads)

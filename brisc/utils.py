@@ -182,7 +182,7 @@ def bincount(x: np.ndarray[np.dtype[np.integer]],
     number of bins, lacks weights and supports multithreading.
 
     Args:
-        x: a 1D NumPy array of non-negative 32- or 64-bit integers
+        x: a 1D NumPy array of non-negative 16-, 32- or 64-bit integers
         num_bins: the number of bins
         num_threads: the number of threads to use when counting
         counts: an optional preallocated array to store the bin counts in;
@@ -970,6 +970,48 @@ def get_count_at_least_threshold(
     return output
 
 
+def get_indices_dtype(input_indices: Sequence[np.ndarray],
+                      indptr: np.ndarray,
+                      num_minor: int,
+                      input_indptrs: Sequence[np.ndarray] | None = None) -> \
+        type[np.integer]:
+    """
+    Get the data type to use for a sparse array's `indices` when creating it
+    from other sparse arrays' elements. When subsetting, use `uint16` if the
+    input's are, `int64` if the input's are and `indptr` is too, and `int32`
+    otherwise. When concatenating, if every input is shrunk (i.e. its `indices`
+    and `indptr` have different data types), use the smallest data type that's
+    wide enough; otherwise, use the same data type as `indptr`, so that the
+    output can be used with SciPy.
+
+    Args:
+        input_indices: the `indices` of each input sparse array
+        indptr: the output sparse array's `indptr`
+        num_minor: the output sparse array's number of columns, if CSR, or
+                   rows, if CSC
+        input_indptrs: when concatenating, the `indptr` of each input sparse
+                       array
+
+    Returns:
+        The data type.
+    """
+    if input_indptrs is None:
+        all_shrunk = all(indices.dtype == np.uint16
+                         for indices in input_indices)
+        any_expanded = any(indices.dtype == np.int64
+                           for indices in input_indices)
+    else:
+        all_shrunk = all(indices.dtype != input_indptr.dtype for
+                         indices, input_indptr in
+                         zip(input_indices, input_indptrs))
+        any_expanded = not all_shrunk
+    if all_shrunk and num_minor <= 65_536:
+        return np.uint16
+    if any_expanded and indptr.dtype == np.int64:
+        return np.int64
+    return np.int32
+
+
 def getnnz(sparse_matrix: 'csr_array' | 'csc_array',
            axis: Literal[0] | Literal[1] | None,
            num_threads: int | np.integer,
@@ -1393,39 +1435,40 @@ def sparse_major_stack(
         csr_vstack_subset_cols_indptr(list(arrays), list(column_maps), indptr,
                                       num_threads)
         total_nnz = int(indptr[-1])
-        index_dtype = np.int64 \
-            if (num_minor > 2_147_483_647 or total_major > 2_147_483_647 or
-                total_nnz > 2_147_483_647) else np.int32
-        if index_dtype == np.int32:
+        if total_nnz <= 2_147_483_647:
             indptr_32 = numa_zeros(total_major + 1, dtype=np.int32,
                                    num_threads=num_threads)
             cast(indptr, indptr_32, num_threads)
             indptr = indptr_32
         data = numa_zeros(total_nnz, dtype=data_dtype, num_threads=num_threads)
-        indices = numa_zeros(total_nnz, dtype=index_dtype,
-                             num_threads=num_threads)
-        csr_vstack_subset_cols(list(arrays), list(column_maps), data, indices,
-                               indptr, num_threads)
+        indices = numa_zeros(
+            total_nnz, num_threads=num_threads, dtype=get_indices_dtype(
+                [array.indices for array in arrays], indptr, num_minor,
+                [array.indptr for array in arrays]))
+        csr_vstack_subset_cols(arrays=list(arrays),
+                               column_maps=list(column_maps), data=data,
+                               indices=indices, num_threads=num_threads,
+                               **split_by_width(indptr=indptr))
     else:
         # Determine whether the output sparse array can get away with using
-        # int32 instead of int64 `indices` and `indptr`
+        # int32 instead of int64 `indptr`
         nnz = [int(array.indptr[-1]) for array in arrays]
-        total_nnz = sum(nnz)
         num_minor = first_array.shape[is_csr]
-        index_dtype = np.int64 \
-            if (num_minor > 2_147_483_647 or total_major > 2_147_483_647 or
-                total_nnz > 2_147_483_647) else np.int32
+        indptr = numa_zeros(
+            total_major + 1, num_threads=num_threads,
+            dtype=np.int64 if sum(nnz) > 2_147_483_647 else np.int32)
 
         # Concatenate `data`, `indices` and `indptr`
         data = concatenate([array.data for array in arrays],
                            num_threads=num_threads)
-        indices = concatenate([array.indices for array in arrays],
-                              num_threads=num_threads,
-                              output_dtype=index_dtype)
+        indices = [array.indices for array in arrays]
+        indices = concatenate(
+            indices, num_threads=num_threads,
+            output_dtype=get_indices_dtype(
+                indices, indptr, num_minor,
+                [array.indptr for array in arrays]))
         # For `indptr`, skip each array's leading 0 and add the nnz of the
         # arrays before it
-        indptr = numa_zeros(total_major + 1, dtype=index_dtype,
-                            num_threads=num_threads)
         concatenate_dense([array.indptr[1:] for array in arrays], indptr[1:],
                           num_threads,
                           np.cumsum([0] + nnz[:-1], dtype=np.int64))
@@ -1484,10 +1527,7 @@ def sparse_minor_stack(arrays: Sequence['csr_array'] | Sequence['csc_array'],
                             num_threads=num_threads)
         csr_hstack_indptr(list(arrays), list(row_indices), indptr, num_threads)
         total_nnz = int(indptr[-1])
-        index_dtype = np.int64 \
-            if (num_major > 2_147_483_647 or num_minor > 2_147_483_647 or
-                total_nnz > 2_147_483_647) else np.int32
-        if index_dtype == np.int32:
+        if total_nnz <= 2_147_483_647:
             indptr_32 = numa_zeros(num_major + 1, dtype=np.int32,
                                    num_threads=num_threads)
             cast(indptr, indptr_32, num_threads)
@@ -1495,19 +1535,21 @@ def sparse_minor_stack(arrays: Sequence['csr_array'] | Sequence['csc_array'],
     else:
         total_nnz = sum(array.nnz for array in arrays)
         num_major = first_array.shape[not is_csr]
-        index_dtype = np.int64 \
-            if (num_major > 2_147_483_647 or num_minor > 2_147_483_647 or
-                total_nnz > 2_147_483_647) else np.int32
-        indptr = numa_zeros(num_major + 1, dtype=index_dtype,
-                            num_threads=num_threads)
+        indptr = numa_zeros(
+            num_major + 1, num_threads=num_threads,
+            dtype=np.int64 if total_nnz > 2_147_483_647 else np.int32)
 
     data = numa_zeros(total_nnz, dtype=data_dtype, num_threads=num_threads)
-    indices = numa_zeros(total_nnz, dtype=index_dtype, num_threads=num_threads)
+    indices = numa_zeros(
+        total_nnz, num_threads=num_threads, dtype=get_indices_dtype(
+            [array.indices for array in arrays], indptr, num_minor,
+            [array.indptr for array in arrays]))
 
     # Perform the concatenation, filling `data`, `indices`, and `indptr`
-    csr_hstack(list(arrays), offsets.astype(index_dtype, copy=False), data,
-               indices, indptr, num_threads,
-               list(row_indices) if row_indices is not None else None)
+    csr_hstack(
+        arrays=list(arrays), offsets=offsets, data=data, indices=indices,
+        num_threads=num_threads, **split_by_width(indptr=indptr),
+        row_indices=list(row_indices) if row_indices is not None else None)
 
     # Construct the final sparse array
     if is_csr:

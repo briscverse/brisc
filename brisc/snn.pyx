@@ -8,7 +8,7 @@ from libcpp.vector cimport vector
 from .cyutils cimport atomic_or, sort
 from .numa cimport numa_current_socket, numa_num_sockets, numa_vector, \
     uninitialized_vector
-from .types cimport signed_integer, unsigned_, unsigned_index
+from .types cimport indptr_type, unsigned_, unsigned_index
 import numpy as np
 from .cyutils import numa_zeros
 
@@ -492,8 +492,8 @@ cdef unsigned long long build_snn_chunks(
 
 
 cdef void populate_csr(
-        signed_integer[::1] indptr,
-        signed_integer[::1] indices,
+        indptr_type[::1] indptr,
+        indptr_type[::1] indices,
         float[::1] data,
         const unsigned[::1] row_counts,
         const long long[::1] QCed_to_full_map,
@@ -523,12 +523,11 @@ cdef void populate_csr(
     with nogil:
         if not has_QC_column:
             for cell_index in prange(num_cells, num_threads=num_threads):
-                indptr[cell_index + 1] = \
-                    <signed_integer> row_counts[cell_index]
+                indptr[cell_index + 1] = row_counts[cell_index]
         else:
             for cell_index in prange(num_cells, num_threads=num_threads):
                 indptr[QCed_to_full_map[cell_index] + 1] = \
-                    <signed_integer> row_counts[cell_index]
+                    row_counts[cell_index]
 
         for full_cell_index in range(2, total_num_cells + 1):
             indptr[full_cell_index] += indptr[full_cell_index - 1]
@@ -541,15 +540,14 @@ cdef void populate_csr(
                 if has_QC_column else indptr[first_cell]
             if not has_QC_column:
                 for entry_index in range(num_edges):
-                    indices[base_offset + entry_index] = <signed_integer> \
+                    indices[base_offset + entry_index] = \
                         chunk_indices[chunk_index][entry_index]
                     data[base_offset + entry_index] = weight_lut[
                         chunk_num_shared[chunk_index][entry_index]]
             else:
                 for entry_index in range(num_edges):
-                    indices[base_offset + entry_index] = <signed_integer> \
-                        QCed_to_full_map[
-                            chunk_indices[chunk_index][entry_index]]
+                    indices[base_offset + entry_index] = QCed_to_full_map[
+                        chunk_indices[chunk_index][entry_index]]
                     data[base_offset + entry_index] = weight_lut[
                         chunk_num_shared[chunk_index][entry_index]]
             chunk_indices[chunk_index].clear()
@@ -604,7 +602,9 @@ def snn(const unsigned[:, ::1] neighbors,
         reverse_indptr_uint64 = None
     PyErr_CheckSignals()
 
-    # Phase 3: allocate final CSR arrays with exact dtype and populate them
+    # Phase 3: allocate final CSR arrays with exact dtype and populate them.
+    # `indices` always has the same dtype as `indptr`, so that the graph can be
+    # used with SciPy and Scanpy regardless of its size.
     dtype = np.int32 if nnz <= <unsigned long long> INT32_MAX else np.int64
     indptr = numa_zeros(total_num_cells + 1, dtype=dtype,
                         num_threads=num_threads)

@@ -7,8 +7,9 @@ from libc.string cimport memcpy
 from .cyutils cimport SigintChecker, atomic_add, atomic_and, \
     get_thread_offset, lower_bound
 from .numa cimport numa_vector, uninitialized_vector
-from .types cimport bit_width, signed_integer, signed_integer2, unsigned_, \
-    unsigned_index, unsigned_index2, unsigned_long_long_, unsigned_numeric
+from .types cimport bit_width, indices_type, indices_type2, indptr_type, \
+    indptr_type2, unsigned_, unsigned_index, unsigned_index2, \
+    unsigned_long_long_, unsigned_numeric
 np.import_array()
 
 
@@ -131,12 +132,12 @@ def check_indices(const unsigned_index[::1] x,
     return out_of_bounds
 
 
-def csr_has_canonical_format(const unsigned n_row,
-                             const signed_integer[::1] Ap,
-                             const signed_integer[::1] Aj,
-                             unsigned num_threads):
+cdef bint _csr_has_canonical_format(const unsigned n_row,
+                                    const indptr_type[::1] Ap,
+                                    const indices_type[::1] Aj,
+                                    unsigned num_threads) noexcept:
     cdef unsigned i
-    cdef signed_integer jj
+    cdef indptr_type jj
     cdef bint has_canonical_format = True
 
     num_threads = min(num_threads, n_row)
@@ -162,12 +163,23 @@ def csr_has_canonical_format(const unsigned n_row,
     return has_canonical_format
 
 
-def csr_has_sorted_indices(const unsigned n_row,
-                           const signed_integer[::1] Ap,
-                           const signed_integer[::1] Aj,
-                           unsigned num_threads):
+def csr_has_canonical_format(const unsigned n_row,
+                             const indices_type[::1] Aj,
+                             unsigned num_threads,
+                             const int[::1] Ap32,
+                             const long long[::1] Ap64):
+    if sizeof(indices_type) == 8 or Ap32 is None:
+        return _csr_has_canonical_format(n_row, Ap64, Aj, num_threads)
+    else:
+        return _csr_has_canonical_format(n_row, Ap32, Aj, num_threads)
+
+
+cdef bint _csr_has_sorted_indices(const unsigned n_row,
+                                  const indptr_type[::1] Ap,
+                                  const indices_type[::1] Aj,
+                                  unsigned num_threads) noexcept:
     cdef unsigned i
-    cdef signed_integer jj
+    cdef indptr_type jj
     cdef bint has_sorted_indices = True
 
     num_threads = min(num_threads, n_row)
@@ -189,13 +201,24 @@ def csr_has_sorted_indices(const unsigned n_row,
     return has_sorted_indices
 
 
-def csr_sort_indices(const unsigned n_row,
-                     const signed_integer[::1] Ap,
-                     signed_integer[::1] Aj,
-                     bit_width[::1] Ax,
-                     unsigned num_threads):
+def csr_has_sorted_indices(const unsigned n_row,
+                           const indices_type[::1] Aj,
+                           unsigned num_threads,
+                           const int[::1] Ap32,
+                           const long long[::1] Ap64):
+    if sizeof(indices_type) == 8 or Ap32 is None:
+        return _csr_has_sorted_indices(n_row, Ap64, Aj, num_threads)
+    else:
+        return _csr_has_sorted_indices(n_row, Ap32, Aj, num_threads)
+
+
+cdef void _csr_sort_indices(const unsigned n_row,
+                            const indptr_type[::1] Ap,
+                            indices_type[::1] Aj,
+                            bit_width[::1] Ax,
+                            unsigned num_threads) noexcept:
     cdef unsigned i, thread_index
-    cdef signed_integer row_start, row_end
+    cdef indptr_type row_start, row_end
     cdef unsigned start_row, end_row
 
     num_threads = min(num_threads, n_row)
@@ -217,19 +240,32 @@ def csr_sort_indices(const unsigned n_row,
                                      &Ax[0] + row_start, &Ax[0] + row_end)
 
 
-def get_csr_submatrix1(const signed_integer[::1] Ap,
-                       const signed_integer[::1] Aj,
-                       const signed_integer ir0,
-                       const signed_integer ir1,
-                       const signed_integer ic0,
-                       const signed_integer ic1,
-                       signed_integer2[::1] Bp,
-                       unsigned num_threads):
+def csr_sort_indices(const unsigned n_row,
+                     indices_type[::1] Aj,
+                     bit_width[::1] Ax,
+                     unsigned num_threads,
+                     const int[::1] Ap32,
+                     const long long[::1] Ap64):
+    if sizeof(indices_type) == 8 or Ap32 is None:
+        _csr_sort_indices(n_row, Ap64, Aj, Ax, num_threads)
+    else:
+        _csr_sort_indices(n_row, Ap32, Aj, Ax, num_threads)
+
+
+cdef long long _get_csr_submatrix1(const indptr_type[::1] Ap,
+                                   const indices_type[::1] Aj,
+                                   const unsigned ir0,
+                                   const unsigned ir1,
+                                   const int ic0,
+                                   const int ic1,
+                                   int[::1] Bp,
+                                   unsigned num_threads) except *:
     cdef SigintChecker checker
     cdef unsigned i, thread_index, start_row, end_row, new_n_row = ir1 - ir0
-    cdef signed_integer jj, row_start, row_end
-    cdef signed_integer2 new_nnz
-    cdef const signed_integer[::1] Ap_subset = Ap[ir0:ir1 + 1]
+    cdef indptr_type jj, row_start, row_end
+    cdef int new_nnz
+    cdef long long thread_sum, total_nnz = 0
+    cdef const indptr_type[::1] Ap_subset = Ap[ir0:ir1 + 1]
 
     Bp[0] = 0
     num_threads = min(num_threads, new_n_row)
@@ -242,6 +278,7 @@ def get_csr_submatrix1(const signed_integer[::1] Ap,
                 if Aj[jj] >= ic0 and Aj[jj] < ic1:
                     new_nnz += 1
             Bp[i + 1] = new_nnz
+            total_nnz += new_nnz
 
             # Check for KeyboardInterrupts
             if i % 8192 == 8191:
@@ -252,6 +289,7 @@ def get_csr_submatrix1(const signed_integer[::1] Ap,
             thread_index = threadid()
             start_row, end_row = \
                 get_thread_offset(Ap_subset, thread_index, num_threads)
+            thread_sum = 0
             for i in range(start_row, end_row):
                 new_nnz = 0
                 row_start = Ap[ir0 + i]
@@ -260,31 +298,53 @@ def get_csr_submatrix1(const signed_integer[::1] Ap,
                     if Aj[jj] >= ic0 and Aj[jj] < ic1:
                         new_nnz = new_nnz + 1
                 Bp[i + 1] = new_nnz
+                thread_sum = thread_sum + new_nnz
 
                 # Check for KeyboardInterrupts
                 if i % 8192 == 8191 and checker.interrupted():
                     break
+            atomic_add(total_nnz, thread_sum)
+    return total_nnz
 
 
-def get_csr_submatrix1_check(const signed_integer[::1] Ap,
-                             const signed_integer[::1] Aj,
-                             const signed_integer ir0,
-                             const signed_integer ir1,
-                             const signed_integer ic0,
-                             const signed_integer ic1,
-                             signed_integer2[::1] Bp,
-                             unsigned num_threads):
+def get_csr_submatrix1(const indices_type[::1] Aj,
+                       const unsigned ir0,
+                       const unsigned ir1,
+                       const int ic0,
+                       const int ic1,
+                       int[::1] Bp,
+                       unsigned num_threads,
+                       const int[::1] Ap32,
+                       const long long[::1] Ap64):
+    if sizeof(indices_type) == 8 or Ap32 is None:
+        return _get_csr_submatrix1(Ap64, Aj, ir0, ir1, ic0, ic1, Bp,
+                                   num_threads)
+    else:
+        return _get_csr_submatrix1(Ap32, Aj, ir0, ir1, ic0, ic1, Bp,
+                                   num_threads)
+
+
+cdef (long long, bint, bint) _get_csr_submatrix1_check(
+        const indptr_type[::1] Ap,
+        const indices_type[::1] Aj,
+        const unsigned ir0,
+        const unsigned ir1,
+        const int ic0,
+        const int ic1,
+        int[::1] Bp,
+        unsigned num_threads) except *:
     cdef SigintChecker checker
     cdef unsigned i, thread_index, start_row, end_row, new_n_row = ir1 - ir0
-    cdef signed_integer jj, row_start, row_end
-    cdef signed_integer2 new_nnz
-    cdef const signed_integer[::1] Ap_subset = Ap[ir0:ir1 + 1]
+    cdef indptr_type jj, row_start, row_end
+    cdef int new_nnz
+    cdef long long thread_sum, total_nnz = 0
+    cdef const indptr_type[::1] Ap_subset = Ap[ir0:ir1 + 1]
     cdef bint local_canonical, local_sorted, has_canonical_format = True, \
         has_sorted_indices = True
 
     Bp[0] = 0
     if new_n_row == 0:
-        return True, True
+        return 0, True, True
 
     num_threads = min(num_threads, new_n_row)
     with SigintChecker() as checker, nogil, \
@@ -292,6 +352,7 @@ def get_csr_submatrix1_check(const signed_integer[::1] Ap,
         thread_index = threadid()
         start_row, end_row = \
             get_thread_offset(Ap_subset, thread_index, num_threads)
+        thread_sum = 0
         local_canonical = True
         local_sorted = True
         for i in range(start_row, end_row):
@@ -314,27 +375,47 @@ def get_csr_submatrix1_check(const signed_integer[::1] Ap,
                         if Aj[jj] >= ic0 and Aj[jj] < ic1:
                             new_nnz = new_nnz + 1
             Bp[i + 1] = new_nnz
+            thread_sum = thread_sum + new_nnz
 
             if i % 8192 == 8191 and checker.interrupted():
                 break
+        atomic_add(total_nnz, thread_sum)
         if not local_canonical:
             atomic_and(has_canonical_format, False)
         if not local_sorted:
             atomic_and(has_sorted_indices, False)
-    return has_canonical_format, has_sorted_indices
+    return total_nnz, has_canonical_format, has_sorted_indices
 
 
-def get_csr_submatrix1_sorted(const signed_integer[::1] Ap,
-                              const signed_integer[::1] Aj,
-                              const signed_integer ir0,
-                              const signed_integer ir1,
-                              const signed_integer ic0,
-                              const signed_integer ic1,
-                              signed_integer2[::1] Bp,
-                              unsigned num_threads):
+def get_csr_submatrix1_check(const indices_type[::1] Aj,
+                             const unsigned ir0,
+                             const unsigned ir1,
+                             const int ic0,
+                             const int ic1,
+                             int[::1] Bp,
+                             unsigned num_threads,
+                             const int[::1] Ap32,
+                             const long long[::1] Ap64):
+    if sizeof(indices_type) == 8 or Ap32 is None:
+        return _get_csr_submatrix1_check(Ap64, Aj, ir0, ir1, ic0, ic1, Bp,
+                                         num_threads)
+    else:
+        return _get_csr_submatrix1_check(Ap32, Aj, ir0, ir1, ic0, ic1, Bp,
+                                         num_threads)
+
+
+cdef long long _get_csr_submatrix1_sorted(const indptr_type[::1] Ap,
+                                          const indices_type[::1] Aj,
+                                          const unsigned ir0,
+                                          const unsigned ir1,
+                                          const int ic0,
+                                          const int ic1,
+                                          int[::1] Bp,
+                                          unsigned num_threads) noexcept:
     cdef unsigned i, thread_index, start_row, end_row, new_n_row = ir1 - ir0
-    cdef signed_integer row_start, row_end, start_idx, end_idx
-    cdef const signed_integer[::1] Ap_subset = Ap[ir0:ir1 + 1]
+    cdef indptr_type row_start, row_end, start_idx, end_idx
+    cdef long long thread_sum, total_nnz = 0
+    cdef const indptr_type[::1] Ap_subset = Ap[ir0:ir1 + 1]
 
     Bp[0] = 0
     num_threads = min(num_threads, new_n_row)
@@ -348,6 +429,7 @@ def get_csr_submatrix1_sorted(const signed_integer[::1] Ap,
                 end_idx = lower_bound(
                     &Aj[0] + start_idx, &Aj[0] + row_end, ic1) - &Aj[0]
                 Bp[i + 1] = end_idx - start_idx
+                total_nnz += end_idx - start_idx
             else:
                 Bp[i + 1] = 0
     else:
@@ -355,6 +437,7 @@ def get_csr_submatrix1_sorted(const signed_integer[::1] Ap,
             thread_index = threadid()
             start_row, end_row = \
                 get_thread_offset(Ap_subset, thread_index, num_threads)
+            thread_sum = 0
             for i in range(start_row, end_row):
                 row_start = Ap[ir0 + i]
                 row_end = Ap[ir0 + i + 1]
@@ -364,26 +447,46 @@ def get_csr_submatrix1_sorted(const signed_integer[::1] Ap,
                     end_idx = lower_bound(
                         &Aj[0] + start_idx, &Aj[0] + row_end, ic1) - &Aj[0]
                     Bp[i + 1] = end_idx - start_idx
+                    thread_sum = thread_sum + end_idx - start_idx
                 else:
                     Bp[i + 1] = 0
+            atomic_add(total_nnz, thread_sum)
+    return total_nnz
 
 
-def get_csr_submatrix2(const signed_integer[::1] Ap,
-                       const signed_integer[::1] Aj,
-                       const bit_width[::1] Ax,
-                       const signed_integer ir0,
-                       const signed_integer ir1,
-                       const signed_integer ic0,
-                       const signed_integer ic1,
-                       signed_integer2[::1] Bp,
-                       signed_integer2[::1] Bj,
-                       bit_width[::1] Bx,
-                       unsigned num_threads):
+def get_csr_submatrix1_sorted(const indices_type[::1] Aj,
+                              const unsigned ir0,
+                              const unsigned ir1,
+                              const int ic0,
+                              const int ic1,
+                              int[::1] Bp,
+                              unsigned num_threads,
+                              const int[::1] Ap32,
+                              const long long[::1] Ap64):
+    if sizeof(indices_type) == 8 or Ap32 is None:
+        return _get_csr_submatrix1_sorted(Ap64, Aj, ir0, ir1, ic0, ic1, Bp,
+                                          num_threads)
+    else:
+        return _get_csr_submatrix1_sorted(Ap32, Aj, ir0, ir1, ic0, ic1, Bp,
+                                          num_threads)
+
+
+cdef void _get_csr_submatrix2(const indptr_type[::1] Ap,
+                              const indices_type[::1] Aj,
+                              const bit_width[::1] Ax,
+                              const unsigned ir0,
+                              const unsigned ir1,
+                              const int ic0,
+                              const int ic1,
+                              indptr_type2[::1] Bp,
+                              indices_type2[::1] Bj,
+                              bit_width[::1] Bx,
+                              unsigned num_threads) except *:
     cdef SigintChecker checker
     cdef unsigned i, thread_index, start_row, end_row, new_n_row = ir1 - ir0
-    cdef signed_integer jj
-    cdef signed_integer2 kk
-    cdef const signed_integer[::1] Ap_subset = Ap[ir0:ir1 + 1]
+    cdef indptr_type jj
+    cdef indptr_type2 kk
+    cdef const indptr_type[::1] Ap_subset = Ap[ir0:ir1 + 1]
 
     num_threads = min(num_threads, new_n_row)
     if num_threads <= 1:
@@ -417,21 +520,49 @@ def get_csr_submatrix2(const signed_integer[::1] Ap,
                     break
 
 
-def get_csr_submatrix2_sorted(const signed_integer[::1] Ap,
-                              const signed_integer[::1] Aj,
-                              const bit_width[::1] Ax,
-                              const signed_integer ir0,
-                              const signed_integer ir1,
-                              const signed_integer ic0,
-                              const signed_integer ic1,
-                              signed_integer2[::1] Bp,
-                              signed_integer2[::1] Bj,
-                              bit_width[::1] Bx,
-                              unsigned num_threads):
+def get_csr_submatrix2(const indices_type[::1] Aj,
+                       const bit_width[::1] Ax,
+                       const unsigned ir0,
+                       const unsigned ir1,
+                       const int ic0,
+                       const int ic1,
+                       indices_type[::1] Bj,
+                       int[::1] Bj32,
+                       bit_width[::1] Bx,
+                       unsigned num_threads,
+                       const int[::1] Ap32,
+                       const long long[::1] Ap64,
+                       int[::1] Bp32,
+                       long long[::1] Bp64):
+    if sizeof(indices_type) == 8 and Bj32 is not None:
+        _get_csr_submatrix2(Ap64, Aj, Ax, ir0, ir1, ic0, ic1, Bp32, Bj32, Bx,
+                            num_threads)
+    elif sizeof(indices_type) == 8 or Bp32 is None:
+        _get_csr_submatrix2(Ap64, Aj, Ax, ir0, ir1, ic0, ic1, Bp64, Bj, Bx,
+                            num_threads)
+    elif Ap64 is not None:
+        _get_csr_submatrix2(Ap64, Aj, Ax, ir0, ir1, ic0, ic1, Bp32, Bj, Bx,
+                            num_threads)
+    else:
+        _get_csr_submatrix2(Ap32, Aj, Ax, ir0, ir1, ic0, ic1, Bp32, Bj, Bx,
+                            num_threads)
+
+
+cdef void _get_csr_submatrix2_sorted(const indptr_type[::1] Ap,
+                                     const indices_type[::1] Aj,
+                                     const bit_width[::1] Ax,
+                                     const unsigned ir0,
+                                     const unsigned ir1,
+                                     const int ic0,
+                                     const int ic1,
+                                     indptr_type2[::1] Bp,
+                                     indices_type2[::1] Bj,
+                                     bit_width[::1] Bx,
+                                     unsigned num_threads) noexcept:
     cdef unsigned i, thread_index, start_row, end_row, new_n_row = ir1 - ir0
-    cdef signed_integer jj, start_idx, end_idx, row_start, row_end
-    cdef signed_integer2 kk
-    cdef const signed_integer[::1] Ap_subset = Ap[ir0:ir1 + 1]
+    cdef indptr_type jj, start_idx, end_idx, row_start, row_end
+    cdef indptr_type2 kk
+    cdef const indptr_type[::1] Ap_subset = Ap[ir0:ir1 + 1]
 
     num_threads = min(num_threads, new_n_row)
     if num_threads <= 1:
@@ -468,29 +599,56 @@ def get_csr_submatrix2_sorted(const signed_integer[::1] Ap,
                         kk = kk + 1
 
 
-cdef inline void copy_indices(const signed_integer[::1] Aj,
-                              const signed_integer row_start,
-                              const signed_integer row_len,
-                              signed_integer2[::1] Bj,
-                              const signed_integer2 dest_row_start) \
+def get_csr_submatrix2_sorted(const indices_type[::1] Aj,
+                              const bit_width[::1] Ax,
+                              const unsigned ir0,
+                              const unsigned ir1,
+                              const int ic0,
+                              const int ic1,
+                              indices_type[::1] Bj,
+                              int[::1] Bj32,
+                              bit_width[::1] Bx,
+                              unsigned num_threads,
+                              const int[::1] Ap32,
+                              const long long[::1] Ap64,
+                              int[::1] Bp32,
+                              long long[::1] Bp64):
+    if sizeof(indices_type) == 8 and Bj32 is not None:
+        _get_csr_submatrix2_sorted(Ap64, Aj, Ax, ir0, ir1, ic0, ic1, Bp32,
+                                   Bj32, Bx, num_threads)
+    elif sizeof(indices_type) == 8 or Bp32 is None:
+        _get_csr_submatrix2_sorted(Ap64, Aj, Ax, ir0, ir1, ic0, ic1, Bp64, Bj,
+                                   Bx, num_threads)
+    elif Ap64 is not None:
+        _get_csr_submatrix2_sorted(Ap64, Aj, Ax, ir0, ir1, ic0, ic1, Bp32, Bj,
+                                   Bx, num_threads)
+    else:
+        _get_csr_submatrix2_sorted(Ap32, Aj, Ax, ir0, ir1, ic0, ic1, Bp32, Bj,
+                                   Bx, num_threads)
+
+
+cdef inline void copy_indices(const indices_type[::1] Aj,
+                              const unsigned long long row_start,
+                              const unsigned long long row_len,
+                              indices_type2[::1] Bj,
+                              const unsigned long long dest_row_start) \
         noexcept nogil:
-    cdef signed_integer jj
-    if signed_integer is signed_integer2:
+    cdef unsigned long long jj
+    if indices_type is indices_type2:
         memcpy(&Bj[dest_row_start], &Aj[row_start],
-               row_len * sizeof(signed_integer))
+               row_len * sizeof(indices_type))
     else:
         for jj in range(row_len):
             Bj[dest_row_start + jj] = Aj[row_start + jj]
 
 
 def csr_row_index_lengths(const unsigned_index[::1] rows,
-                          const signed_integer[::1] Ap,
+                          const indptr_type[::1] Ap,
                           int[::1] Bp,
                           unsigned num_threads):
     # Write per-row nnz for major-axis fancy indexing into `Bp[1:]` and return
     # `total_nnz`
-    cdef unsigned i, num_row_indices = rows.shape[0]
-    cdef signed_integer row
+    cdef unsigned i, row, num_row_indices = rows.shape[0]
     cdef int row_len
     cdef long long total_nnz = 0
 
@@ -507,7 +665,7 @@ def csr_row_index_lengths(const unsigned_index[::1] rows,
 def csr_row_slice_lengths(const long long start_index,
                           const long long step,
                           const unsigned num_iterations,
-                          const signed_integer[::1] Ap,
+                          const indptr_type[::1] Ap,
                           int[::1] Bp,
                           unsigned num_threads):
     # Write per-row nnz for major-axis strided slicing into `Bp[1:]` and
@@ -526,21 +684,21 @@ def csr_row_slice_lengths(const long long start_index,
     return total_nnz
 
 
-def csr_row_index(const unsigned_index[::1] rows,
-                  const signed_integer[::1] Ap,
-                  const signed_integer[::1] Aj,
-                  const unsigned char[::1] Ax,
-                  const signed_integer2[::1] Bp,
-                  signed_integer2[::1] Bj,
-                  unsigned char[::1] Bx,
-                  const unsigned long long itemsize,
-                  unsigned num_threads,
-                  const bint check_canonical=False):
+cdef (bint, bint) _csr_row_index(const unsigned_index[::1] rows,
+                                 const indptr_type[::1] Ap,
+                                 const indices_type[::1] Aj,
+                                 const unsigned char[::1] Ax,
+                                 const indptr_type2[::1] Bp,
+                                 indices_type2[::1] Bj,
+                                 unsigned char[::1] Bx,
+                                 const unsigned long long itemsize,
+                                 unsigned num_threads,
+                                 const bint check_canonical) except *:
     cdef SigintChecker checker
-    cdef unsigned thread_index, start_row, end_row, i, \
+    cdef unsigned thread_index, start_row, end_row, i, row, \
         num_row_indices = rows.shape[0]
-    cdef signed_integer row, row_start, row_end, row_len, jj
-    cdef signed_integer2 dest_row_start
+    cdef indptr_type row_start, row_end, row_len, jj
+    cdef indptr_type2 dest_row_start
     cdef bint local_canonical, local_sorted, has_canonical_format = True, \
         has_sorted_indices = True
 
@@ -597,22 +755,45 @@ def csr_row_index(const unsigned_index[::1] rows,
     return has_canonical_format, has_sorted_indices
 
 
-def csr_row_slice(const long long start,
-                  const long long step,
-                  const unsigned num_iterations,
-                  const signed_integer[::1] Ap,
-                  const signed_integer[::1] Aj,
+def csr_row_index(const unsigned_index[::1] rows,
+                  const indices_type[::1] Aj,
                   const unsigned char[::1] Ax,
-                  const signed_integer2[::1] Bp,
-                  signed_integer2[::1] Bj,
+                  const indptr_type[::1] Bp,
+                  indices_type[::1] Bj,
+                  int[::1] Bj32,
                   unsigned char[::1] Bx,
                   const unsigned long long itemsize,
                   unsigned num_threads,
-                  const bint check_canonical=False):
+                  const bint check_canonical,
+                  const int[::1] Ap32,
+                  const long long[::1] Ap64):
+    if sizeof(indices_type) == 8 and sizeof(indptr_type) == 4:
+        return _csr_row_index(rows, Ap64, Aj, Ax, Bp, Bj32, Bx, itemsize,
+                              num_threads, check_canonical)
+    elif sizeof(indices_type) == 8 or Ap32 is None:
+        return _csr_row_index(rows, Ap64, Aj, Ax, Bp, Bj, Bx, itemsize,
+                              num_threads, check_canonical)
+    else:
+        return _csr_row_index(rows, Ap32, Aj, Ax, Bp, Bj, Bx, itemsize,
+                              num_threads, check_canonical)
+
+
+cdef (bint, bint) _csr_row_slice(const long long start,
+                                 const long long step,
+                                 const unsigned num_iterations,
+                                 const indptr_type[::1] Ap,
+                                 const indices_type[::1] Aj,
+                                 const unsigned char[::1] Ax,
+                                 const indptr_type2[::1] Bp,
+                                 indices_type2[::1] Bj,
+                                 unsigned char[::1] Bx,
+                                 const unsigned long long itemsize,
+                                 unsigned num_threads,
+                                 const bint check_canonical) except *:
     cdef SigintChecker checker
     cdef unsigned thread_index, start_row, end_row, i, row
-    cdef signed_integer row_start, row_end, row_len, jj
-    cdef signed_integer2 dest_row_start
+    cdef indptr_type row_start, row_end, row_len, jj
+    cdef indptr_type2 dest_row_start
     cdef bint local_canonical, local_sorted, has_canonical_format = True, \
         has_sorted_indices = True
 
@@ -669,6 +850,35 @@ def csr_row_slice(const long long start,
     return has_canonical_format, has_sorted_indices
 
 
+def csr_row_slice(const long long start,
+                  const long long step,
+                  const unsigned num_iterations,
+                  const indices_type[::1] Aj,
+                  const unsigned char[::1] Ax,
+                  indices_type[::1] Bj,
+                  int[::1] Bj32,
+                  unsigned char[::1] Bx,
+                  const unsigned long long itemsize,
+                  unsigned num_threads,
+                  const bint check_canonical,
+                  const int[::1] Ap32,
+                  const long long[::1] Ap64,
+                  const int[::1] Bp32,
+                  const long long[::1] Bp64):
+    if sizeof(indices_type) == 8 and Bj32 is not None:
+        return _csr_row_slice(start, step, num_iterations, Ap64, Aj, Ax, Bp32,
+                              Bj32, Bx, itemsize, num_threads, check_canonical)
+    elif sizeof(indices_type) == 8 or Bp32 is None:
+        return _csr_row_slice(start, step, num_iterations, Ap64, Aj, Ax, Bp64,
+                              Bj, Bx, itemsize, num_threads, check_canonical)
+    elif Ap64 is not None:
+        return _csr_row_slice(start, step, num_iterations, Ap64, Aj, Ax, Bp32,
+                              Bj, Bx, itemsize, num_threads, check_canonical)
+    else:
+        return _csr_row_slice(start, step, num_iterations, Ap32, Aj, Ax, Bp32,
+                              Bj, Bx, itemsize, num_threads, check_canonical)
+
+
 def csr_build_column_map(const unsigned_index[::1] column_indices,
                          int[::1] column_map):
     # Build `column_map[old_column] = new_column` (or -1 if absent), while
@@ -695,18 +905,19 @@ def csr_build_column_map(const unsigned_index[::1] column_indices,
     return has_duplicates, is_sorted, is_strictly_increasing
 
 
-def csr_column_index1_unique(const int[::1] column_map,
-                             const signed_integer[::1] Ap,
-                             const signed_integer[::1] Aj,
-                             int[::1] Bp,
-                             unsigned num_threads,
-                             const unsigned[::1] row_indices=None):
+cdef long long _csr_column_index1_unique(
+        const int[::1] column_map,
+        const indptr_type[::1] Ap,
+        const indices_type[::1] Aj,
+        int[::1] Bp,
+        unsigned num_threads,
+        const unsigned[::1] row_indices) noexcept:
     # Fast pass 1 for duplicate-free minor-axis / 2D outer fancy indexing using
     # an L2-resident `int32` `column_map`; writes per-row nnz into `Bp[1:]` and
     # returns `total_nnz`
     cdef unsigned thread_index, start_row, end_row, i, row, \
         num_rows = Bp.shape[0] - 1
-    cdef signed_integer jj
+    cdef indptr_type jj
     cdef int row_nnz
     cdef long long thread_sum, total_nnz = 0
 
@@ -745,21 +956,36 @@ def csr_column_index1_unique(const int[::1] column_map,
     return total_nnz
 
 
-def csr_column_index2_unique(const int[::1] column_map,
-                             const signed_integer[::1] Ap,
-                             const signed_integer[::1] Aj,
-                             const bit_width[::1] Ax,
-                             const signed_integer2[::1] Bp,
-                             signed_integer2[::1] Bj,
-                             bit_width[::1] Bx,
+def csr_column_index1_unique(const int[::1] column_map,
+                             const indices_type[::1] Aj,
+                             int[::1] Bp,
                              unsigned num_threads,
-                             const unsigned[::1] row_indices=None):
+                             const unsigned[::1] row_indices,
+                             const int[::1] Ap32,
+                             const long long[::1] Ap64):
+    if sizeof(indices_type) == 8 or Ap32 is None:
+        return _csr_column_index1_unique(column_map, Ap64, Aj, Bp, num_threads,
+                                         row_indices)
+    else:
+        return _csr_column_index1_unique(column_map, Ap32, Aj, Bp, num_threads,
+                                         row_indices)
+
+
+cdef void _csr_column_index2_unique(const int[::1] column_map,
+                                    const indptr_type[::1] Ap,
+                                    const indices_type[::1] Aj,
+                                    const bit_width[::1] Ax,
+                                    const indptr_type2[::1] Bp,
+                                    indices_type2[::1] Bj,
+                                    bit_width[::1] Bx,
+                                    unsigned num_threads,
+                                    const unsigned[::1] row_indices) except *:
     # Fast pass 2 for duplicate-free minor-axis / 2D outer fancy indexing
     cdef SigintChecker checker
     cdef unsigned thread_index, start_row, end_row, i, row, \
         num_rows = Bp.shape[0] - 1
-    cdef signed_integer jj
-    cdef signed_integer2 n
+    cdef indptr_type jj
+    cdef indptr_type2 n
     cdef int new_column
 
     if Bp[num_rows] == 0:
@@ -797,18 +1023,41 @@ def csr_column_index2_unique(const int[::1] column_map,
                     break
 
 
-def csr_column_index1(const unsigned n_col,
-                      const signed_integer[::1] Ap,
-                      const signed_integer[::1] Aj,
-                      long long[::1] col_offsets,
-                      long long[::1] Bp,
-                      unsigned num_threads,
-                      const unsigned[::1] row_indices,
-                      const unsigned[::1] col_idxs32,
-                      const unsigned long long[::1] col_idxs64):
+def csr_column_index2_unique(const int[::1] column_map,
+                             const indices_type[::1] Aj,
+                             const bit_width[::1] Ax,
+                             const indptr_type[::1] Bp,
+                             indices_type[::1] Bj,
+                             int[::1] Bj32,
+                             bit_width[::1] Bx,
+                             unsigned num_threads,
+                             const unsigned[::1] row_indices,
+                             const int[::1] Ap32,
+                             const long long[::1] Ap64):
+    if sizeof(indices_type) == 8 and sizeof(indptr_type) == 4:
+        _csr_column_index2_unique(column_map, Ap64, Aj, Ax, Bp, Bj32, Bx,
+                                  num_threads, row_indices)
+    elif sizeof(indices_type) == 8 or Ap32 is None:
+        _csr_column_index2_unique(column_map, Ap64, Aj, Ax, Bp, Bj, Bx,
+                                  num_threads, row_indices)
+    else:
+        _csr_column_index2_unique(column_map, Ap32, Aj, Ax, Bp, Bj, Bx,
+                                  num_threads, row_indices)
+
+
+cdef void _csr_column_index1(
+        const unsigned n_col,
+        const indptr_type[::1] Ap,
+        const indices_type[::1] Aj,
+        long long[::1] col_offsets,
+        long long[::1] Bp,
+        unsigned num_threads,
+        const unsigned[::1] row_indices,
+        const unsigned[::1] col_idxs32,
+        const unsigned long long[::1] col_idxs64) noexcept:
     cdef unsigned i, j, thread_index, start_row, end_row, row, \
         num_rows = Bp.shape[0] - 1
-    cdef signed_integer jj
+    cdef indptr_type jj
     cdef long long new_nnz
 
     # bincount(col_idxs)
@@ -851,22 +1100,41 @@ def csr_column_index1(const unsigned n_col,
         col_offsets[j] += col_offsets[j - 1]
 
 
-def csr_column_index2(const long long[::1] col_order,
-                      const long long[::1] col_offsets,
-                      const signed_integer[::1] Ap,
-                      const signed_integer[::1] Aj,
-                      const bit_width[::1] Ax,
-                      const signed_integer2[::1] Bp,
-                      signed_integer2[::1] Bj,
-                      bit_width[::1] Bx,
+def csr_column_index1(const unsigned n_col,
+                      const indices_type[::1] Aj,
+                      long long[::1] col_offsets,
+                      long long[::1] Bp,
                       unsigned num_threads,
-                      const unsigned[::1] row_indices=None):
+                      const unsigned[::1] row_indices,
+                      const unsigned[::1] col_idxs32,
+                      const unsigned long long[::1] col_idxs64,
+                      const int[::1] Ap32,
+                      const long long[::1] Ap64):
+    if sizeof(indices_type) == 8 or Ap32 is None:
+        _csr_column_index1(n_col, Ap64, Aj, col_offsets, Bp, num_threads,
+                           row_indices, col_idxs32, col_idxs64)
+    else:
+        _csr_column_index1(n_col, Ap32, Aj, col_offsets, Bp, num_threads,
+                           row_indices, col_idxs32, col_idxs64)
+
+
+cdef void _csr_column_index2(const long long[::1] col_order,
+                             const long long[::1] col_offsets,
+                             const indptr_type[::1] Ap,
+                             const indices_type[::1] Aj,
+                             const bit_width[::1] Ax,
+                             const indptr_type2[::1] Bp,
+                             indices_type2[::1] Bj,
+                             bit_width[::1] Bx,
+                             unsigned num_threads,
+                             const unsigned[::1] row_indices) except *:
     cdef SigintChecker checker
     cdef unsigned thread_index, start_row, end_row, i, row, \
         num_rows = Bp.shape[0] - 1
-    cdef signed_integer jj, j
+    cdef indptr_type jj
+    cdef indices_type j
     cdef long long offset, prev_offset, k
-    cdef signed_integer2 n
+    cdef indptr_type2 n
     cdef bit_width v
 
     if Bp[num_rows] == 0:
@@ -916,23 +1184,49 @@ def csr_column_index2(const long long[::1] col_order,
                     break
 
 
-def csr_sample_values(const signed_integer[::1] Ap,
-                      const signed_integer[::1] Aj,
-                      const unsigned_numeric[::1] Ax,
-                      const signed_integer n_samples,
-                      const unsigned_index[::1] Bi,
-                      const unsigned_index2[::1] Bj,
-                      unsigned_numeric[::1] Bx,
+def csr_column_index2(const long long[::1] col_order,
+                      const long long[::1] col_offsets,
+                      const indices_type[::1] Aj,
+                      const bit_width[::1] Ax,
+                      const indptr_type[::1] Bp,
+                      indices_type[::1] Bj,
+                      int[::1] Bj32,
+                      bit_width[::1] Bx,
                       unsigned num_threads,
-                      const bint is_canonical,
-                      const bint is_sorted):
+                      const unsigned[::1] row_indices,
+                      const int[::1] Ap32,
+                      const long long[::1] Ap64):
+    if sizeof(indices_type) == 8 and sizeof(indptr_type) == 4:
+        _csr_column_index2(col_order, col_offsets, Ap64, Aj, Ax, Bp, Bj32, Bx,
+                           num_threads, row_indices)
+    elif sizeof(indices_type) == 8 or Ap32 is None:
+        _csr_column_index2(col_order, col_offsets, Ap64, Aj, Ax, Bp, Bj, Bx,
+                           num_threads, row_indices)
+    else:
+        _csr_column_index2(col_order, col_offsets, Ap32, Aj, Ax, Bp, Bj, Bx,
+                           num_threads, row_indices)
+
+
+cdef void _csr_sample_values(const indptr_type[::1] Ap,
+                             const indices_type[::1] Aj,
+                             const unsigned_numeric[::1] Ax,
+                             const unsigned long long n_samples,
+                             const unsigned_index[::1] Bi,
+                             const unsigned_index2[::1] Bj,
+                             unsigned_numeric[::1] Bx,
+                             unsigned num_threads,
+                             const bint is_canonical,
+                             const bint is_sorted) except *:
     # Look up the values at `(Bi[n], Bj[n])`, summing any duplicates. Use
     # binary search if `is_canonical` or `is_sorted`; otherwise, scan each row.
     cdef SigintChecker checker
-    cdef signed_integer n, i, j, row_start, row_end, offset, jj
+    cdef unsigned long long n
+    cdef unsigned i
+    cdef indices_type j
+    cdef indptr_type row_start, row_end, offset, jj
     cdef unsigned_numeric x
 
-    num_threads = min(num_threads, <unsigned> n_samples)
+    num_threads = min(num_threads, n_samples)
     if is_canonical:
         if num_threads <= 1:
             for n in range(n_samples):
@@ -1042,9 +1336,28 @@ def csr_sample_values(const signed_integer[::1] Ap,
                         break
 
 
+def csr_sample_values(const indices_type[::1] Aj,
+                      const unsigned_numeric[::1] Ax,
+                      const unsigned long long n_samples,
+                      const unsigned_index[::1] Bi,
+                      const unsigned_index2[::1] Bj,
+                      unsigned_numeric[::1] Bx,
+                      unsigned num_threads,
+                      const bint is_canonical,
+                      const bint is_sorted,
+                      const int[::1] Ap32,
+                      const long long[::1] Ap64):
+    if sizeof(indices_type) == 8 or Ap32 is None:
+        _csr_sample_values(Ap64, Aj, Ax, n_samples, Bi, Bj, Bx, num_threads,
+                           is_canonical, is_sorted)
+    else:
+        _csr_sample_values(Ap32, Aj, Ax, n_samples, Bi, Bj, Bx, num_threads,
+                           is_canonical, is_sorted)
+
+
 def csr_split_major1(const unsigned[::1] group_ids,
                      const unsigned num_groups,
-                     const signed_integer[::1] Ap,
+                     const indptr_type[::1] Ap,
                      unsigned[:, ::1] thread_row_offsets,
                      unsigned long long[:, ::1] thread_nnz_offsets,
                      const unsigned num_threads):
@@ -1082,34 +1395,34 @@ def csr_split_major1(const unsigned[::1] group_ids,
                     thread_nnz_offsets[thread_index, group]
 
 
-def csr_split_major2(const unsigned[::1] group_ids,
-                     const unsigned num_groups,
-                     const signed_integer[::1] Ap,
-                     const signed_integer[::1] Aj,
-                     const unsigned char[::1] Ax,
-                     const unsigned long long itemsize,
-                     unsigned[:, ::1] thread_row_offsets,
-                     unsigned long long[:, ::1] thread_nnz_offsets,
-                     list row_indices_list,
-                     list Bp_list,
-                     list Bj_list,
-                     list Bx_list,
-                     unsigned char[::1] group_canonical,
-                     unsigned char[::1] group_sorted,
-                     const unsigned num_threads):
+cdef void _csr_split_major2(const unsigned[::1] group_ids,
+                            const unsigned num_groups,
+                            const indptr_type[::1] Ap,
+                            const indices_type[::1] Aj,
+                            const unsigned char[::1] Ax,
+                            const unsigned long long itemsize,
+                            unsigned[:, ::1] thread_row_offsets,
+                            unsigned long long[:, ::1] thread_nnz_offsets,
+                            list row_indices_list,
+                            list Bp_list,
+                            list Bj_list,
+                            list Bx_list,
+                            unsigned char[::1] group_canonical,
+                            unsigned char[::1] group_sorted,
+                            const unsigned num_threads) except *:
     # Pass 2 of major-axis multi-way split: copy rows into preallocated
     # per-group outputs in one sequential pass over `A`
     cdef SigintChecker checker
     cdef unsigned group, thread_index, start_row, end_row, row, dest_row, \
         num_major = group_ids.shape[0], stride = max(num_groups, 16u)
-    cdef signed_integer row_start, row_end, row_len, jj
+    cdef indptr_type row_start, row_end, row_len, jj
     cdef unsigned long long dest_nnz
     cdef bint has_nnz = Ap[num_major] > 0, \
         check_canonical = group_canonical is not None
     cdef uninitialized_vector[unsigned*] row_index_pointers
-    cdef uninitialized_vector[int*] Bp32_pointers, Bj32_pointers
-    cdef uninitialized_vector[long long*] Bp64_pointers, Bj64_pointers
-    cdef uninitialized_vector[char*] Bx_pointers
+    cdef uninitialized_vector[int*] Bp32_pointers
+    cdef uninitialized_vector[long long*] Bp64_pointers
+    cdef uninitialized_vector[char*] Bj_pointers, Bx_pointers
     cdef uninitialized_vector[unsigned char] thread_canonical_buffer, \
         thread_sorted_buffer
     cdef unsigned char[:, ::1] thread_canonical, thread_sorted
@@ -1118,8 +1431,7 @@ def csr_split_major2(const unsigned[::1] group_ids,
     row_index_pointers.resize(num_groups)
     Bp32_pointers.resize(num_groups)
     Bp64_pointers.resize(num_groups)
-    Bj32_pointers.resize(num_groups)
-    Bj64_pointers.resize(num_groups)
+    Bj_pointers.resize(num_groups)
     Bx_pointers.resize(num_groups)
     for group in range(num_groups):
         row_index_pointers[group] = \
@@ -1127,15 +1439,11 @@ def csr_split_major2(const unsigned[::1] group_ids,
         if Bp_list[group].itemsize == 8:
             Bp64_pointers[group] = \
                 <long long*> np.PyArray_DATA(Bp_list[group])
-            Bj64_pointers[group] = \
-                <long long*> np.PyArray_DATA(Bj_list[group])
             Bp32_pointers[group] = NULL
-            Bj32_pointers[group] = NULL
         else:
             Bp32_pointers[group] = <int*> np.PyArray_DATA(Bp_list[group])
-            Bj32_pointers[group] = <int*> np.PyArray_DATA(Bj_list[group])
             Bp64_pointers[group] = NULL
-            Bj64_pointers[group] = NULL
+        Bj_pointers[group] = <char*> np.PyArray_DATA(Bj_list[group])
         Bx_pointers[group] = <char*> np.PyArray_DATA(Bx_list[group])
 
     if check_canonical:
@@ -1173,7 +1481,7 @@ def csr_split_major2(const unsigned[::1] group_ids,
                     dest_nnz = thread_nnz_offsets[thread_index, group]
                     thread_nnz_offsets[thread_index, group] = \
                         dest_nnz + row_len
-                    if sizeof(signed_integer) == 8 and \
+                    if sizeof(indptr_type) == 8 and \
                             Bp64_pointers[group] != NULL:
                         Bp64_pointers[group][dest_row + 1] = dest_nnz + row_len
                     else:
@@ -1186,17 +1494,16 @@ def csr_split_major2(const unsigned[::1] group_ids,
                                     thread_canonical[thread_index, group] = 0
                                     if Aj[jj - 1] > Aj[jj]:
                                         thread_sorted[thread_index, group] = 0
-                        if sizeof(signed_integer) == 8 and \
-                                Bj64_pointers[group] != NULL:
-                            memcpy(Bj64_pointers[group] + dest_nnz,
-                                   &Aj[row_start], row_len * 8)
-                        elif sizeof(signed_integer) == 4:
-                            memcpy(Bj32_pointers[group] + dest_nnz,
-                                   &Aj[row_start], row_len * 4)
-                        else:
-                            Bj32 = Bj32_pointers[group] + dest_nnz
+                        if sizeof(indices_type) == 8 and \
+                                Bp64_pointers[group] == NULL:
+                            Bj32 = <int*> Bj_pointers[group] + dest_nnz
                             for jj in range(row_len):
                                 Bj32[jj] = Aj[row_start + jj]
+                        else:
+                            memcpy(Bj_pointers[group] +
+                                   dest_nnz * sizeof(indices_type),
+                                   &Aj[row_start],
+                                   row_len * sizeof(indices_type))
                         memcpy(Bx_pointers[group] + dest_nnz * itemsize,
                                &Ax[row_start * itemsize], row_len * itemsize)
                 if row % 8192 == 8191 and checker.interrupted():
@@ -1214,23 +1521,22 @@ def csr_split_major2(const unsigned[::1] group_ids,
                     dest_nnz = thread_nnz_offsets[thread_index, group]
                     thread_nnz_offsets[thread_index, group] = \
                         dest_nnz + row_len
-                    if sizeof(signed_integer) == 8 and \
+                    if sizeof(indptr_type) == 8 and \
                             Bp64_pointers[group] != NULL:
                         Bp64_pointers[group][dest_row + 1] = dest_nnz + row_len
                     else:
                         Bp32_pointers[group][dest_row + 1] = dest_nnz + row_len
                     if row_len > 0:
-                        if sizeof(signed_integer) == 8 and \
-                                Bj64_pointers[group] != NULL:
-                            memcpy(Bj64_pointers[group] + dest_nnz,
-                                   &Aj[row_start], row_len * 8)
-                        elif sizeof(signed_integer) == 4:
-                            memcpy(Bj32_pointers[group] + dest_nnz,
-                                   &Aj[row_start], row_len * 4)
-                        else:
-                            Bj32 = Bj32_pointers[group] + dest_nnz
+                        if sizeof(indices_type) == 8 and \
+                                Bp64_pointers[group] == NULL:
+                            Bj32 = <int*> Bj_pointers[group] + dest_nnz
                             for jj in range(row_len):
                                 Bj32[jj] = Aj[row_start + jj]
+                        else:
+                            memcpy(Bj_pointers[group] +
+                                   dest_nnz * sizeof(indices_type),
+                                   &Aj[row_start],
+                                   row_len * sizeof(indices_type))
                         memcpy(Bx_pointers[group] + dest_nnz * itemsize,
                                &Ax[row_start * itemsize], row_len * itemsize)
                 if row % 8192 == 8191 and checker.interrupted():
@@ -1245,19 +1551,47 @@ def csr_split_major2(const unsigned[::1] group_ids,
                     group_sorted[group] = 0
 
 
-def csr_split_minor1(const unsigned[::1] column_group,
-                     const signed_integer[::1] Ap,
-                     const signed_integer[::1] Aj,
+def csr_split_major2(const unsigned[::1] group_ids,
+                     const unsigned num_groups,
+                     const indices_type[::1] Aj,
+                     const unsigned char[::1] Ax,
+                     const unsigned long long itemsize,
+                     unsigned[:, ::1] thread_row_offsets,
+                     unsigned long long[:, ::1] thread_nnz_offsets,
+                     list row_indices_list,
                      list Bp_list,
-                     unsigned long long[::1] group_nnz,
-                     unsigned num_threads):
+                     list Bj_list,
+                     list Bx_list,
+                     unsigned char[::1] group_canonical,
+                     unsigned char[::1] group_sorted,
+                     const unsigned num_threads,
+                     const int[::1] Ap32,
+                     const long long[::1] Ap64):
+    if sizeof(indices_type) == 8 or Ap32 is None:
+        _csr_split_major2(group_ids, num_groups, Ap64, Aj, Ax, itemsize,
+                          thread_row_offsets, thread_nnz_offsets,
+                          row_indices_list, Bp_list, Bj_list, Bx_list,
+                          group_canonical, group_sorted, num_threads)
+    else:
+        _csr_split_major2(group_ids, num_groups, Ap32, Aj, Ax, itemsize,
+                          thread_row_offsets, thread_nnz_offsets,
+                          row_indices_list, Bp_list, Bj_list, Bx_list,
+                          group_canonical, group_sorted, num_threads)
+
+
+cdef void _csr_split_minor1(const unsigned[::1] column_group,
+                            const indptr_type[::1] Ap,
+                            const indices_type[::1] Aj,
+                            list Bp_list,
+                            unsigned long long[::1] group_nnz,
+                            unsigned num_threads) except *:
     # Pass 1 of minor-axis multi-way split: count per-row per-group nnz into
     # preallocated `int32` `Bp_list[group][1:]` and accumulate totals in
     # `group_nnz`
     cdef unsigned group, thread_index, start_row, end_row, row, num_touched, \
         k, num_groups = group_nnz.shape[0], num_major = Ap.shape[0] - 1, \
         stride = max(num_groups, 16u)
-    cdef signed_integer jj
+    cdef indptr_type jj
     cdef int count
     cdef unsigned long long nnz_count
     cdef numa_vector[unsigned long long] thread_nnz_buffer
@@ -1325,26 +1659,43 @@ def csr_split_minor1(const unsigned[::1] column_group,
         group_nnz[group] = nnz_count
 
 
-def csr_split_minor2(const unsigned[::1] column_group,
-                     const unsigned[::1] column_local_index,
-                     const signed_integer[::1] Ap,
-                     const signed_integer[::1] Aj,
-                     const bit_width[::1] Ax,
+def csr_split_minor1(const unsigned[::1] column_group,
+                     const indices_type[::1] Aj,
                      list Bp_list,
-                     list Bj_list,
-                     list Bx_list,
-                     unsigned num_threads):
+                     unsigned long long[::1] group_nnz,
+                     unsigned num_threads,
+                     const int[::1] Ap32,
+                     const long long[::1] Ap64):
+    if sizeof(indices_type) == 8 or Ap32 is None:
+        _csr_split_minor1(column_group, Ap64, Aj, Bp_list, group_nnz,
+                          num_threads)
+    else:
+        _csr_split_minor1(column_group, Ap32, Aj, Bp_list, group_nnz,
+                          num_threads)
+
+
+cdef void _csr_split_minor2(const unsigned[::1] column_group,
+                            const unsigned[::1] column_local_index,
+                            const indptr_type[::1] Ap,
+                            const indices_type[::1] Aj,
+                            const bit_width[::1] Ax,
+                            list Bp_list,
+                            list Bj_list,
+                            list Bx_list,
+                            unsigned num_threads) except *:
     # Pass 2 of minor-axis multi-way split: scatter entries into preallocated
     # per-group outputs in one parallel pass over `A`
     cdef SigintChecker checker
     cdef unsigned group, thread_index, start_row, end_row, row, num_touched, \
         k, num_groups = len(Bp_list), num_major = Ap.shape[0] - 1, \
         stride = max(num_groups, 8u)
-    cdef signed_integer jj, column
+    cdef indptr_type jj
+    cdef indices_type column
     cdef long long dest
     cdef uninitialized_vector[int*] Bp32_pointers, Bj32_pointers
-    cdef uninitialized_vector[long long*] Bp64_pointers, Bj64_pointers
-    cdef uninitialized_vector[char*] Bx_pointers
+    cdef uninitialized_vector[long long*] Bp64_pointers
+    cdef uninitialized_vector[indices_type*] Bj_pointers
+    cdef uninitialized_vector[bit_width*] Bx_pointers
     cdef uninitialized_vector[long long] thread_positions_buffer
     cdef uninitialized_vector[unsigned] thread_touched_buffer
     cdef long long[:, ::1] thread_positions
@@ -1352,23 +1703,21 @@ def csr_split_minor2(const unsigned[::1] column_group,
 
     Bp32_pointers.resize(num_groups)
     Bp64_pointers.resize(num_groups)
+    Bj_pointers.resize(num_groups)
     Bj32_pointers.resize(num_groups)
-    Bj64_pointers.resize(num_groups)
     Bx_pointers.resize(num_groups)
     for group in range(num_groups):
         if Bp_list[group].itemsize == 8:
             Bp64_pointers[group] = \
                 <long long*> np.PyArray_DATA(Bp_list[group])
-            Bj64_pointers[group] = \
-                <long long*> np.PyArray_DATA(Bj_list[group])
             Bp32_pointers[group] = NULL
-            Bj32_pointers[group] = NULL
         else:
             Bp32_pointers[group] = <int*> np.PyArray_DATA(Bp_list[group])
-            Bj32_pointers[group] = <int*> np.PyArray_DATA(Bj_list[group])
             Bp64_pointers[group] = NULL
-            Bj64_pointers[group] = NULL
-        Bx_pointers[group] = <char*> np.PyArray_DATA(Bx_list[group])
+        # Only used if `indices` are int32 but the input `indices` are int64
+        Bj32_pointers[group] = <int*> np.PyArray_DATA(Bj_list[group])
+        Bj_pointers[group] = <indices_type*> np.PyArray_DATA(Bj_list[group])
+        Bx_pointers[group] = <bit_width*> np.PyArray_DATA(Bx_list[group])
 
     num_threads = min(num_threads, num_major)
     thread_positions_buffer.resize(<unsigned long long> num_threads * stride)
@@ -1389,7 +1738,7 @@ def csr_split_minor2(const unsigned[::1] column_group,
                 for group in range(num_groups):
                     thread_positions[thread_index, group] = \
                         Bp64_pointers[group][row] \
-                        if sizeof(signed_integer) == 8 and \
+                        if sizeof(indptr_type) == 8 and \
                         Bp64_pointers[group] != NULL else \
                         Bp32_pointers[group][row]
                 for jj in range(Ap[row], Ap[row + 1]):
@@ -1397,14 +1746,14 @@ def csr_split_minor2(const unsigned[::1] column_group,
                     group = column_group[column]
                     if group < num_groups:
                         dest = thread_positions[thread_index, group]
-                        if sizeof(signed_integer) == 8 and \
-                                Bj64_pointers[group] != NULL:
-                            Bj64_pointers[group][dest] = \
-                                column_local_index[column]
-                        else:
+                        if sizeof(indices_type) == 8 and \
+                                Bp64_pointers[group] == NULL:
                             Bj32_pointers[group][dest] = \
                                 column_local_index[column]
-                        (<bit_width*> Bx_pointers[group])[dest] = Ax[jj]
+                        else:
+                            Bj_pointers[group][dest] = \
+                                column_local_index[column]
+                        Bx_pointers[group][dest] = Ax[jj]
                         thread_positions[thread_index, group] = dest + 1
                 if row % 8192 == 8191 and checker.interrupted():
                     break
@@ -1418,19 +1767,19 @@ def csr_split_minor2(const unsigned[::1] column_group,
                         dest = thread_positions[thread_index, group]
                         if dest < 0:
                             dest = Bp64_pointers[group][row] \
-                                if sizeof(signed_integer) == 8 and \
+                                if sizeof(indptr_type) == 8 and \
                                 Bp64_pointers[group] != NULL else \
                                 Bp32_pointers[group][row]
                             thread_touched[thread_index, num_touched] = group
                             num_touched = num_touched + 1
-                        if sizeof(signed_integer) == 8 and \
-                                Bj64_pointers[group] != NULL:
-                            Bj64_pointers[group][dest] = \
-                                column_local_index[column]
-                        else:
+                        if sizeof(indices_type) == 8 and \
+                                Bp64_pointers[group] == NULL:
                             Bj32_pointers[group][dest] = \
                                 column_local_index[column]
-                        (<bit_width*> Bx_pointers[group])[dest] = Ax[jj]
+                        else:
+                            Bj_pointers[group][dest] = \
+                                column_local_index[column]
+                        Bx_pointers[group][dest] = Ax[jj]
                         thread_positions[thread_index, group] = dest + 1
                 for k in range(num_touched):
                     thread_positions[
@@ -1439,24 +1788,42 @@ def csr_split_minor2(const unsigned[::1] column_group,
                     break
 
 
-def csr_tocsc(const unsigned n_row,
-              const unsigned n_col,
-              const signed_integer[::1] Ap,
-              const signed_integer[::1] Aj,
-              const bit_width[::1] Ax,
-              signed_integer[::1] Bp,
-              signed_integer[::1] Bi,
-              bit_width[::1] Bx,
-              unsigned num_threads):
+def csr_split_minor2(const unsigned[::1] column_group,
+                     const unsigned[::1] column_local_index,
+                     const indices_type[::1] Aj,
+                     const bit_width[::1] Ax,
+                     list Bp_list,
+                     list Bj_list,
+                     list Bx_list,
+                     unsigned num_threads,
+                     const int[::1] Ap32,
+                     const long long[::1] Ap64):
+    if sizeof(indices_type) == 8 or Ap32 is None:
+        _csr_split_minor2(column_group, column_local_index, Ap64, Aj, Ax,
+                          Bp_list, Bj_list, Bx_list, num_threads)
+    else:
+        _csr_split_minor2(column_group, column_local_index, Ap32, Aj, Ax,
+                          Bp_list, Bj_list, Bx_list, num_threads)
+
+
+cdef void _csr_tocsc(const unsigned n_row,
+                     const unsigned n_col,
+                     const indptr_type[::1] Ap,
+                     const indices_type[::1] Aj,
+                     const bit_width[::1] Ax,
+                     indptr_type[::1] Bp,
+                     indices_type2[::1] Bi,
+                     bit_width[::1] Bx,
+                     unsigned num_threads) except *:
     cdef SigintChecker checker
     cdef unsigned col, row, thread_index
-    cdef signed_integer n, cumsum, count, jj, dest, preceding_count, \
+    cdef indptr_type n, cumsum, count, jj, dest, preceding_count, \
         Bp_col, nnz = Ap[n_row]
     cdef unsigned start_row, end_row
     cdef numa_vector[unsigned] thread_col_counts
-    cdef numa_vector[signed_integer] thread_col_offsets
+    cdef numa_vector[indptr_type] thread_col_offsets
     cdef unsigned* col_counts
-    cdef signed_integer* col_offsets
+    cdef indptr_type* col_offsets
 
     num_threads = min(num_threads, n_row)
     if num_threads <= 1:
@@ -1498,7 +1865,7 @@ def csr_tocsc(const unsigned n_row,
         # Allocate outside the parallel region, since allocating inside would
         # make each thread acquire the GIL
         thread_col_counts = numa_vector[unsigned_](num_threads)
-        thread_col_offsets = numa_vector[signed_integer](num_threads)
+        thread_col_offsets = numa_vector[indptr_type](num_threads)
         thread_col_counts.resize(<unsigned long long> num_threads * n_col)
         thread_col_offsets.resize(<unsigned long long> num_threads * n_col)
 
@@ -1563,14 +1930,42 @@ def csr_tocsc(const unsigned n_row,
                         break
 
 
-def csr_eliminate_zeros(const unsigned n_row,
-                        const unsigned n_col,
-                        signed_integer[::1] Ap,
-                        signed_integer[::1] Aj,
-                        bit_width[::1] Ax,
-                        const bint is_float):
+def csr_tocsc(const unsigned n_row,
+              const unsigned n_col,
+              const indices_type[::1] Aj,
+              const bit_width[::1] Ax,
+              unsigned short[::1] Bi16,
+              int[::1] Bi32,
+              long long[::1] Bi64,
+              bit_width[::1] Bx,
+              unsigned num_threads,
+              const int[::1] Ap32,
+              const long long[::1] Ap64,
+              int[::1] Bp32,
+              long long[::1] Bp64):
+    if sizeof(indices_type) == 8:
+        _csr_tocsc(n_row, n_col, Ap64, Aj, Ax, Bp64, Bi64, Bx, num_threads)
+    elif Ap64 is not None:
+        if Bi16 is not None:
+            _csr_tocsc(n_row, n_col, Ap64, Aj, Ax, Bp64, Bi16, Bx, num_threads)
+        else:
+            _csr_tocsc(n_row, n_col, Ap64, Aj, Ax, Bp64, Bi32, Bx, num_threads)
+    elif Bi16 is not None:
+        if sizeof(indices_type) == 2:
+            _csr_tocsc(n_row, n_col, Ap32, Aj, Ax, Bp32, Bi16, Bx, num_threads)
+    else:
+        _csr_tocsc(n_row, n_col, Ap32, Aj, Ax, Bp32, Bi32, Bx, num_threads)
+
+
+cdef void _csr_eliminate_zeros(const unsigned n_row,
+                               const unsigned n_col,
+                               indptr_type[::1] Ap,
+                               indices_type[::1] Aj,
+                               bit_width[::1] Ax,
+                               const bint is_float) noexcept:
     cdef unsigned i
-    cdef signed_integer row_end = 0, nnz = 0, jj, j
+    cdef indptr_type jj, row_end = 0, nnz = 0
+    cdef indices_type j
     cdef bit_width x, mask = <bit_width>(~(<bit_width> 0)) >> is_float
 
     for i in range(n_row):
@@ -1585,3 +1980,16 @@ def csr_eliminate_zeros(const unsigned n_row,
                 nnz += 1
             jj += 1
         Ap[i + 1] = nnz
+
+
+def csr_eliminate_zeros(const unsigned n_row,
+                        const unsigned n_col,
+                        indices_type[::1] Aj,
+                        bit_width[::1] Ax,
+                        const bint is_float,
+                        int[::1] Ap32,
+                        long long[::1] Ap64):
+    if sizeof(indices_type) == 8 or Ap32 is None:
+        _csr_eliminate_zeros(n_row, n_col, Ap64, Aj, Ax, is_float)
+    else:
+        _csr_eliminate_zeros(n_row, n_col, Ap32, Aj, Ax, is_float)

@@ -3,6 +3,7 @@
 import numpy as np
 import polars as pl
 import pytest
+from scipy import sparse
 from brisc import SingleCell
 from brisc.utils import import_cython
 import_cython({'hdf5': 'HDF5File'})
@@ -25,9 +26,48 @@ def test_roundtrip(sc_orig, sc_orig_csc, extension, tmp_path):
         sc.save(path, num_threads=num_threads)
         loaded = SingleCell(path, num_threads=num_threads)
         assert loaded.X.equals(sc_orig.X)
+        assert loaded.X.indices.dtype == np.uint16
         if extension == 'h5ad':
             loaded.num_threads = sc_orig.num_threads
             assert loaded == sc_orig
+
+
+def test_convert_indices(sc_orig, tmp_path):
+    """Expand and shrink the indices of `X`, `obsp` and `varp`."""
+    h5py = pytest.importorskip('h5py')
+
+    def dtypes(sc):
+        return {array.indices.dtype.name for array in (
+            sc.X, sc.obsp['graph'], sc.varp['graph'])}
+
+    num_cells, num_genes = sc_orig.shape
+    shrunk = SingleCell(
+        X=sc_orig.X, obs=sc_orig.obs, var=sc_orig.var,
+        obsp={'graph': sparse.eye_array(num_cells, format='csr')},
+        varp={'graph': sparse.eye_array(num_genes, format='csc')})\
+        .shrink_indices()
+    expanded = shrunk.expand_indices()
+    assert dtypes(shrunk) == {'uint16'}
+    assert dtypes(expanded) == {'int32'}
+    assert dtypes(shrunk.copy(deep=True, expand_indices=True)) == {'int32'}
+    assert dtypes(expanded.copy(deep=True, shrink_indices=True)) == {'uint16'}
+    with pytest.raises(TypeError, match='expand_indices'):
+        shrunk.to_scanpy()
+    assert SingleCell(expanded.to_scanpy()) == shrunk
+
+    # `indices` are never saved as `uint16`. When loading with
+    # `shrink_indices=False`, they are converted to the data type of `indptr`.
+    path = tmp_path / 'test.h5ad'
+    shrunk.save(path)
+    with h5py.File(path, 'r+') as f:
+        for group in f['X'], f['obsp/graph'], f['varp/graph']:
+            assert group['indices'].dtype == np.int32
+            indptr = group.pop('indptr')[:]
+            group['indptr'] = indptr.astype(np.int64)
+    for shrink_indices, dtype in (True, 'uint16'), (False, 'int64'):
+        loaded = SingleCell(path, shrink_indices=shrink_indices)
+        assert dtypes(loaded) == {dtype}
+        assert loaded == shrunk
 
 
 @pytest.mark.parametrize('libver', ['earliest', 'latest'])

@@ -15,7 +15,7 @@ from pathlib import Path
 from textwrap import fill
 from typing import Any, Callable, Literal, Mapping, NoReturn, Sequence
 from .pseudobulk import Pseudobulk
-from .sparse import csc_array, csr_array
+from .sparse import cs_matrix, csc_array, csr_array
 from .threadpoolctl import brisc_blas, threadpool_limits
 from .type_aliases import Color, Indexer, Scalar, UnsDict, UnsItem, \
     SingleCellColumn
@@ -101,6 +101,7 @@ class SingleCell:
                  assay: str | None = None,
                  obs_columns: str | Iterable[str] = None,
                  var_columns: str | Iterable[str] = None,
+                 shrink_indices: bool = True,
                  num_threads: int | np.integer = -1) -> None:
         """
         Load a SingleCell dataset from a file, or create one from an in-memory
@@ -214,6 +215,19 @@ class SingleCell:
                          Seurat and SingleCellExperiment `.rds` files, since
                          the `.rds` file format does not support partial
                          loading.
+            shrink_indices: if `source` is a filename, whether to store the
+                            `indices` of `X` and every sparse array in `obsp`
+                            and `varp` as `uint16` instead of `int32` or
+                            `int64` when they fit, i.e. when a CSR array has at
+                            most 65,536 columns or a CSC array has at most
+                            65,536 rows. This reduces memory usage and makes
+                            most operations faster. However, Scanpy does not
+                            support `uint16` indices, so you must run
+                            `sc.expand_indices()` before converting to Scanpy
+                            with `to_scanpy()`. If `False`, load the `indices`
+                            as they are in the file, unless their data type
+                            differs from `indptr`'s (which Scanpy does not
+                            support either), in which case convert them to it.
             num_threads: the number of threads to use when reading `.h5ad`,
                          `.h5Seurat`, `.h5` and `.mtx`/`.mtx.gz` files, and the
                          default number of threads to use for all subsequent
@@ -312,6 +326,9 @@ class SingleCell:
         # Initialize this SingleCell dataset's `num_threads`
         num_threads = process_num_threads(num_threads)
         self._num_threads = num_threads
+
+        # Check that `shrink_indices` is Boolean
+        check_type(shrink_indices, 'shrink_indices', bool, 'Boolean')
 
         # Initialize the SingleCell dataset depending on which arguments were
         # specified
@@ -604,72 +621,81 @@ class SingleCell:
                             varm_key = 'raw/varm'
                             load_varp = False
 
-                    if num_threads == 1:
-                        loaded_datasets = {}
-                    else:
-                        # 1. Tabulate which HDF5 datasets need to be loaded
-                        datasets_to_load = set()
-                        # `X`
-                        if load_X:
-                            X = h5ad_file[X_key]
-                            if isinstance(X, HDF5Dataset):
-                                datasets_to_load.add(X.name)
+                    # 1. Tabulate which HDF5 datasets need to be loaded,
+                    #    and which `indices` to shrink while loading them
+                    datasets_to_load = set()
+                    uint16_names = []
+                    # `X`
+                    if load_X:
+                        X = h5ad_file[X_key]
+                        if isinstance(X, HDF5Dataset):
+                            datasets_to_load.add(X.name)
+                        else:
+                            datasets_to_load.add(X['data'].name)
+                            datasets_to_load.add(X['indices'].name)
+                            datasets_to_load.add(X['indptr'].name)
+                            if shrink_indices and \
+                                    SingleCell._fits_uint16(X):
+                                uint16_names.append(X['indices'].name)
+
+                    # `obs`
+                    SingleCell._tabulate_h5ad_dataframe(
+                        h5ad_file, 'obs', datasets_to_load,
+                        columns=obs_columns)
+
+                    # `var`
+                    SingleCell._tabulate_h5ad_dataframe(
+                        h5ad_file, var_key, datasets_to_load,
+                        columns=var_columns)
+
+                    # `obsm`
+                    if obsm is None and 'obsm' in h5ad_file:
+                        for key, value in h5ad_file['obsm'].items():
+                            if isinstance(value, HDF5Dataset):
+                                datasets_to_load.add(f'obsm/{key}')
                             else:
-                                datasets_to_load.add(X['data'].name)
-                                datasets_to_load.add(X['indices'].name)
-                                datasets_to_load.add(X['indptr'].name)
+                                SingleCell._tabulate_h5ad_dataframe(
+                                    h5ad_file, f'obsm/{key}',
+                                    datasets_to_load)
 
-                        # `obs`
-                        SingleCell._tabulate_h5ad_dataframe(
-                            h5ad_file, 'obs', datasets_to_load,
-                            columns=obs_columns)
+                    # `varm`
+                    if varm is None and varm_key in h5ad_file:
+                        for key, value in h5ad_file[varm_key].items():
+                            if isinstance(value, HDF5Dataset):
+                                datasets_to_load.add(f'{varm_key}/{key}')
+                            else:
+                                SingleCell._tabulate_h5ad_dataframe(
+                                    h5ad_file, f'{varm_key}/{key}',
+                                    datasets_to_load)
 
-                        # `var`
-                        SingleCell._tabulate_h5ad_dataframe(
-                            h5ad_file, var_key, datasets_to_load,
-                            columns=var_columns)
+                    # `obsp`
+                    if obsp is None and 'obsp' in h5ad_file:
+                        for value in h5ad_file['obsp'].values():
+                            datasets_to_load.add(value['data'].name)
+                            datasets_to_load.add(value['indices'].name)
+                            datasets_to_load.add(value['indptr'].name)
+                            if shrink_indices and \
+                                    SingleCell._fits_uint16(value):
+                                uint16_names.append(value['indices'].name)
 
-                        # `obsm`
-                        if obsm is None and 'obsm' in h5ad_file:
-                            for key, value in h5ad_file['obsm'].items():
-                                if isinstance(value, HDF5Dataset):
-                                    datasets_to_load.add(f'obsm/{key}')
-                                else:
-                                    SingleCell._tabulate_h5ad_dataframe(
-                                        h5ad_file, f'obsm/{key}',
-                                        datasets_to_load)
+                    # `varp`
+                    if load_varp:
+                        for value in h5ad_file['varp'].values():
+                            datasets_to_load.add(value['data'].name)
+                            datasets_to_load.add(value['indices'].name)
+                            datasets_to_load.add(value['indptr'].name)
+                            if shrink_indices and \
+                                    SingleCell._fits_uint16(value):
+                                uint16_names.append(value['indices'].name)
 
-                        # `varm`
-                        if varm is None and varm_key in h5ad_file:
-                            for key, value in h5ad_file[varm_key].items():
-                                if isinstance(value, HDF5Dataset):
-                                    datasets_to_load.add(f'{varm_key}/{key}')
-                                else:
-                                    SingleCell._tabulate_h5ad_dataframe(
-                                        h5ad_file, f'{varm_key}/{key}',
-                                        datasets_to_load)
-
-                        # `obsp`
-                        if obsp is None and 'obsp' in h5ad_file:
-                            for value in h5ad_file['obsp'].values():
-                                datasets_to_load.add(value['data'].name)
-                                datasets_to_load.add(value['indices'].name)
-                                datasets_to_load.add(value['indptr'].name)
-
-                        # `varp`
-                        if load_varp:
-                            for value in h5ad_file['varp'].values():
-                                datasets_to_load.add(value['data'].name)
-                                datasets_to_load.add(value['indices'].name)
-                                datasets_to_load.add(value['indptr'].name)
-
-                        # 2. Load datasets in parallel
-                        loaded_datasets = \
-                            h5ad_file.read_datasets_parallel(
-                                datasets_to_load,
-                                num_cells=SingleCell._get_h5ad_num_cells(
-                                    h5ad_file),
-                                num_threads=num_threads)
+                    # 2. Load datasets in parallel
+                    loaded_datasets = \
+                        h5ad_file.read_datasets_parallel(
+                            datasets_to_load,
+                            num_cells=SingleCell._get_h5ad_num_cells(
+                                h5ad_file),
+                            num_threads=num_threads,
+                            uint16_names=uint16_names)
 
                     # 3. Assemble the SingleCell dataset, loading from the
                     #    cache if the dataset is there, and otherwise loading
@@ -822,106 +848,6 @@ class SingleCell:
                 # parallel where we can
 
                 with HDF5File(source) as h5Seurat_file:
-                    if num_threads == 1:
-                        loaded_datasets = {}
-                    else:
-                        # Check that `assay` is an assay in the `.h5Seurat`
-                        # file, or set it to `active.assay` if `None`
-                        if assay is None:
-                            assay = \
-                                h5Seurat_file.attrs['active.assay'].item()
-                        elif assay not in h5Seurat_file['assays']:
-                            error_message = (
-                                f'assay {assay!r} does not exist in the '
-                                f'.h5Seurat file; specify a different '
-                                f'assay than {assay!r}')
-                            raise ValueError(error_message)
-
-                        # 1. Tabulate which HDF5 datasets need to be loaded
-                        datasets_to_load = set()
-
-                        # `X`
-                        assay_group = h5Seurat_file['assays'][assay]
-                        if X is False:
-                            if X_key is not None:
-                                error_message = (
-                                    'when loading an .h5Seurat file with '
-                                    'X=False, X_key must be None')
-                                raise ValueError(error_message)
-                            self._X = None
-                        else:
-                            if X_key is None:
-                                X_key = 'counts'
-                                if X_key not in assay_group:
-                                    error_message = (
-                                        f"the 'counts' key is not present "
-                                        f"in the .h5Seurat file as part "
-                                        f"of assay {assay!r}; specify a "
-                                        f"different assay than {assay!r} "
-                                        f"or specify X_key as something "
-                                        f"other than 'counts'")
-                                    raise ValueError(error_message)
-                            else:
-                                check_type(X_key, 'X_key', str,
-                                           'a string or False')
-                                if X_key not in assay_group:
-                                    error_message = (
-                                        f'X_key {X_key!r} is not present '
-                                        f'in the .h5Seurat file as part '
-                                        f'of assay {assay!r}; specify a '
-                                        f'different assay than {assay!r} '
-                                        f'or a different X_key than '
-                                        f'{X_key!r}')
-                                    raise ValueError(error_message)
-                            X = assay_group[X_key]
-                            if isinstance(X, HDF5Dataset):
-                                datasets_to_load.add(X.name)
-                            else:
-                                datasets_to_load.add(X['data'].name)
-                                datasets_to_load.add(X['indices'].name)
-                                datasets_to_load.add(X['indptr'].name)
-
-                        # `obs`
-                        SingleCell._tabulate_h5Seurat_dataframe(
-                            h5Seurat_file['meta.data'], datasets_to_load,
-                            columns=obs_columns)
-
-                        # `var`
-                        if 'meta.features' in assay_group:
-                            SingleCell._tabulate_h5Seurat_dataframe(
-                                assay_group['meta.features'],
-                                datasets_to_load, columns=var_columns)
-
-                        # `obsm`
-                        if obsm is None:
-                            for key, value in \
-                                    h5Seurat_file['reductions'].items():
-                                if value.attrs['active.assay'] != assay:
-                                    continue
-                                datasets_to_load.add(
-                                    f'reductions/{key}/cell.embeddings')
-
-                        # `obsp`
-                        if obsp is None:
-                            for value in h5Seurat_file['graphs'].values():
-                                if value.attrs['assay.used'] != assay:
-                                    continue
-                                datasets_to_load.add(value['data'].name)
-                                datasets_to_load.add(value['indices'].name)
-                                datasets_to_load.add(value['indptr'].name)
-
-                        # 2. Load datasets in parallel
-                        meta_data = h5Seurat_file['meta.data']
-                        index_name = meta_data.attrs['_index']
-                        if isinstance(index_name, np.ndarray):
-                            index_name = index_name[0]
-                        loaded_datasets = \
-                            h5Seurat_file.read_datasets_parallel(
-                                datasets_to_load,
-                                num_cells=meta_data[index_name].shape[0],
-                                num_threads=num_threads)
-
-                    # 3. Assemble the SingleCell dataset
                     # Check that `assay` is an assay in the `.h5Seurat`
                     # file, or set it to `active.assay` if `None`
                     if assay is None:
@@ -933,7 +859,11 @@ class SingleCell:
                             f'than {assay!r}')
                         raise ValueError(error_message)
 
-                    # Load `X`
+                    # 1. Tabulate which HDF5 datasets need to be loaded
+                    datasets_to_load = set()
+                    uint16_names = []
+
+                    # `X`
                     assay_group = h5Seurat_file['assays'][assay]
                     if X is False:
                         if X_key is not None:
@@ -965,6 +895,65 @@ class SingleCell:
                                     f'assay than {assay!r} or a different '
                                     f'X_key than {X_key!r}')
                                 raise ValueError(error_message)
+                        X = assay_group[X_key]
+                        if isinstance(X, HDF5Dataset):
+                            datasets_to_load.add(X.name)
+                        else:
+                            datasets_to_load.add(X['data'].name)
+                            datasets_to_load.add(X['indices'].name)
+                            datasets_to_load.add(X['indptr'].name)
+                            if shrink_indices and \
+                                    SingleCell._fits_uint16(X):
+                                uint16_names.append(X['indices'].name)
+
+                    # `obs`
+                    SingleCell._tabulate_h5Seurat_dataframe(
+                        h5Seurat_file['meta.data'], datasets_to_load,
+                        columns=obs_columns)
+
+                    # `var`
+                    if 'meta.features' in assay_group:
+                        SingleCell._tabulate_h5Seurat_dataframe(
+                            assay_group['meta.features'],
+                            datasets_to_load, columns=var_columns)
+
+                    # `obsm`
+                    if obsm is None:
+                        for key, value in \
+                                h5Seurat_file['reductions'].items():
+                            if value.attrs['active.assay'] != assay:
+                                continue
+                            datasets_to_load.add(
+                                f'reductions/{key}/cell.embeddings')
+
+                    # `obsp`
+                    if obsp is None:
+                        for value in h5Seurat_file['graphs'].values():
+                            if value.attrs['assay.used'] != assay:
+                                continue
+                            datasets_to_load.add(value['data'].name)
+                            datasets_to_load.add(value['indices'].name)
+                            datasets_to_load.add(value['indptr'].name)
+                            if shrink_indices and \
+                                    SingleCell._fits_uint16(value):
+                                uint16_names.append(value['indices'].name)
+
+                    # 2. Load datasets in parallel
+                    meta_data = h5Seurat_file['meta.data']
+                    index_name = meta_data.attrs['_index']
+                    if isinstance(index_name, np.ndarray):
+                        index_name = index_name[0]
+                    loaded_datasets = \
+                        h5Seurat_file.read_datasets_parallel(
+                            datasets_to_load,
+                            num_cells=meta_data[index_name].shape[0],
+                            num_threads=num_threads,
+                            uint16_names=uint16_names)
+
+                    # 3. Assemble the SingleCell dataset
+
+                    # Load `X`
+                    if X is not False:
                         X = assay_group[X_key]
                         if isinstance(X, HDF5Dataset):
                             warning_message = (
@@ -1003,7 +992,9 @@ class SingleCell:
                     if obsm is None:
                         self.obsm = {
                             key: np.ascontiguousarray(
-                                value['cell.embeddings'][:].T)
+                                SingleCell._read_dataset(
+                                    value['cell.embeddings'],
+                                    loaded_datasets).T)
                             for key, value in
                                 h5Seurat_file['reductions'].items()
                             if value.attrs['active.assay'] == assay}
@@ -1058,57 +1049,56 @@ class SingleCell:
                 # parallel where we can
 
                 with HDF5File(source) as h5_file:
-                    if num_threads == 1:
-                        loaded_datasets = {}
+                    # 1. Tabulate which HDF5 datasets need to be loaded
+                    datasets_to_load = set()
+                    uint16_names = []
+
+                    # `X`
+                    matrix = h5_file['matrix']
+                    if X is None:
+                        datasets_to_load.add(matrix['data'].name)
+                        datasets_to_load.add(matrix['indices'].name)
+                        datasets_to_load.add(matrix['indptr'].name)
+                        if shrink_indices and matrix['shape'][0] <= 65_536:
+                            uint16_names.append(matrix['indices'].name)
+                    elif X is not False:
+                        error_message = (
+                            'when loading a 10x .h5 file, X must be '
+                            'None or False')
+                        raise ValueError(error_message)
+
+                    # `obs`
+                    datasets_to_load.add(matrix['barcodes'].name)
+
+                    # `var`
+                    features = matrix['features']
+                    if var_columns is not None:
+                        for column in var_columns:
+                            if column not in features:
+                                error_message = (
+                                    f'var_columns contains the column '
+                                    f'{column!r}, which is not '
+                                    f'present in the .h5 file')
+                                raise ValueError(error_message)
+                            datasets_to_load.add(features[column].name)
                     else:
-                        # 1. Tabulate which HDF5 datasets need to be loaded
-                        datasets_to_load = set()
+                        for column in 'name', 'id', 'feature_type', \
+                                'genome':
+                            datasets_to_load.add(features[column].name)
+                        for column in 'pattern', 'read', 'sequence':
+                            if column in features:
+                                datasets_to_load.add(
+                                    features[column].name)
 
-                        # `X`
-                        matrix = h5_file['matrix']
-                        if X is None:
-                            datasets_to_load.add(matrix['data'].name)
-                            datasets_to_load.add(matrix['indices'].name)
-                            datasets_to_load.add(matrix['indptr'].name)
-                        elif X is not False:
-                            error_message = (
-                                'when loading a 10x .h5 file, X must be '
-                                'None or False')
-                            raise ValueError(error_message)
-
-                        # `obs`
-                        datasets_to_load.add(matrix['barcodes'].name)
-
-                        # `var`
-                        features = matrix['features']
-                        if var_columns is not None:
-                            for column in var_columns:
-                                if column not in features:
-                                    error_message = (
-                                        f'var_columns contains the column '
-                                        f'{column!r}, which is not '
-                                        f'present in the .h5 file')
-                                    raise ValueError(error_message)
-                                datasets_to_load.add(features[column].name)
-                        else:
-                            for column in 'name', 'id', 'feature_type', \
-                                    'genome':
-                                datasets_to_load.add(features[column].name)
-                            for column in 'pattern', 'read', 'sequence':
-                                if column in features:
-                                    datasets_to_load.add(
-                                        features[column].name)
-
-                        # 2. Load datasets in parallel
-                        loaded_datasets = \
-                            h5_file.read_datasets_parallel(
-                                datasets_to_load,
-                                num_cells=matrix['barcodes'].shape[0],
-                                num_threads=num_threads)
+                    # 2. Load datasets in parallel
+                    loaded_datasets = \
+                        h5_file.read_datasets_parallel(
+                            datasets_to_load,
+                            num_cells=matrix['barcodes'].shape[0],
+                            num_threads=num_threads,
+                            uint16_names=uint16_names)
 
                     # 3. Assemble the SingleCell dataset
-                    matrix = h5_file['matrix']
-                    features = matrix['features']
 
                     # Load `X`
                     if X is None:
@@ -1120,28 +1110,17 @@ class SingleCell:
                             SingleCell._read_dataset(
                                 matrix['indptr'], loaded_datasets)),
                             shape=tuple(matrix['shape'][:][::-1]))
-                    elif X is False:
-                        self._X = None
                     else:
-                        error_message = (
-                            'when loading a 10x .h5 file, X must be None '
-                            'or False')
-                        raise ValueError(error_message)
+                        self._X = None
 
                     # Load `obs` and `var`
                     self.obs = pl.Series('barcodes',
-                                         matrix['barcodes'][:])\
+                                         SingleCell._read_dataset(
+                                             matrix['barcodes'],
+                                             loaded_datasets))\
                         .cast(pl.String)\
                         .to_frame()
-                    if var_columns is not None:
-                        for column in var_columns:
-                            if column not in features:
-                                error_message = (
-                                    f'var_columns contains the column '
-                                    f'{column!r}, which is not present in '
-                                    f'the .h5 file')
-                                raise ValueError(error_message)
-                    else:
+                    if var_columns is None:
                         var_columns = \
                             ['name', 'id', 'feature_type', 'genome'] + \
                             [column for column in
@@ -1374,6 +1353,21 @@ class SingleCell:
         # Propagate this SingleCell dataset's `num_threads` to its count matrix
         if self._X is not None:
             self._X._num_threads = num_threads
+
+        # When loading from HDF5, `indices` that fit in uint16 were already
+        # shrunk while reading them, to save memory. Shrink any others: those
+        # from `.mtx` and `.rds` files, those converted from dense matrices,
+        # and int64 ones that only fit in int32. If `shrink_indices=False`,
+        # expand `indices` instead, because some files' are narrower than their
+        # `indptr`, which SciPy doesn't support. Usually, this does nothing.
+        if isinstance(source, str):
+            convert = cs_matrix.shrink_indices if shrink_indices else \
+                cs_matrix.expand_indices
+            if self._X is not None:
+                self._X = convert(self._X)
+            for arrays in self._obsp, self._varp:
+                for key, value in arrays.items():
+                    arrays[key] = convert(value)
 
         # Check that each dimension is non-zero and ≤INT32_MAX, and that X's
         # shape matches obs and var
@@ -1874,6 +1868,27 @@ class SingleCell:
                           num_threads=num_threads)
 
     @staticmethod
+    def _fits_uint16(matrix: HDF5Group) -> bool:
+        """
+        Determine whether the `indices` of a sparse matrix in an `.h5ad` or
+        `.h5Seurat` file fit in `uint16`.
+
+        Args:
+            matrix: the HDF5 group containing the sparse matrix
+
+        Returns:
+            Whether the matrix has at most 65,536 columns (for CSR) or rows
+            (for CSC).
+        """
+        attrs = matrix.attrs
+        if 'dims' in attrs:  # `.h5Seurat`, which stores the transposed shape
+            return attrs['dims'][0] <= 65_536
+        shape = attrs['shape' if 'shape' in attrs else 'h5sparse_shape']
+        matrix_class = attrs['encoding-type' if 'encoding-type' in attrs else
+                             'h5sparse_format']
+        return shape[int(matrix_class.startswith('csr'))] <= 65_536
+
+    @staticmethod
     def _read_dataset(dataset: HDF5Dataset,
                       loaded_datasets: dict[str, np.ndarray]) -> \
             np.ndarray:
@@ -1892,7 +1907,8 @@ class SingleCell:
         """
         dataset_name = dataset.name
         if dataset_name in loaded_datasets:
-            return loaded_datasets[dataset_name]
+            # Remove the dataset, so that it's freed once no longer needed
+            return loaded_datasets.pop(dataset_name)
         if not dataset.shape:
             return dataset[()]
         return dataset[:]
@@ -3479,7 +3495,8 @@ class SingleCell:
         original_num_threads = self._X._num_threads
         try:
             self._X._num_threads = num_threads
-            return self._X[row_index].toarray().ravel()
+            return self._X[row_index:row_index + 1]\
+                .expand_indices().toarray().ravel()
         finally:
             self._X._num_threads = original_num_threads
 
@@ -3531,7 +3548,8 @@ class SingleCell:
         original_num_threads = self._X._num_threads
         try:
             self._X._num_threads = num_threads
-            return self._X[:, column_index].toarray().ravel()
+            return self._X[:, column_index:column_index + 1]\
+                .expand_indices().toarray().ravel()
         finally:
             self._X._num_threads = original_num_threads
 
@@ -4108,7 +4126,9 @@ class SingleCell:
                             group.attrs['encoding-version'] = '0.1.0'
                             group.attrs['shape'] = value.shape
                             group.create_dataset('data', data=value.data)
-                            group.create_dataset('indices', data=value.indices)
+                            group.create_dataset(
+                                'indices', data=value.indices,
+                                indices_dtype=value.indptr.dtype)
                             group.create_dataset('indptr', data=value.indptr)
 
                         # Save `varp`
@@ -4123,7 +4143,9 @@ class SingleCell:
                             group.attrs['encoding-version'] = '0.1.0'
                             group.attrs['shape'] = value.shape
                             group.create_dataset('data', data=value.data)
-                            group.create_dataset('indices', data=value.indices)
+                            group.create_dataset(
+                                'indices', data=value.indices,
+                                indices_dtype=value.indptr.dtype)
                             group.create_dataset('indptr', data=value.indptr)
 
                         # Save `uns`
@@ -4139,7 +4161,8 @@ class SingleCell:
                         X.attrs['encoding-version'] = '0.1.0'
                         X.attrs['shape'] = counts.shape
                         X.create_dataset('data', data=counts.data)
-                        X.create_dataset('indices', data=counts.indices)
+                        X.create_dataset('indices', data=counts.indices,
+                                         indices_dtype=counts.indptr.dtype)
                         X.create_dataset('indptr', data=counts.indptr)
                     elif is_h5Seurat:
                         obs_names = self.obs_names
@@ -4224,8 +4247,9 @@ class SingleCell:
                                 group.attrs['dims'] = value.shape[::-1]
                                 group.create_dataset('data',
                                                      data=value.data)
-                                group.create_dataset('indices',
-                                                     data=value.indices)
+                                group.create_dataset(
+                                    'indices', data=value.indices,
+                                    indices_dtype=value.indptr.dtype)
                                 group.create_dataset('indptr',
                                                      data=value.indptr)
 
@@ -4247,7 +4271,8 @@ class SingleCell:
                         X = active_assay.create_group(X_key)
                         X.attrs['dims'] = counts.shape[::-1]
                         X.create_dataset('data', data=counts.data)
-                        X.create_dataset('indices', data=counts.indices)
+                        X.create_dataset('indices', data=counts.indices,
+                                         indices_dtype=counts.indptr.dtype)
                         X.create_dataset('indptr', data=counts.indptr)
                     else:  # `.h5`
                         obs_columns = ['barcodes']
@@ -4288,7 +4313,9 @@ class SingleCell:
                             'barcodes', data=self._obs['barcodes'].to_numpy())
                         matrix.create_dataset('data', data=counts.data)
                         features = matrix.create_group('features')
-                        matrix.create_dataset('indices', data=counts.indices)
+                        matrix.create_dataset(
+                            'indices', data=counts.indices,
+                            indices_dtype=counts.indptr.dtype)
                         matrix.create_dataset('indptr', data=counts.indptr)
                         matrix.create_dataset('shape',
                                               data=counts.shape[::-1])
@@ -4330,7 +4357,9 @@ class SingleCell:
             else:
                 mtx_var = self._var.select(self._var.columns[0])
             # SciPy < 1.16 doesn't recognize our classes as sparse arrays
-            mtx_counts = mtx_counts.T._to_scipy_view()
+            mtx_counts = mtx_counts.T
+            mtx_counts._num_threads = num_threads
+            mtx_counts = mtx_counts.expand_indices()._to_scipy_view()
             # `mmwrite()` uses all available cores by default
             original_num_threads = _fast_matrix_market.PARALLELISM
             try:
@@ -4820,11 +4849,19 @@ class SingleCell:
             `csr_matrix`/`csc_matrix`.
 
         Note:
+            Scanpy requires the `indices` and `indptr` of each sparse array to
+            have the same data type. By default, `indices` are converted to
+            `uint16` when loading from a file if they fit. You will need to
+            convert them back to the format Scanpy recognizes with
+            `sc.expand_indices().to_scanpy()`, or alternately load the file
+            with `shrink_indices=False`.
+
+        Note:
             The count matrix is not copied during the conversion to save
-            memory. This means modifying the AnnData object's count matrix
+            memory. This means that modifying the AnnData object's count matrix
             will also modify the original SingleCell dataset. If this behavior
             is undesirable, explicitly copy the dataset before converting with
-            `sc.copy(deep=True).to_scanpy()`.
+            `sc.copy(deep=True, expand_indices=True).to_scanpy()`.
 
         Note:
             String columns will have the pandas data type `string`, not
@@ -4839,6 +4876,19 @@ class SingleCell:
             from importlib.metadata import version
             from packaging.version import Version
 
+        for array, array_name in chain(
+                () if self._X is None else ((self._X, 'X'),),
+                ((value, f'obsp[{key!r}]')
+                 for key, value in self._obsp.items()),
+                ((value, f'varp[{key!r}]')
+                 for key, value in self._varp.items())):
+            if array.indices.dtype != array.indptr.dtype:
+                error_message = (
+                    f'{array_name} has {array.indices.dtype} indices and '
+                    f'{array.indptr.dtype} indptr, but Scanpy requires them '
+                    f'to have the same data type; use '
+                    f'`sc.expand_indices().to_scanpy()`')
+                raise TypeError(error_message)
         valid_dtypes = \
             NUMERIC_DTYPES + (pl.String, pl.Enum, pl.Categorical, pl.Boolean)
         for df, df_name in (self._obs, 'obs'), (self._var, 'var'):
@@ -5159,12 +5209,11 @@ class SingleCell:
         X = type(X)(X)
         X._num_threads = self._num_threads
         X = X.astype(np.float64, copy=False)
-        if X.indices.dtype == np.int64:
-            indices = np.empty_like(X.indices, dtype=np.int32)
-            indptr = np.empty_like(X.indptr, dtype=np.int32)
-            cast(X.indices, indices, X._num_threads)
-            cast(X.indptr, indptr, X._num_threads)
-            X = type(X)((X.data, indices, indptr), shape=X.shape)
+        indices, indptr = [
+            array if array.dtype == np.int32 else
+            parallel_copy(array, self._num_threads, np.int32)
+            for array in (X.indices, X.indptr)]
+        X = type(X)((X.data, indices, indptr), shape=X.shape)
         return X._to_scipy_view()
 
     def _to_R_dtype(self,
@@ -5261,7 +5310,7 @@ class SingleCell:
             count matrix to be int32. To avoid copying data when converting,
             consider converting the counts to float64 with
             `sc.X = sc.X.astype(np.float64, copy=False)` and the indices with
-            `sc.X.shrink_indices()` (an in-place operation).
+            `sc = sc.expand_indices()`.
 
         Note:
             In the special case where the counts are float64 or the indices of
@@ -5727,7 +5776,7 @@ class SingleCell:
             indices of the count matrix to be int32. To avoid copying data when
             converting, consider converting the counts to float64 with
             `sc.X = sc.X.astype(np.float64, copy=False)` and the indices with
-            `sc.X.shrink_indices()` (an in-place operation).
+            `sc = sc.expand_indices()`.
 
         Note:
             In the special case where the counts are float64 or the indices of
@@ -5868,6 +5917,8 @@ class SingleCell:
     def copy(self,
              *,
              deep: bool = False,
+             expand_indices: bool = False,
+             shrink_indices: bool = False,
              num_threads: int | np.integer | None = None) -> SingleCell:
         """
         Make a copy of this SingleCell dataset.
@@ -5881,6 +5932,18 @@ class SingleCell:
                   of the underlying data, instead of the same data as the
                   original SingleCell dataset. When `deep=False`, any
                   modifications to these NumPy arrays will modify both copies!
+            expand_indices: whether to convert the `indices` of `X` and every
+                            sparse array in `obsp` and `varp` to the same data
+                            type as their `indptr` while copying them, like
+                            `expand_indices()`. Can only be specified when
+                            `deep=True`. Mutually exclusive with
+                            `shrink_indices`.
+            shrink_indices: whether to convert the `indices` of `X` and every
+                            sparse array in `obsp` and `varp` to the smallest
+                            possible data type while copying them, like
+                            `shrink_indices()`. Can only be specified when
+                            `deep=True`. Mutually exclusive with
+                            `expand_indices`.
             num_threads: the number of threads to use when making a deep copy
                          of `X`. Set `num_threads=-1` to use all available
                          cores, as determined by
@@ -5896,6 +5959,22 @@ class SingleCell:
             A copy of the SingleCell dataset.
         """
         check_type(deep, 'deep', bool, 'Boolean')
+        check_type(expand_indices, 'expand_indices', bool, 'Boolean')
+        if expand_indices:
+            if not deep:
+                error_message = \
+                    'expand_indices can only be specified when deep=True'
+                raise ValueError(error_message)
+        check_type(shrink_indices, 'shrink_indices', bool, 'Boolean')
+        if shrink_indices:
+            if not deep:
+                error_message = \
+                    'shrink_indices can only be specified when deep=True'
+                raise ValueError(error_message)
+            if expand_indices:
+                error_message = \
+                    'expand_indices and shrink_indices cannot both be True'
+                raise ValueError(error_message)
         if deep:
             if self._X is not None:
                 num_threads = process_num_threads(
@@ -5903,7 +5982,8 @@ class SingleCell:
                 original_num_threads = self._X._num_threads
                 try:
                     self._X._num_threads = num_threads
-                    X = self._X.copy()
+                    X = self._X.copy(expand_indices=expand_indices,
+                                     shrink_indices=shrink_indices)
                 finally:
                     self._X._num_threads = original_num_threads
             else:
@@ -5919,8 +5999,12 @@ class SingleCell:
             varm = {key: value if isinstance(value, pl.DataFrame) else
                          parallel_copy(value, num_threads)
                     for key, value in self._varm.items()}
-            obsp = {key: value.copy() for key, value in self._obsp.items()}
-            varp = {key: value.copy() for key, value in self._varp.items()}
+            obsp = {key: value.copy(expand_indices=expand_indices,
+                                    shrink_indices=shrink_indices)
+                    for key, value in self._obsp.items()}
+            varp = {key: value.copy(expand_indices=expand_indices,
+                                    shrink_indices=shrink_indices)
+                    for key, value in self._varp.items()}
             uns = self._uns.copy(deep=True)
         else:
             if num_threads is not None:
@@ -7172,6 +7256,111 @@ class SingleCell:
                               num_threads=self._num_threads)
         finally:
             self._X._num_threads = original_num_threads
+
+    def _convert_indices(self,
+                         *,
+                         shrink: bool,
+                         num_threads: int | np.integer | None) -> SingleCell:
+        """
+        Expand or shrink the `indices` of `X` and every sparse array in `obsp`
+        and `varp`. Used by `expand_indices()` and `shrink_indices()`.
+
+        Args:
+            shrink: whether to shrink the indices, instead of expanding them
+            num_threads: the number of threads to use when converting the
+                         indices
+
+        Returns:
+            A new SingleCell dataset with converted indices.
+        """
+        num_threads = process_num_threads(
+            num_threads, default=self._num_threads)
+
+        def convert(array):
+            original_num_threads = array._num_threads
+            try:
+                array._num_threads = num_threads
+                result = array.shrink_indices() if shrink else \
+                    array.expand_indices()
+            finally:
+                array._num_threads = original_num_threads
+            result._num_threads = original_num_threads
+            return result
+
+        return SingleCell(
+            X=None if self._X is None else convert(self._X), obs=self._obs,
+            var=self._var, obsm=self._obsm, varm=self._varm,
+            obsp={key: convert(value) for key, value in self._obsp.items()},
+            varp={key: convert(value) for key, value in self._varp.items()},
+            uns=self._uns, num_threads=self._num_threads)
+
+    def expand_indices(self,
+                       *,
+                       num_threads: int | np.integer | None = None) -> \
+            SingleCell:
+        """
+        Convert the `indices` of `X` and the sparse arrays in `obsp` and `varp`
+        to the same data type as their `indptr` (`int32` or `int64`). This is
+        necessary for the arrays to be used with ScanPy or other libraries that
+        expect SciPy sparse arrays. Has no effect on arrays where `indices`
+        already has the same data type as `indptr`.
+
+        Args:
+            num_threads: the number of threads to use when converting the
+                         indices. Set `num_threads=-1` to use all available
+                         cores, as determined by
+                         [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
+                         By default (`num_threads=None`), use
+                         `self.num_threads` cores. Does not affect the returned
+                         SingleCell dataset's `num_threads`; this will always
+                         be the same as the original dataset's `num_threads`.
+
+        Returns:
+            A new SingleCell dataset with expanded indices.
+
+        Note:
+            Only `indices` are converted: everything else is shared with the
+            original dataset, not copied, so reordering or removing elements of
+            one dataset's arrays in-place (e.g. with `sort_indices()` or
+            `eliminate_zeros()`) may corrupt the other's. To copy the entire
+            dataset, use `sc.copy(deep=True, expand_indices=True)`.
+        """
+        return self._convert_indices(shrink=False, num_threads=num_threads)
+
+    def shrink_indices(self,
+                       *,
+                       num_threads: int | np.integer | None = None) -> \
+            SingleCell:
+        """
+        Convert the `indices` of `X` and the sparse arrays in `obsp` and `varp`
+        to the smallest possible data type: `uint16` if a CSR array has at most
+        65,536 columns or a CSC array has at most 65,536 rows, and `int32`
+        otherwise. This reduces memory usage and makes most operations faster
+        (and is already done automatically when loading from a file, unless
+        `shrink_indices=False` is specified). Has no effect on arrays where
+        `indices` already has the smallest possible data type.
+
+        Args:
+            num_threads: the number of threads to use when converting the
+                         indices. Set `num_threads=-1` to use all available
+                         cores, as determined by
+                         [`os.cpu_count()`](https://docs.python.org/3/library/os.html#os.cpu_count).
+                         By default (`num_threads=None`), use
+                         `self.num_threads` cores. Does not affect the returned
+                         SingleCell dataset's `num_threads`; this will always
+                         be the same as the original dataset's `num_threads`.
+
+        Returns:
+            A new SingleCell dataset with shrunk indices.
+
+        Note:
+            Only `indices` are converted: everything else is shared with the
+            original dataset, not copied, so reordering or removing elements of
+            one dataset's arrays in-place (e.g. with `sort_indices()` or
+            `eliminate_zeros()`) may corrupt the other's. To copy the entire
+            dataset, use `sc.copy(deep=True, shrink_indices=True)`.
+        """
+        return self._convert_indices(shrink=True, num_threads=num_threads)
 
     def filter_obs(self,
                    *predicates: pl.Expr | pl.Series | str |
@@ -9632,8 +9821,8 @@ class SingleCell:
             (X._has_sorted_indices and X._has_canonical_format is None))
         if isinstance(X, csr_array):
             has_canonical_format, has_sorted_indices = qc_metrics_csr(
-                data=unsigned_view(X.data), indices=X.indices, indptr=X.indptr,
-                mt_genes=mt_genes_array,
+                data=unsigned_view(X.data), indices=X.indices,
+                **split_by_width(indptr=X.indptr), mt_genes=mt_genes_array,
                 is_sorted=bool(X._has_sorted_indices),
                 check_sorted=check_sorted, num_counts=num_counts,
                 num_genes_per_cell=num_genes, mito_fraction=mito_fraction,
@@ -9642,7 +9831,7 @@ class SingleCell:
             _, _, _, _, _, _, has_canonical_format, has_sorted_indices = \
                 qc_csc(
                     data=unsigned_view(X.data), indices=X.indices,
-                    indptr=X.indptr, custom_filter=None,
+                    **split_by_width(indptr=X.indptr), custom_filter=None,
                     mt_genes=mt_genes_array, max_mito_fraction=0, min_genes=0,
                     min_counts=0, MALAT1_index=0, do_MALAT1=False,
                     check_sorted=check_sorted, mask=None,
@@ -9996,7 +10185,8 @@ class SingleCell:
                     failed_MALAT1, num_passed, has_canonical_format, \
                     has_sorted_indices = qc_csr(
                     data=unsigned_view(X.data), indices=X.indices,
-                    indptr=X.indptr, custom_filter=custom_filter_array,
+                    **split_by_width(indptr=X.indptr),
+                    custom_filter=custom_filter_array,
                     mt_genes=mt_genes_array, max_mito_fraction=max_mito_value,
                     min_genes=min_genes_value, min_counts=min_counts_value,
                     MALAT1_index=MALAT1_index,
@@ -10014,7 +10204,8 @@ class SingleCell:
                     failed_custom, failed_mito, failed_genes, failed_counts, \
                         failed_MALAT1, num_passed, _, _ = qc_csr(
                         data=unsigned_view(X.data), indices=X.indices,
-                        indptr=X.indptr, custom_filter=custom_filter_array,
+                        **split_by_width(indptr=X.indptr),
+                        custom_filter=custom_filter_array,
                         mt_genes=mt_genes_array,
                         max_mito_fraction=max_mito_value,
                         min_genes=min_genes_value, min_counts=min_counts_value,
@@ -10028,7 +10219,8 @@ class SingleCell:
                     failed_MALAT1, num_passed, has_canonical_format, \
                     has_sorted_indices = qc_csc(
                     data=unsigned_view(X.data), indices=X.indices,
-                    indptr=X.indptr, custom_filter=custom_filter_array,
+                    **split_by_width(indptr=X.indptr),
+                    custom_filter=custom_filter_array,
                     mt_genes=mt_genes_array, max_mito_fraction=max_mito_value,
                     min_genes=min_genes_value, min_counts=min_counts_value,
                     MALAT1_index=MALAT1_index if nonzero_MALAT1 else 0,
@@ -10399,9 +10591,10 @@ class SingleCell:
                 # triangle of `obs` is used; the rest is garbage.
                 obs = obs_buffer[:batch_num_genes * batch_num_genes]\
                     .reshape((batch_num_genes, batch_num_genes))
+                X_batch_indptr = split_by_width(indptr=X_batch.indptr)
                 compute_obs(detection_counts=detection_counts,
-                            indices=X_batch.indices, indptr=X_batch.indptr,
-                            obs=obs, num_threads=num_threads)
+                            indices=X_batch.indices, **X_batch_indptr, obs=obs,
+                            num_threads=num_threads)
 
                 # Get `S`, the upper-tail log binomial p-values of `obs`. Zero
                 # `S` before each batch so stale upper-triangle entries from a
@@ -10417,9 +10610,8 @@ class SingleCell:
                 # across all gene pairs `i` and `j` that are both expressed by
                 # the cell
                 cxds_scores = cxds_scores_buffer[:num_cells]
-                compute_cxds(indices=X_batch.indices, indptr=X_batch.indptr,
-                             S=S, cxds_scores=cxds_scores,
-                             num_threads=num_threads)
+                compute_cxds(indices=X_batch.indices, **X_batch_indptr, S=S,
+                             cxds_scores=cxds_scores, num_threads=num_threads)
 
                 # Now simulate doublets within the batch and compute their cxds
                 # scores, using the original `S` matrix derived from the real
@@ -10428,19 +10620,19 @@ class SingleCell:
                 # zero genes.
                 max_nnz = get_simulated_doublets_max_nnz(
                     X_batch.indptr, num_cells, batch_index)
-                index_dtype = np.int64 if max_nnz > 2_147_483_647 else \
-                    X_batch.indptr.dtype
-                sim_indptr = np.empty(num_cells + 1, dtype=index_dtype)
-                sim_indices = np.empty(max_nnz, dtype=index_dtype)
+                sim_indptr = np.empty(
+                    num_cells + 1, dtype=np.int64 if max_nnz > 2_147_483_647
+                    else X_batch.indptr.dtype)
+                sim_indices = np.empty(max_nnz, dtype=X_batch.indices.dtype)
                 simulate_doublets(data=unsigned_view(X_batch.data),
-                                  indices=X_batch.indices,
-                                  indptr=X_batch.indptr,
+                                  indices=X_batch.indices, **X_batch_indptr,
                                   sim_indices=sim_indices,
-                                  sim_indptr=sim_indptr, num_cells=num_cells,
-                                  seed=batch_index)
+                                  **split_by_width(sim_indptr=sim_indptr),
+                                  num_cells=num_cells, seed=batch_index)
                 sim_indices = sim_indices[:sim_indptr[-1]]
                 cxds_scores_sim = cxds_scores_sim_buffer[:num_cells]
-                compute_cxds(indices=sim_indices, indptr=sim_indptr, S=S,
+                compute_cxds(indices=sim_indices,
+                             **split_by_width(indptr=sim_indptr), S=S,
                              cxds_scores=cxds_scores_sim,
                              num_threads=num_threads)
 
@@ -11432,12 +11624,14 @@ class SingleCell:
             num_threads=num_threads)
         if isinstance(X, csr_array):
             groupby_sum_csr(
-                data=unsigned_view(X.data), indices=X.indices, indptr=X.indptr,
-                group_map=group_map, result=result, num_threads=num_threads)
+                data=unsigned_view(X.data), indices=X.indices,
+                **split_by_width(indptr=X.indptr), group_map=group_map,
+                result=result, num_threads=num_threads)
         else:
             groupby_sum_csc(
-                data=unsigned_view(X.data), indices=X.indices, indptr=X.indptr,
-                group_map=group_map, result=result, num_threads=num_threads)
+                data=unsigned_view(X.data), indices=X.indices,
+                **split_by_width(indptr=X.indptr), group_map=group_map,
+                result=result, num_threads=num_threads)
 
         # Sort genes, if `sort_genes=True`
         cell_type_var = self._var
@@ -11887,7 +12081,8 @@ class SingleCell:
             dataset_any_var = any_variable if gene_indices is None else \
                 np.zeros(num_dataset_genes, dtype=bool)
 
-            hvg(data=data, indices=X.indices, indptr=X.indptr, QC_mask=QC_mask,
+            hvg(data=data, indices=X.indices,
+                **split_by_width(indptr=X.indptr), QC_mask=QC_mask,
                 batch_num_cells=batch_num_cells,
                 segment_offsets=segment_offsets, segment_batch=segment_batch,
                 cell_map=cell_map, is_csr=is_csr,
@@ -13269,7 +13464,7 @@ class SingleCell:
         num_final_communities = np.empty(num_resolutions, dtype=np.uint32)
         too_large, self_neighbors = leiden(
             data=snn_graph.data, indices=snn_graph.indices,
-            indptr=snn_graph.indptr, neighbors=neighbors,
+            **split_by_width(indptr=snn_graph.indptr), neighbors=neighbors,
             final_communities=clusters,
             resolutions=np.array(resolutions, dtype=np.float32),
             num_final_communities=num_final_communities,
@@ -15511,12 +15706,14 @@ class SingleCell:
             group_map=group_map, num_threads=num_threads)
         if isinstance(X, csr_array):
             groupby_getnnz_csr(
-                indices=X.indices, indptr=X.indptr, group_map=group_map,
-                nnz=detection_count, num_threads=num_threads)
+                indices=X.indices, **split_by_width(indptr=X.indptr),
+                group_map=group_map, nnz=detection_count,
+                num_threads=num_threads)
         else:
             groupby_getnnz_csc(
-                indices=X.indices, indptr=X.indptr, group_map=group_map,
-                nnz=detection_count, num_threads=num_threads)
+                indices=X.indices, **split_by_width(indptr=X.indptr),
+                group_map=group_map, nnz=detection_count,
+                num_threads=num_threads)
 
         # If `cell_types` or `excluded_cell_types` is not `None`, drop the
         # `null` background cell type we introduced earlier, if present
@@ -16140,15 +16337,17 @@ class SingleCell:
             if color == 'expression' else None
         if isinstance(X, csr_array):
             groupby_gene_subset_csr(
-                data=unsigned_view(X.data), indices=X.indices, indptr=X.indptr,
-                group_map=group_map, gene_map=gene_map,
+                data=unsigned_view(X.data), indices=X.indices,
+                **split_by_width(indptr=X.indptr), group_map=group_map,
+                gene_map=gene_map,
                 num_total_genes=X.shape[1],
                 is_sorted=bool(X._has_sorted_indices), nnz=detection_count,
                 total=total_expression, num_threads=num_threads)
         else:
             groupby_gene_subset_csc(
-                data=unsigned_view(X.data), indices=X.indices, indptr=X.indptr,
-                group_map=group_map, gene_map=gene_map,
+                data=unsigned_view(X.data), indices=X.indices,
+                **split_by_width(indptr=X.indptr), group_map=group_map,
+                gene_map=gene_map,
                 is_sorted=bool(X._has_sorted_indices), nnz=detection_count,
                 total=total_expression, num_threads=num_threads)
 

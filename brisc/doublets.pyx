@@ -5,7 +5,7 @@ from libc.float cimport FLT_MAX
 from .cyutils cimport abs, betacf, exp, get_thread_offset, log, log1p, \
     max_heap_pop, max_heap_replace_top, nth_element, rand, randint, sort, \
     sqrt, srand
-from .types cimport signed_integer, signed_integer2, unsigned_numeric
+from .types cimport indices_type, indptr_type, indptr_type2, unsigned_numeric
 
 
 cdef double log_one_half = -0.6931471805599453
@@ -261,11 +261,11 @@ def get_hvgs(unsigned[::1] all_detection_counts,
     return num_genes
 
 
-def compute_obs(const unsigned[::1] detection_counts,
-                const signed_integer[::1] indices,
-                const signed_integer[::1] indptr,
-                unsigned[:, ::1] obs,
-                unsigned num_threads):
+cdef void _compute_obs(const unsigned[::1] detection_counts,
+                       const indices_type[::1] indices,
+                       const indptr_type[::1] indptr,
+                       unsigned[:, ::1] obs,
+                       unsigned num_threads) noexcept:
 
     # obs[i, j] is the number of cells in which exactly one of the two genes i
     # and j is expressed. If we define:
@@ -276,7 +276,7 @@ def compute_obs(const unsigned[::1] detection_counts,
     cdef unsigned detection_counts_i, cell, thread_index, \
         num_genes = detection_counts.shape[0]
     cdef unsigned long long i, j, num_cells = indptr.shape[0] - 1
-    cdef signed_integer indices_i
+    cdef indices_type indices_i
 
     num_threads = min(num_threads, min(num_cells, num_genes))
     if num_threads <= 1:
@@ -318,6 +318,18 @@ def compute_obs(const unsigned[::1] detection_counts,
                                 obs[indices_i, indices[j]] -= 2
 
 
+def compute_obs(const unsigned[::1] detection_counts,
+                const indices_type[::1] indices,
+                const int[::1] indptr32,
+                const long long[::1] indptr64,
+                unsigned[:, ::1] obs,
+                unsigned num_threads):
+    if sizeof(indices_type) == 8 or indptr32 is None:
+        _compute_obs(detection_counts, indices, indptr64, obs, num_threads)
+    else:
+        _compute_obs(detection_counts, indices, indptr32, obs, num_threads)
+
+
 def compute_S(const unsigned[:, ::1] obs,
               const unsigned[::1] detection_counts,
               const unsigned long long num_cells,
@@ -355,12 +367,11 @@ def compute_S(const unsigned[:, ::1] obs,
                     inverse_num_cells_squared)
 
 
-def compute_cxds(
-        const signed_integer[::1] indices,
-        const signed_integer[::1] indptr,
-        const float[:, ::1] S,
-        float[::1] cxds_scores,
-        unsigned num_threads):
+cdef void _compute_cxds(const indices_type[::1] indices,
+                        const indptr_type[::1] indptr,
+                        const float[:, ::1] S,
+                        float[::1] cxds_scores,
+                        unsigned num_threads) noexcept:
 
     cdef unsigned cell, thread_index
     cdef unsigned long long i, j, gene_i, gene_j, \
@@ -399,7 +410,19 @@ def compute_cxds(
                 cxds_scores[cell] = cxds_score
 
 
-def get_simulated_doublets_max_nnz(const signed_integer[::1] indptr,
+def compute_cxds(const indices_type[::1] indices,
+                 const int[::1] indptr32,
+                 const long long[::1] indptr64,
+                 const float[:, ::1] S,
+                 float[::1] cxds_scores,
+                 unsigned num_threads):
+    if sizeof(indices_type) == 8 or indptr32 is None:
+        _compute_cxds(indices, indptr64, S, cxds_scores, num_threads)
+    else:
+        _compute_cxds(indices, indptr32, S, cxds_scores, num_threads)
+
+
+def get_simulated_doublets_max_nnz(const indptr_type[::1] indptr,
                                    const unsigned long long num_cells,
                                    const long long seed):
     cdef unsigned long long max_nnz = 0, state = srand(seed)
@@ -415,13 +438,13 @@ def get_simulated_doublets_max_nnz(const signed_integer[::1] indptr,
     return max_nnz
 
 
-def simulate_doublets(const unsigned_numeric[::1] data,
-                      const signed_integer[::1] indices,
-                      const signed_integer[::1] indptr,
-                      signed_integer2[::1] sim_indices,
-                      signed_integer2[::1] sim_indptr,
-                      const unsigned long long num_cells,
-                      const long long seed):
+cdef void _simulate_doublets(const unsigned_numeric[::1] data,
+                             const indices_type[::1] indices,
+                             const indptr_type[::1] indptr,
+                             indices_type[::1] sim_indices,
+                             indptr_type2[::1] sim_indptr,
+                             const unsigned long long num_cells,
+                             const long long seed) noexcept:
 
     cdef unsigned long long i, j, i_end, j_end, nnz = 0, state = srand(seed), \
         coinflip_state = srand(<unsigned long long> seed + 1)
@@ -465,6 +488,26 @@ def simulate_doublets(const unsigned_numeric[::1] data,
                 nnz = nnz + 1
             j = j + 1
         sim_indptr[sim_index] = nnz
+
+
+def simulate_doublets(const unsigned_numeric[::1] data,
+                      const indices_type[::1] indices,
+                      const int[::1] indptr32,
+                      const long long[::1] indptr64,
+                      indices_type[::1] sim_indices,
+                      int[::1] sim_indptr32,
+                      long long[::1] sim_indptr64,
+                      const unsigned long long num_cells,
+                      const long long seed):
+    if sizeof(indices_type) == 8 or indptr32 is None:
+        _simulate_doublets(data, indices, indptr64, sim_indices, sim_indptr64,
+                           num_cells, seed)
+    elif sim_indptr64 is not None:
+        _simulate_doublets(data, indices, indptr32, sim_indices, sim_indptr64,
+                           num_cells, seed)
+    else:
+        _simulate_doublets(data, indices, indptr32, sim_indices, sim_indptr32,
+                           num_cells, seed)
 
 
 def call_doublets(const float[::1] cxds_scores,

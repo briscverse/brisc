@@ -143,13 +143,13 @@ r('options(Seurat.object.assay.calcn = FALSE)')
 Pass an AnnData object directly to the SingleCell constructor. By default, raw counts are loaded from `adata.layers['UMIs']` or `adata.raw.X` if present, falling back to `adata.X`:
 
 ```python
-import scanpy as sc
+import scanpy
 
-adata = sc.read_h5ad('data.h5ad')
-sc_data = SingleCell(adata)
+adata = scanpy.read_h5ad('data.h5ad')
+sc = SingleCell(adata)
 
 # explicitly choose which matrix to use
-sc_data = SingleCell(adata, X=adata.layers['raw_counts'])
+sc = SingleCell(adata, X=adata.layers['raw_counts'])
 ```
 
 The constructor shares `adata`'s count matrix rather than copying it (the reverse of {meth}`~brisc.SingleCell.to_scanpy`), so edits to one also affect the other; use `SingleCell(adata.copy())` for an independent dataset. A dense `adata.X` is the exception: it is copied to a sparse `csr_array`, with a warning.
@@ -159,11 +159,13 @@ If you've subset your AnnData object, copy it first, e.g. `SingleCell(adata[:100
 ### To AnnData
 
 ```python
-adata = sc_data.to_scanpy()
+adata = sc.expand_indices().to_scanpy()
 ```
 
+When loading a file, brisc stores the `indices` of sparse arrays — `X`, `obsp`, and `varp` — as `uint16` where they fit (for `X`, when there are at most 65,536 genes), to save memory and run faster. Scanpy and SciPy don't support this, so they must be converted back with {meth}`~brisc.SingleCell.expand_indices` before calling {meth}`~brisc.SingleCell.to_scanpy` or using SciPy functions on them. Alternatively, load the file with `shrink_indices=False`, so there's no need to convert them.
+
 :::{note}
-The count matrix is shared, not copied. Modifying `adata.X` will also modify the original SingleCell dataset. To avoid this, use `sc_data.copy(deep=True).to_scanpy()`.
+The count matrix is shared, not copied. Modifying `adata.X` will also modify the original SingleCell dataset, or even corrupt it if the modification reorders or removes elements (e.g. `adata.X.sort_indices()`). To avoid this, use `sc.copy(deep=True, expand_indices=True).to_scanpy()`.
 
 There is no `from_scanpy()` method — {meth}`SingleCell(adata) <brisc.SingleCell.__init__>` serves that purpose.
 :::
@@ -257,7 +259,7 @@ sc = SingleCell.from_seurat('obj')
 # sc.obs now contains Azimuth's predicted.celltype.l1, l2, etc.
 
 # back in Python: run scvi integration
-adata = sc.to_scanpy()
+adata = sc.expand_indices().to_scanpy()
 import scvi
 scvi.model.SCVI.setup_anndata(adata, batch_key='batch')
 model = scvi.model.SCVI(adata)
@@ -281,6 +283,7 @@ sc = SingleCell(adata)
 | Read `obs` only | {meth}`SingleCell.read_obs('file.h5ad') <brisc.SingleCell.read_obs>` |
 | Save to any format | {meth}`sc.save('out.h5ad') <brisc.SingleCell.save>` |
 | From AnnData | {meth}`SingleCell(adata) <brisc.SingleCell.__init__>` |
+| Make sparse arrays Scanpy-compatible | {meth}`sc.expand_indices() <brisc.SingleCell.expand_indices>` |
 | To AnnData | {meth}`sc.to_scanpy() <brisc.SingleCell.to_scanpy>` |
 | From Seurat (in-memory) | {meth}`SingleCell.from_seurat('obj') <brisc.SingleCell.from_seurat>` |
 | To Seurat (in-memory) | {meth}`sc.to_seurat('obj') <brisc.SingleCell.to_seurat>` |

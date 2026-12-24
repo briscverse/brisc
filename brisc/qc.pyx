@@ -4,12 +4,12 @@ from cython.parallel cimport parallel, prange, threadid
 from libcpp.vector cimport vector
 from .cyutils cimport get_thread_offset, lower_bound
 from .numa cimport numa_vector
-from .types cimport signed_integer, unsigned_, unsigned_gene, \
+from .types cimport indices_type, indptr_type, unsigned_, unsigned_gene, \
     unsigned_numeric, unsigned_short_
 
 
 cdef inline void _check_order(
-        const signed_integer[::1] indices,
+        const indices_type[::1] indices,
         const unsigned long long start_index,
         const unsigned long long end_index,
         bint& is_canonical,
@@ -38,10 +38,10 @@ cdef inline void _check_order(
 
 cdef inline unsigned _extract_mt_runs(
         const unsigned char[::1] mt_genes,
-        signed_integer[::1] mt_starts,
-        signed_integer[::1] mt_ends) noexcept nogil:
+        int[::1] mt_starts,
+        int[::1] mt_ends) noexcept nogil:
 
-    cdef signed_integer gene, num_genes = mt_genes.shape[0]
+    cdef int gene, num_genes = mt_genes.shape[0]
     cdef unsigned num_runs = 0, max_runs = mt_starts.shape[0]
     cdef bint in_run = False
 
@@ -63,16 +63,16 @@ cdef inline unsigned _extract_mt_runs(
 
 
 cdef inline bint _find_MALAT1(
-        const signed_integer[::1] indices,
+        const indices_type[::1] indices,
         const unsigned long long row_start,
         const unsigned long long row_end,
-        const signed_integer MALAT1_index,
+        const int MALAT1_index,
         const bint row_sorted) noexcept nogil:
 
     cdef unsigned long long col
-    cdef signed_integer* start
-    cdef signed_integer* end
-    cdef signed_integer* found
+    cdef indices_type* start
+    cdef indices_type* end
+    cdef indices_type* found
 
     if row_start >= row_end:
         return False
@@ -80,7 +80,7 @@ cdef inline bint _find_MALAT1(
         if MALAT1_index < indices[row_start] or \
                 MALAT1_index > indices[row_end - 1]:
             return False
-        start = <signed_integer*> &indices[row_start]
+        start = <indices_type*> &indices[row_start]
         end = start + (row_end - row_start)
         found = lower_bound(start, end, MALAT1_index)
         return found != end and found[0] == MALAT1_index
@@ -92,10 +92,10 @@ cdef inline bint _find_MALAT1(
 
 cdef inline void _sum_mt(
         const unsigned_numeric[::1] data,
-        const signed_integer[::1] indices,
+        const indices_type[::1] indices,
         const unsigned char[::1] mt_genes,
-        const signed_integer[::1] mt_starts,
-        const signed_integer[::1] mt_ends,
+        const int[::1] mt_starts,
+        const int[::1] mt_ends,
         const unsigned num_mt_runs,
         const unsigned long long row_start,
         const unsigned long long row_end,
@@ -105,10 +105,10 @@ cdef inline void _sum_mt(
 
     cdef unsigned run, max_runs = mt_starts.shape[0]
     cdef unsigned long long col, pos, range_end
-    cdef signed_integer last_gene, mt_start, mt_end, gene_index
-    cdef signed_integer* start
-    cdef signed_integer* end
-    cdef signed_integer* found
+    cdef int last_gene, mt_start, mt_end, gene_index
+    cdef indices_type* start
+    cdef indices_type* end
+    cdef indices_type* found
 
     mt_sum = 0
     mt_nnz = 0
@@ -129,7 +129,7 @@ cdef inline void _sum_mt(
                     mt_sum += <unsigned> data[col]
                     mt_nnz += 1
                 return
-            start = <signed_integer*> &indices[row_start]
+            start = <indices_type*> &indices[row_start]
             end = start + (row_end - row_start)
             found = lower_bound(start, end, mt_start)
             col = row_start + <unsigned long long> (found - start)
@@ -140,7 +140,7 @@ cdef inline void _sum_mt(
             return
         pos = row_start
         if indices[pos] < mt_starts[0]:
-            start = <signed_integer*> &indices[pos]
+            start = <indices_type*> &indices[pos]
             end = start + (row_end - pos)
             found = lower_bound(start, end, mt_starts[0])
             pos += <unsigned long long> (found - start)
@@ -148,7 +148,7 @@ cdef inline void _sum_mt(
             return
         range_end = row_end
         if last_gene >= mt_ends[num_mt_runs - 1]:
-            start = <signed_integer*> &indices[pos]
+            start = <indices_type*> &indices[pos]
             end = start + (row_end - pos)
             found = lower_bound(start, end, mt_ends[num_mt_runs - 1])
             range_end = pos + <unsigned long long> (found - start)
@@ -164,7 +164,7 @@ cdef inline void _sum_mt(
                 break
             mt_end = mt_ends[run]
             if indices[pos] < mt_start:
-                start = <signed_integer*> &indices[pos]
+                start = <indices_type*> &indices[pos]
                 end = start + (range_end - pos)
                 found = lower_bound(start, end, mt_start)
                 pos += <unsigned long long> (found - start)
@@ -203,17 +203,17 @@ cdef inline unsigned _sum_row_data(
 
 cdef void _qc_csr_range(
         const unsigned_numeric[::1] data,
-        const signed_integer[::1] indices,
-        const signed_integer[::1] indptr,
+        const indices_type[::1] indices,
+        const indptr_type[::1] indptr,
         const unsigned char[::1] custom_filter,
         const unsigned char[::1] mt_genes,
-        const signed_integer[::1] mt_starts,
-        const signed_integer[::1] mt_ends,
+        const int[::1] mt_starts,
+        const int[::1] mt_ends,
         const unsigned num_mt_runs,
         const float max_mito_fraction,
         const unsigned long long min_genes,
         const unsigned long long min_counts,
-        const signed_integer MALAT1_index,
+        const int MALAT1_index,
         const bint has_custom_filter,
         const bint do_mito,
         const bint is_sorted,
@@ -332,21 +332,20 @@ cdef void _qc_csr_range(
     thread_stats[stats_offset + 7] = 0 if local_sorted else 1
 
 
-def qc_csr(
-        const unsigned_numeric[::1] data,
-        const signed_integer[::1] indices,
-        const signed_integer[::1] indptr,
-        const unsigned char[::1] custom_filter,
-        const unsigned char[::1] mt_genes,
-        const float max_mito_fraction,
-        const unsigned long long min_genes,
-        const unsigned long long min_counts,
-        const signed_integer MALAT1_index,
-        const bint is_sorted,
-        const bint check_sorted,
-        const bint exact_counts,
-        char[::1] mask,
-        unsigned num_threads):
+cdef tuple _qc_csr(const unsigned_numeric[::1] data,
+                   const indices_type[::1] indices,
+                   const indptr_type[::1] indptr,
+                   const unsigned char[::1] custom_filter,
+                   const unsigned char[::1] mt_genes,
+                   const float max_mito_fraction,
+                   const unsigned long long min_genes,
+                   const unsigned long long min_counts,
+                   const int MALAT1_index,
+                   const bint is_sorted,
+                   const bint check_sorted,
+                   const bint exact_counts,
+                   char[::1] mask,
+                   unsigned num_threads):
 
     cdef unsigned thread_index, start_row, end_row, stats_offset, \
         max_mt_runs = 64, num_mt_runs = 0, failed_custom = 0, \
@@ -356,9 +355,9 @@ def qc_csr(
     cdef bint has_custom_filter = custom_filter is not None, \
         do_mito = mt_genes is not None, has_canonical_format = True, \
         has_sorted_indices = True
-    cdef vector[signed_integer] mt_starts_buffer, mt_ends_buffer
+    cdef vector[int] mt_starts_buffer, mt_ends_buffer
     cdef numa_vector[unsigned] thread_stats_buffer
-    cdef signed_integer[::1] mt_starts = None, mt_ends = None
+    cdef int[::1] mt_starts = None, mt_ends = None
     cdef unsigned[::1] thread_stats
 
     if num_cells == 0:
@@ -367,8 +366,8 @@ def qc_csr(
     if do_mito:
         mt_starts_buffer.resize(max_mt_runs)
         mt_ends_buffer.resize(max_mt_runs)
-        mt_starts = <signed_integer[:max_mt_runs]> mt_starts_buffer.data()
-        mt_ends = <signed_integer[:max_mt_runs]> mt_ends_buffer.data()
+        mt_starts = <int[:max_mt_runs]> mt_starts_buffer.data()
+        mt_ends = <int[:max_mt_runs]> mt_ends_buffer.data()
         num_mt_runs = _extract_mt_runs(mt_genes, mt_starts, mt_ends)
 
     num_threads = min(num_threads, num_cells)
@@ -415,13 +414,40 @@ def qc_csr(
             has_sorted_indices)
 
 
+def qc_csr(const unsigned_numeric[::1] data,
+           const indices_type[::1] indices,
+           const int[::1] indptr32,
+           const long long[::1] indptr64,
+           const unsigned char[::1] custom_filter,
+           const unsigned char[::1] mt_genes,
+           const float max_mito_fraction,
+           const unsigned long long min_genes,
+           const unsigned long long min_counts,
+           const int MALAT1_index,
+           const bint is_sorted,
+           const bint check_sorted,
+           const bint exact_counts,
+           char[::1] mask,
+           unsigned num_threads):
+    if sizeof(indices_type) == 8 or indptr32 is None:
+        return _qc_csr(data, indices, indptr64, custom_filter, mt_genes,
+                       max_mito_fraction, min_genes, min_counts, MALAT1_index,
+                       is_sorted, check_sorted, exact_counts, mask,
+                       num_threads)
+    else:
+        return _qc_csr(data, indices, indptr32, custom_filter, mt_genes,
+                       max_mito_fraction, min_genes, min_counts, MALAT1_index,
+                       is_sorted, check_sorted, exact_counts, mask,
+                       num_threads)
+
+
 cdef void _qc_metrics_csr_range(
         const unsigned_numeric[::1] data,
-        const signed_integer[::1] indices,
-        const signed_integer[::1] indptr,
+        const indices_type[::1] indices,
+        const indptr_type[::1] indptr,
         const unsigned char[::1] mt_genes,
-        const signed_integer[::1] mt_starts,
-        const signed_integer[::1] mt_ends,
+        const int[::1] mt_starts,
+        const int[::1] mt_ends,
         const unsigned num_mt_runs,
         const bint is_sorted,
         const bint check_sorted,
@@ -459,25 +485,24 @@ cdef void _qc_metrics_csr_range(
     thread_flags[2 * thread_index + 1] = 0 if local_sorted else 1
 
 
-def qc_metrics_csr(
-        const unsigned_numeric[::1] data,
-        const signed_integer[::1] indices,
-        const signed_integer[::1] indptr,
-        const unsigned char[::1] mt_genes,
-        const bint is_sorted,
-        const bint check_sorted,
-        unsigned[::1] num_counts,
-        unsigned[::1] num_genes_per_cell,
-        float[::1] mito_fraction,
-        unsigned num_threads):
+cdef tuple _qc_metrics_csr(const unsigned_numeric[::1] data,
+                           const indices_type[::1] indices,
+                           const indptr_type[::1] indptr,
+                           const unsigned char[::1] mt_genes,
+                           const bint is_sorted,
+                           const bint check_sorted,
+                           unsigned[::1] num_counts,
+                           unsigned[::1] num_genes_per_cell,
+                           float[::1] mito_fraction,
+                           unsigned num_threads):
 
     cdef unsigned thread_index, start_row, end_row, num_mt_runs, \
         max_mt_runs = 64
     cdef unsigned long long num_cells = indptr.shape[0] - 1
     cdef bint has_canonical_format = True, has_sorted_indices = True
-    cdef vector[signed_integer] mt_starts_buffer, mt_ends_buffer
+    cdef vector[int] mt_starts_buffer, mt_ends_buffer
     cdef numa_vector[unsigned] thread_flags_buffer
-    cdef signed_integer[::1] mt_starts, mt_ends
+    cdef int[::1] mt_starts, mt_ends
     cdef unsigned[::1] thread_flags
 
     if num_cells == 0:
@@ -485,8 +510,8 @@ def qc_metrics_csr(
 
     mt_starts_buffer.resize(max_mt_runs)
     mt_ends_buffer.resize(max_mt_runs)
-    mt_starts = <signed_integer[:max_mt_runs]> mt_starts_buffer.data()
-    mt_ends = <signed_integer[:max_mt_runs]> mt_ends_buffer.data()
+    mt_starts = <int[:max_mt_runs]> mt_starts_buffer.data()
+    mt_ends = <int[:max_mt_runs]> mt_ends_buffer.data()
     num_mt_runs = _extract_mt_runs(mt_genes, mt_starts, mt_ends)
 
     num_threads = min(num_threads, num_cells)
@@ -519,10 +544,31 @@ def qc_metrics_csr(
     return has_canonical_format, has_sorted_indices
 
 
+def qc_metrics_csr(const unsigned_numeric[::1] data,
+                   const indices_type[::1] indices,
+                   const int[::1] indptr32,
+                   const long long[::1] indptr64,
+                   const unsigned char[::1] mt_genes,
+                   const bint is_sorted,
+                   const bint check_sorted,
+                   unsigned[::1] num_counts,
+                   unsigned[::1] num_genes_per_cell,
+                   float[::1] mito_fraction,
+                   unsigned num_threads):
+    if sizeof(indices_type) == 8 or indptr32 is None:
+        return _qc_metrics_csr(data, indices, indptr64, mt_genes, is_sorted,
+                               check_sorted, num_counts, num_genes_per_cell,
+                               mito_fraction, num_threads)
+    else:
+        return _qc_metrics_csr(data, indices, indptr32, mt_genes, is_sorted,
+                               check_sorted, num_counts, num_genes_per_cell,
+                               mito_fraction, num_threads)
+
+
 cdef void _qc_csc_accumulate(
         const unsigned_numeric[::1] data,
-        const signed_integer[::1] indices,
-        const signed_integer[::1] indptr,
+        const indices_type[::1] indices,
+        const indptr_type[::1] indptr,
         const unsigned char[::1] mt_genes,
         const unsigned MALAT1_index,
         const bint do_MALAT1,
@@ -543,7 +589,7 @@ cdef void _qc_csc_accumulate(
 
     cdef unsigned gene, value, stats_offset, tile_size = 4096
     cdef unsigned long long col_start, col_end, tile_start, tile_end, cell
-    cdef signed_integer cell_index
+    cdef indices_type cell_index
     cdef bint is_mt, tile_canonical = True, tile_sorted = True, \
         local_canonical = True, local_sorted = True
 
@@ -715,8 +761,8 @@ cdef void _qc_csc_reduce_range(
 
 cdef void _qc_csc_parallel(
         const unsigned_numeric[::1] data,
-        const signed_integer[::1] indices,
-        const signed_integer[::1] indptr,
+        const indices_type[::1] indices,
+        const indptr_type[::1] indptr,
         const unsigned char[::1] custom_filter,
         const unsigned char[::1] mt_genes,
         const float max_mito_fraction,
@@ -777,23 +823,22 @@ cdef void _qc_csc_parallel(
             mito_fraction, thread_stats, thread_index)
 
 
-def qc_csc(
-        const unsigned_numeric[::1] data,
-        const signed_integer[::1] indices,
-        const signed_integer[::1] indptr,
-        const unsigned char[::1] custom_filter,
-        const unsigned char[::1] mt_genes,
-        const float max_mito_fraction,
-        const unsigned long long min_genes,
-        const unsigned long long min_counts,
-        const unsigned MALAT1_index,
-        const bint do_MALAT1,
-        const bint check_sorted,
-        char[::1] mask,
-        unsigned[::1] num_counts,
-        unsigned[::1] num_genes_per_cell,
-        float[::1] mito_fraction,
-        unsigned num_threads):
+cdef tuple _qc_csc(const unsigned_numeric[::1] data,
+                   const indices_type[::1] indices,
+                   const indptr_type[::1] indptr,
+                   const unsigned char[::1] custom_filter,
+                   const unsigned char[::1] mt_genes,
+                   const float max_mito_fraction,
+                   const unsigned long long min_genes,
+                   const unsigned long long min_counts,
+                   const unsigned MALAT1_index,
+                   const bint do_MALAT1,
+                   const bint check_sorted,
+                   char[::1] mask,
+                   unsigned[::1] num_counts,
+                   unsigned[::1] num_genes_per_cell,
+                   float[::1] mito_fraction,
+                   unsigned num_threads):
 
     cdef unsigned thread_index, local_failed_custom, local_failed_MALAT1, \
         local_num_passed, stats_offset, start_col, end_col, gene, \
@@ -1035,3 +1080,33 @@ def qc_csc(
             has_sorted_indices = False
     return failed_custom, failed_mito, failed_genes, failed_counts, \
         failed_MALAT1, num_passed, has_canonical_format, has_sorted_indices
+
+
+
+def qc_csc(const unsigned_numeric[::1] data,
+           const indices_type[::1] indices,
+           const int[::1] indptr32,
+           const long long[::1] indptr64,
+           const unsigned char[::1] custom_filter,
+           const unsigned char[::1] mt_genes,
+           const float max_mito_fraction,
+           const unsigned long long min_genes,
+           const unsigned long long min_counts,
+           const unsigned MALAT1_index,
+           const bint do_MALAT1,
+           const bint check_sorted,
+           char[::1] mask,
+           unsigned[::1] num_counts,
+           unsigned[::1] num_genes_per_cell,
+           float[::1] mito_fraction,
+           unsigned num_threads):
+    if sizeof(indices_type) == 8 or indptr32 is None:
+        return _qc_csc(data, indices, indptr64, custom_filter, mt_genes,
+                       max_mito_fraction, min_genes, min_counts, MALAT1_index,
+                       do_MALAT1, check_sorted, mask, num_counts,
+                       num_genes_per_cell, mito_fraction, num_threads)
+    else:
+        return _qc_csc(data, indices, indptr32, custom_filter, mt_genes,
+                       max_mito_fraction, min_genes, min_counts, MALAT1_index,
+                       do_MALAT1, check_sorted, mask, num_counts,
+                       num_genes_per_cell, mito_fraction, num_threads)

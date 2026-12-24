@@ -26,7 +26,7 @@ from libc.string cimport memcpy, memset
 from libcpp.utility cimport pair
 from .cyutils cimport atomic_or, get_thread_offset, lower_bound, sort
 from .numa cimport numa_num_sockets, numa_vector, uninitialized_vector
-from .types cimport signed_integer, unsigned_, unsigned_code, \
+from .types cimport indices_type, indptr_type, unsigned_, unsigned_code, \
     unsigned_integer, unsigned_long_long_, unsigned_numeric, unsigned_total
 
 
@@ -51,7 +51,7 @@ cdef inline unsigned _num_row_blocks(const unsigned num_cells,
 
 cdef unsigned _bucket_cells_by_group(
         const int[::1] group_map,
-        const signed_integer[::1] indptr,
+        const indptr_type[::1] indptr,
         const unsigned num_groups,
         const unsigned max_extra_buckets,
         uninitialized_vector[unsigned]& cell_map,
@@ -148,7 +148,7 @@ cdef unsigned _bucket_cells_by_group(
 
 
 cdef unsigned _plan_csr_buckets(
-        const signed_integer[::1] indptr,
+        const indptr_type[::1] indptr,
         const unsigned[::1] cell_map,
         const unsigned[::1] bucket_offsets,
         const unsigned[::1] bucket_group,
@@ -250,8 +250,8 @@ cdef unsigned _plan_csr_buckets(
 
 cdef inline void _accumulate_bucket_csr(
         const unsigned_numeric[::1] data,
-        const signed_integer[::1] indices,
-        const signed_integer[::1] indptr,
+        const indices_type[::1] indices,
+        const indptr_type[::1] indptr,
         const unsigned[::1] cell_map,
         const unsigned start,
         const unsigned end,
@@ -273,8 +273,8 @@ cdef inline void _accumulate_bucket_csr(
 
 
 cdef void _groupby_bucketed_csr(const unsigned_numeric[::1] data,
-                                const signed_integer[::1] indices,
-                                const signed_integer[::1] indptr,
+                                const indices_type[::1] indices,
+                                const indptr_type[::1] indptr,
                                 const int[::1] group_map,
                                 unsigned_total[:, ::1] output,
                                 unsigned num_threads) except *:
@@ -300,9 +300,10 @@ cdef void _groupby_bucketed_csr(const unsigned_numeric[::1] data,
     cdef unsigned_total[:, ::1] split_output, extra_output
 
     # Allow extra per-socket buckets only while their scratch output rows stay
-    # within 1/64 of the input matrix's memory footprint
+    # within 1/64 of the input matrix's memory footprint (counting `indices` as
+    # if they were as wide as `indptr`)
     matrix_bytes = \
-        <unsigned long long> indices.shape[0] * sizeof(signed_integer)
+        <unsigned long long> indices.shape[0] * sizeof(indptr_type)
     if unsigned_total is unsigned_long_long_:
         matrix_bytes += \
             <unsigned long long> data.shape[0] * sizeof(unsigned_numeric)
@@ -886,15 +887,15 @@ def count_groups(const unsigned_code[::1] codes,
                         break
 
 
-def groupby_gene_subset_csc(const unsigned_numeric[::1] data,
-                            const signed_integer[::1] indices,
-                            const signed_integer[::1] indptr,
-                            const int[::1] group_map,
-                            const unsigned[::1] gene_map,
-                            const bint is_sorted,
-                            unsigned[:, ::1] nnz,
-                            double[:, ::1] total,
-                            unsigned num_threads):
+cdef void _groupby_gene_subset_csc(const unsigned_numeric[::1] data,
+                                   const indices_type[::1] indices,
+                                   const indptr_type[::1] indptr,
+                                   const int[::1] group_map,
+                                   const unsigned[::1] gene_map,
+                                   const bint is_sorted,
+                                   unsigned[:, ::1] nnz,
+                                   double[:, ::1] total,
+                                   unsigned num_threads) noexcept:
     # Aggregate detection counts and (when `total` is provided) expression sums
     # for a subset of genes in a CSC matrix. Expression sums accumulate within
     # the same fixed row blocks as `groupby_gene_subset_csr` so floating-point
@@ -908,7 +909,7 @@ def groupby_gene_subset_csc(const unsigned_numeric[::1] data,
     cdef int mapped_group
     cdef double sum_value
     cdef bint has_total = total is not None
-    cdef const signed_integer* base
+    cdef const indices_type* base
     cdef uninitialized_vector[long long] prefix_buffer
     cdef uninitialized_vector[unsigned] block_nnz_buffer
     cdef uninitialized_vector[double] block_total_buffer
@@ -973,10 +974,10 @@ def groupby_gene_subset_csc(const unsigned_numeric[::1] data,
                 base = &indices[0]
                 block_position = lower_bound(
                     base + column_start, base + column_end,
-                    <signed_integer> block_start) - base
+                    <int> block_start) - base
                 block_position_end = lower_bound(
                     base + block_position, base + column_end,
-                    <signed_integer> block_end) - base
+                    <int> block_end) - base
                 for position in range(block_position, block_position_end):
                     mapped_group = group_map[indices[position]]
                     if mapped_group >= 0:
@@ -1014,43 +1015,63 @@ def groupby_gene_subset_csc(const unsigned_numeric[::1] data,
                 total[group, column_index] = sum_value
 
 
-def groupby_gene_subset_csr(const unsigned_numeric[::1] data,
-                            const signed_integer[::1] indices,
-                            const signed_integer[::1] indptr,
+def groupby_gene_subset_csc(const unsigned_numeric[::1] data,
+                            const indices_type[::1] indices,
+                            const int[::1] indptr32,
+                            const long long[::1] indptr64,
                             const int[::1] group_map,
                             const unsigned[::1] gene_map,
-                            const unsigned num_total_genes,
                             const bint is_sorted,
                             unsigned[:, ::1] nnz,
                             double[:, ::1] total,
                             unsigned num_threads):
+    if sizeof(indices_type) == 8 or indptr32 is None:
+        _groupby_gene_subset_csc(data, indices, indptr64, group_map, gene_map,
+                                 is_sorted, nnz, total, num_threads)
+    else:
+        _groupby_gene_subset_csc(data, indices, indptr32, group_map, gene_map,
+                                 is_sorted, nnz, total, num_threads)
+
+
+cdef void _groupby_gene_subset_csr(const unsigned_numeric[::1] data,
+                                   const indices_type[::1] indices,
+                                   const indptr_type[::1] indptr,
+                                   const int[::1] group_map,
+                                   const unsigned[::1] gene_map,
+                                   const unsigned num_total_genes,
+                                   const bint is_sorted,
+                                   unsigned[:, ::1] nnz,
+                                   double[:, ::1] total,
+                                   unsigned num_threads) noexcept:
     # Aggregate detection counts and (when `total` is provided) expression sums
     # for a subset of genes in a CSR matrix. For sorted rows with many more
     # non-zeros than requested genes (`> 64 * len(gene_map)`), binary-search
     # each target gene directly; otherwise scan the row with an L1-resident
     # gene bitset.
-    cdef unsigned num_blocks, active_threads, k, column, block, block_end, \
+    cdef unsigned num_blocks, active_threads, k, block, block_end, \
         thread_index, start_block, end_block, block_start, row, \
         output_column, group, num_cells = group_map.shape[0], \
         num_genes = gene_map.shape[0], \
         num_words = (num_total_genes + 63) / 64, num_groups = nnz.shape[0], \
         pair_size = num_groups * num_genes
-    cdef signed_integer min_column, max_column, target
-    cdef unsigned long long row_start, row_end, position, range_end, j, \
-        count_sum
+    cdef int min_column, max_column, target
+    # `column` is 64-bit because GCC adds an extra shift to `column / 64` when
+    # `column` is 32-bit and `indices` is `uint16`
+    cdef unsigned long long column, row_start, row_end, position, range_end, \
+        j, count_sum
     cdef int mapped_group, mapped_column
     cdef double sum_value
     cdef bint clamp_range, has_total = total is not None
-    cdef const signed_integer* base
+    cdef const indices_type* base
     cdef uninitialized_vector[index_pair] sorted_genes
-    cdef uninitialized_vector[signed_integer] target_columns_buffer
+    cdef uninitialized_vector[int] target_columns_buffer
     cdef uninitialized_vector[unsigned] target_positions_buffer, \
         thread_nnz_buffer
     cdef uninitialized_vector[int] column_to_position_buffer
     cdef uninitialized_vector[unsigned long long] bitset_buffer
     cdef uninitialized_vector[long long] block_prefix_buffer
     cdef uninitialized_vector[double] block_total_buffer
-    cdef signed_integer[::1] target_columns
+    cdef int[::1] target_columns
     cdef unsigned[::1] target_positions
     cdef int[::1] column_to_position
     cdef unsigned long long[::1] gene_bitset
@@ -1066,7 +1087,7 @@ def groupby_gene_subset_csr(const unsigned_numeric[::1] data,
 
     sorted_genes.resize(num_genes)
     target_columns_buffer.resize(num_genes)
-    target_columns = <signed_integer[:num_genes]> target_columns_buffer.data()
+    target_columns = <int[:num_genes]> target_columns_buffer.data()
     target_positions_buffer.resize(num_genes)
     target_positions = <unsigned[:num_genes]> target_positions_buffer.data()
     column_to_position_buffer.resize(num_total_genes)
@@ -1213,11 +1234,32 @@ def groupby_gene_subset_csr(const unsigned_numeric[::1] data,
                     total[group, k] = sum_value
 
 
-def groupby_getnnz_csc(const signed_integer[::1] indices,
-                       const signed_integer[::1] indptr,
-                       const int[::1] group_map,
-                       unsigned[:, ::1] nnz,
-                       unsigned num_threads):
+def groupby_gene_subset_csr(const unsigned_numeric[::1] data,
+                            const indices_type[::1] indices,
+                            const int[::1] indptr32,
+                            const long long[::1] indptr64,
+                            const int[::1] group_map,
+                            const unsigned[::1] gene_map,
+                            const unsigned num_total_genes,
+                            const bint is_sorted,
+                            unsigned[:, ::1] nnz,
+                            double[:, ::1] total,
+                            unsigned num_threads):
+    if sizeof(indices_type) == 8 or indptr32 is None:
+        _groupby_gene_subset_csr(data, indices, indptr64, group_map, gene_map,
+                                 num_total_genes, is_sorted, nnz, total,
+                                 num_threads)
+    else:
+        _groupby_gene_subset_csr(data, indices, indptr32, group_map, gene_map,
+                                 num_total_genes, is_sorted, nnz, total,
+                                 num_threads)
+
+
+cdef void _groupby_getnnz_csc(const indices_type[::1] indices,
+                              const indptr_type[::1] indptr,
+                              const int[::1] group_map,
+                              unsigned[:, ::1] nnz,
+                              unsigned num_threads) noexcept:
     cdef unsigned thread_index, start_column, end_column, column, \
         num_columns = nnz.shape[1]
     cdef int group
@@ -1236,16 +1278,29 @@ def groupby_getnnz_csc(const signed_integer[::1] indices,
                     nnz[group, column] += 1
 
 
-def groupby_getnnz_csr(const signed_integer[::1] indices,
-                       const signed_integer[::1] indptr,
+def groupby_getnnz_csc(const indices_type[::1] indices,
+                       const int[::1] indptr32,
+                       const long long[::1] indptr64,
                        const int[::1] group_map,
                        unsigned[:, ::1] nnz,
                        unsigned num_threads):
+    if sizeof(indices_type) == 8 or indptr32 is None:
+        _groupby_getnnz_csc(indices, indptr64, group_map, nnz, num_threads)
+    else:
+        _groupby_getnnz_csc(indices, indptr32, group_map, nnz, num_threads)
+
+
+cdef void _groupby_getnnz_csr(const indices_type[::1] indices,
+                              const indptr_type[::1] indptr,
+                              const int[::1] group_map,
+                              unsigned[:, ::1] nnz,
+                              unsigned num_threads) except *:
     # Accumulate per-group gene detection counts (expects `nnz` to be
     # zero-initialized). When there are at most 32 groups and per-thread count
-    # tables stay within 1/64 of `indices`, scan rows sequentially in memory
-    # order into private per-thread tables (avoiding cell bucketing and random
-    # row jumps). Otherwise fall back to the shared bucketed CSR path.
+    # tables stay within 1/64 of `indices` (if they were as wide as `indptr`),
+    # scan rows sequentially in memory order into private per-thread tables
+    # (avoiding cell bucketing and random row jumps). Otherwise fall back to
+    # the shared bucketed CSR path.
     cdef unsigned active_threads, row, thread_index, start, end, slot, \
         num_chunks, total_tasks, reduce_threads, task_start, task_end, task, \
         group, num_rows = indptr.shape[0] - 1, num_groups = nnz.shape[0], \
@@ -1275,7 +1330,7 @@ def groupby_getnnz_csr(const signed_integer[::1] indices,
     direct_scratch_bytes = <unsigned long long> active_threads * num_groups * \
         num_genes * sizeof(unsigned)
     indices_bytes = \
-        <unsigned long long> indices.shape[0] * sizeof(signed_integer)
+        <unsigned long long> indices.shape[0] * sizeof(indptr_type)
     if num_groups <= max_direct_groups and \
             direct_scratch_bytes <= indices_bytes / scratch_budget_divisor:
         thread_nnz_buffer = numa_vector[unsigned_](active_threads)
@@ -1318,12 +1373,24 @@ def groupby_getnnz_csr(const signed_integer[::1] indices,
         no_data, indices, indptr, group_map, nnz, num_threads)
 
 
-def groupby_sum_csc(const unsigned_numeric[::1] data,
-                    const signed_integer[::1] indices,
-                    const signed_integer[::1] indptr,
-                    const int[::1] group_map,
-                    unsigned long long[:, ::1] result,
-                    unsigned num_threads):
+def groupby_getnnz_csr(const indices_type[::1] indices,
+                       const int[::1] indptr32,
+                       const long long[::1] indptr64,
+                       const int[::1] group_map,
+                       unsigned[:, ::1] nnz,
+                       unsigned num_threads):
+    if sizeof(indices_type) == 8 or indptr32 is None:
+        _groupby_getnnz_csr(indices, indptr64, group_map, nnz, num_threads)
+    else:
+        _groupby_getnnz_csr(indices, indptr32, group_map, nnz, num_threads)
+
+
+cdef void _groupby_sum_csc(const unsigned_numeric[::1] data,
+                           const indices_type[::1] indices,
+                           const indptr_type[::1] indptr,
+                           const int[::1] group_map,
+                           unsigned long long[:, ::1] result,
+                           unsigned num_threads) noexcept:
     cdef unsigned thread_index, start_column, end_column, gene, \
         num_genes = result.shape[1]
     cdef int group
@@ -1347,11 +1414,31 @@ def groupby_sum_csc(const unsigned_numeric[::1] data,
                     result[group, gene] += value
 
 
-def groupby_sum_csr(const unsigned_numeric[::1] data,
-                    const signed_integer[::1] indices,
-                    const signed_integer[::1] indptr,
+def groupby_sum_csc(const unsigned_numeric[::1] data,
+                    const indices_type[::1] indices,
+                    const int[::1] indptr32,
+                    const long long[::1] indptr64,
                     const int[::1] group_map,
                     unsigned long long[:, ::1] result,
                     unsigned num_threads):
-    _groupby_bucketed_csr(
-        data, indices, indptr, group_map, result, num_threads)
+    if sizeof(indices_type) == 8 or indptr32 is None:
+        _groupby_sum_csc(data, indices, indptr64, group_map, result,
+                         num_threads)
+    else:
+        _groupby_sum_csc(data, indices, indptr32, group_map, result,
+                         num_threads)
+
+
+def groupby_sum_csr(const unsigned_numeric[::1] data,
+                    const indices_type[::1] indices,
+                    const int[::1] indptr32,
+                    const long long[::1] indptr64,
+                    const int[::1] group_map,
+                    unsigned long long[:, ::1] result,
+                    unsigned num_threads):
+    if sizeof(indices_type) == 8 or indptr32 is None:
+        _groupby_bucketed_csr(
+            data, indices, indptr64, group_map, result, num_threads)
+    else:
+        _groupby_bucketed_csr(
+            data, indices, indptr32, group_map, result, num_threads)

@@ -8,7 +8,7 @@ from .cyutils cimport abs, ceil, floor, get_thread_offset, \
     get_thread_offset_indptr, log10, lower_bound, nth_element, pow, sort, \
     sqrt, upper_bound
 from .numa cimport numa_num_sockets, numa_vector, uninitialized_vector
-from .types cimport signed_integer, unsigned_, unsigned_code, \
+from .types cimport indices_type, indptr_type, unsigned_, unsigned_code, \
     unsigned_short_, unsigned_long_long_, unsigned_numeric
 
 
@@ -305,7 +305,7 @@ cdef int fit_loess_for_batch(unsigned long long[:, :, ::1] sums,
 
 
 cdef inline void accumulate_pass1(const unsigned_numeric[::1] data,
-                                  const signed_integer[::1] indices,
+                                  const indices_type[::1] indices,
                                   const long long start,
                                   const long long end,
                                   const unsigned row,
@@ -325,7 +325,7 @@ cdef inline void accumulate_pass1(const unsigned_numeric[::1] data,
 
 
 cdef inline void accumulate_pass2(const unsigned_numeric[::1] data,
-                                  const signed_integer[::1] indices,
+                                  const indices_type[::1] indices,
                                   const long long start,
                                   const long long end,
                                   const unsigned row,
@@ -381,7 +381,7 @@ cdef inline void combine_sums(unsigned long long[:, :, ::1] sums,
 
 cdef inline void scan_csc_column(
         const unsigned_numeric[::1] data,
-        const signed_integer[::1] indices,
+        const indices_type[::1] indices,
         const long long col_start,
         const long long col_end,
         const unsigned gene,
@@ -588,21 +588,21 @@ def group_cells_by_batch(const unsigned_code[::1] codes,
     return num_batches, num_segments
 
 
-def hvg(const unsigned_numeric[::1] data,
-        const signed_integer[::1] indices,
-        const signed_integer[::1] indptr,
-        const unsigned char[::1] QC_mask,
-        const unsigned[::1] batch_num_cells,
-        const unsigned[::1] segment_offsets,
-        const unsigned[::1] segment_batch,
-        const unsigned[::1] cell_map,
-        const bint is_csr,
-        const unsigned max_chunk_batches,
-        const double span,
-        float[:, ::1] norm_gene_vars,
-        unsigned long long[::1] nonzero_count,
-        unsigned char[::1] any_variable,
-        unsigned num_threads):
+cdef void _hvg(const unsigned_numeric[::1] data,
+               const indices_type[::1] indices,
+               const indptr_type[::1] indptr,
+               const unsigned char[::1] QC_mask,
+               const unsigned[::1] batch_num_cells,
+               const unsigned[::1] segment_offsets,
+               const unsigned[::1] segment_batch,
+               const unsigned[::1] cell_map,
+               const bint is_csr,
+               const unsigned max_chunk_batches,
+               const double span,
+               float[:, ::1] norm_gene_vars,
+               unsigned long long[::1] nonzero_count,
+               unsigned char[::1] any_variable,
+               unsigned num_threads) except *:
     """
     Compute per-batch normalized gene variances, total detected cell counts,
     and non-constant gene indicators for a CSR or CSC dataset.
@@ -1022,6 +1022,34 @@ def hvg(const unsigned_numeric[::1] data,
             (' in at least one batch' if num_batches > 1 else '') +
             ('; increase span' if status == 3 else ''))
         raise ValueError(error_message)
+
+
+def hvg(const unsigned_numeric[::1] data,
+        const indices_type[::1] indices,
+        const int[::1] indptr32,
+        const long long[::1] indptr64,
+        const unsigned char[::1] QC_mask,
+        const unsigned[::1] batch_num_cells,
+        const unsigned[::1] segment_offsets,
+        const unsigned[::1] segment_batch,
+        const unsigned[::1] cell_map,
+        const bint is_csr,
+        const unsigned max_chunk_batches,
+        const double span,
+        float[:, ::1] norm_gene_vars,
+        unsigned long long[::1] nonzero_count,
+        unsigned char[::1] any_variable,
+        unsigned num_threads):
+    if sizeof(indices_type) == 8 or indptr32 is None:
+        _hvg(data, indices, indptr64, QC_mask, batch_num_cells,
+             segment_offsets, segment_batch, cell_map, is_csr,
+             max_chunk_batches, span, norm_gene_vars, nonzero_count,
+             any_variable, num_threads)
+    else:
+        _hvg(data, indices, indptr32, QC_mask, batch_num_cells,
+             segment_offsets, segment_batch, cell_map, is_csr,
+             max_chunk_batches, span, norm_gene_vars, nonzero_count,
+             any_variable, num_threads)
 
 
 def rank_hvgs(const float[:, ::1] norm_gene_vars,

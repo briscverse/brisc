@@ -52,6 +52,8 @@ Manipulation
    SingleCell.subsample_var
    SingleCell.tocsr
    SingleCell.tocsc
+   SingleCell.expand_indices
+   SingleCell.shrink_indices
    SingleCell.copy
    SingleCell.concat_obs
    SingleCell.concat_var

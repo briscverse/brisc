@@ -2,7 +2,8 @@ from cython.parallel cimport parallel, prange, threadid
 from libc.string cimport memcpy
 from .cyutils cimport get_thread_offset
 from .numa cimport numa_vector, uninitialized_vector
-from .types cimport signed_integer, unsigned_long_long_, unsigned_numeric
+from .types cimport indices_type, indptr_type, unsigned_long_long_, \
+    unsigned_numeric
 
 
 cdef extern from *:
@@ -130,7 +131,7 @@ cdef inline float fixed_point_mean(const unsigned long long* sums,
 
 
 def normalize_csr(const unsigned_numeric[::1] data,
-                  const signed_integer[::1] indptr,
+                  const indptr_type[::1] indptr,
                   char[::1] QC_column,
                   float[::1] normalized_data,
                   const unsigned long long num_cells,
@@ -361,7 +362,7 @@ def normalize_csr(const unsigned_numeric[::1] data,
 
 
 def normalize_csc(const unsigned_numeric[::1] data,
-                  const signed_integer[::1] indices,
+                  const indices_type[::1] indices,
                   char[::1] QC_column,
                   float[::1] normalized_data,
                   const unsigned long long num_cells,

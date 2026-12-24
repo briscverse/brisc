@@ -1,7 +1,7 @@
 from libc.limits cimport UINT_MAX
 from libc.math cimport M_PI
 from libcpp.vector cimport vector
-from .types cimport signed_integer, unsigned_long_long_
+from .types cimport indptr_type, unsigned_long_long_
 
 
 # Cython's `libcpp.cmath` and `libcpp.algorithm` declare every function
@@ -247,6 +247,16 @@ cdef extern from * nogil:
     unsigned count_trailing_zeros(unsigned long long x) noexcept
 
 
+cdef void copy_cast_to(char* dest,
+                       const char dest_kind,
+                       const unsigned dest_size,
+                       const char* src,
+                       const char src_kind,
+                       const unsigned src_size,
+                       const unsigned long long n,
+                       const long long offset) noexcept nogil
+
+
 cdef void dgemm(const char transa,
                 const char transb,
                 const int m,
@@ -306,7 +316,7 @@ cdef void dtrsm(const char side,
 
 
 cdef inline (unsigned, unsigned) get_thread_offset(
-        const signed_integer[::1] indptr,
+        const indptr_type[::1] indptr,
         const unsigned thread_index,
         const unsigned num_threads) noexcept nogil:
     # A helper function for load-balancing parallel iteration over sparse
@@ -344,7 +354,7 @@ cdef inline (unsigned, unsigned) get_thread_offset_indptr(
     return get_thread_offset(indptr64, thread_index, num_threads)
 
 
-cdef inline void get_thread_offsets(const signed_integer[::1] indptr,
+cdef inline void get_thread_offsets(const indptr_type[::1] indptr,
                                     unsigned* thread_offsets,
                                     const unsigned num_threads) noexcept nogil:
     # A variant of `get_thread_offset()` that gets the start and end row (for

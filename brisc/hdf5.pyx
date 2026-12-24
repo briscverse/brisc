@@ -9,7 +9,7 @@ from cython.parallel cimport parallel, prange, threadid
 from libc.stdlib cimport calloc, free
 from libc.string cimport memcmp, memcpy, memset
 from libcpp.vector cimport vector
-from .cyutils cimport SigintChecker, sort
+from .cyutils cimport SigintChecker, copy_cast_to, sort
 from .numa cimport uninitialized_vector
 from .types cimport unsigned_code, unsigned_integer
 
@@ -1082,13 +1082,15 @@ cdef bint apply_filters(
 
 # A read of `size` bytes. If `itemsize > 1`, the bytes are shuffled: the first
 # byte of each element is at `file_offset`, the second is `stride` bytes later,
-# and so on.
+# and so on. If `indices_itemsize > 0`, the bytes are integers of this size,
+# and must be converted to 16-bit.
 cdef struct ReadTask:
     char* destination
     unsigned long long file_offset
     unsigned long long size
     unsigned long long stride
     unsigned itemsize
+    unsigned indices_itemsize
 
 
 cdef struct ChunkedDataset:
@@ -1096,6 +1098,7 @@ cdef struct ChunkedDataset:
     unsigned ndim
     unsigned num_filters
     bint full_width
+    bint shrink_indices
     unsigned long long itemsize
     unsigned long long raw_chunk_size
     unsigned long long[8] shape
@@ -1287,23 +1290,29 @@ cdef void read_piece(
         const unsigned long long max_read_size,
         atomic_int& error,
         SigintChecker checker) noexcept nogil:
-    # Read part of an uncompressed dataset, unshuffling it if necessary
-    cdef unsigned byte_index
-    cdef unsigned long long num_elements = task.size / task.itemsize
+    # Read part of an uncompressed dataset, unshuffling it and/or converting it
+    # to 16-bit if necessary. If both, only read each element's first two bytes
+    cdef unsigned byte_index, num_bytes = 2 \
+        if task.itemsize > 1 and task.indices_itemsize > 0 else task.itemsize
+    cdef unsigned long long num_elements = task.size / task.itemsize, \
+        size = num_elements * num_bytes
     cdef char* target = task.destination
-    if task.itemsize > 1:
-        if buffer.size() < task.size and not buffer.try_resize(task.size):
+    if num_bytes > 1 or task.indices_itemsize > 0:
+        if buffer.size() < size and not buffer.try_resize(size):
             error.exchange(-5)
             return
         target = <char*> buffer.data()
-    for byte_index in range(task.itemsize):
+    for byte_index in range(num_bytes):
         if not pread_all(fd, target + byte_index * num_elements, num_elements,
                          task.file_offset + byte_index * task.stride,
                          max_read_size, error, checker):
             return
-    if task.itemsize > 1:
+    if num_bytes > 1:
         unshuffle_items(buffer.data(), <unsigned char*> task.destination,
-                        num_elements, task.itemsize)
+                        num_elements, num_bytes)
+    elif task.indices_itemsize > 0:
+        copy_cast_to(task.destination, c'u', 2, <char*> buffer.data(), c'u',
+                     task.indices_itemsize, size / task.indices_itemsize, 0)
 
 
 cdef void read_chunk_run(
@@ -1337,6 +1346,7 @@ cdef void read_chunk_run(
         # Decompress directly into the dataset if the chunk maps to a
         # contiguous region of it, and otherwise into a temporary buffer
         is_contiguous = dataset.full_width and \
+            not dataset.shrink_indices and \
             task.origin[0] + dataset.chunk_shape[0] <= dataset.shape[0]
         if is_contiguous:
             output = dataset.destination + task.origin[0] * (
@@ -1354,8 +1364,20 @@ cdef void read_chunk_run(
                 dataset.filter_params, task.filter_mask):
             error.exchange(-2)
             return
-        if not is_contiguous:
+        if dataset.shrink_indices:
+            copy_cast_to(<char*> dataset.destination + task.origin[0] * 2,
+                         c'u', 2, <char*> output, c'u', dataset.itemsize,
+                         min(dataset.chunk_shape[0],
+                             dataset.shape[0] - task.origin[0]), 0)
+        elif not is_contiguous:
             copy_chunk(output, dataset[0], task.origin)
+
+
+cdef inline unsigned long long get_output_size(
+        const ReadTask& task) noexcept nogil:
+    # The number of bytes `task` will write to its destination
+    return task.size if task.indices_itemsize == 0 else \
+        task.size / task.indices_itemsize * 2
 
 
 cdef inline unsigned long long get_piece_size(
@@ -1444,23 +1466,30 @@ cdef void read_datasets(
         is_shuffled = dataset.num_filters == 1 and \
             dataset.filter_ids[0] == 2 and task.filter_mask == 0 and \
             row_size % dataset.filter_params[0] == 0 and \
+            (not dataset.shrink_indices or
+             dataset.filter_params[0] == dataset.itemsize) and \
             task.stored_size > piece_size
         if (dataset.num_filters == 0 or is_shuffled) and \
                 dataset.full_width and \
                 task.stored_size == dataset.raw_chunk_size:
             read_task.destination = \
-                <char*> dataset.destination + task.origin[0] * row_size
+                <char*> dataset.destination + task.origin[0] * (
+                    2 if dataset.shrink_indices else row_size)
             read_task.file_offset = task.file_offset
             read_task.size = row_size * min(
                 dataset.chunk_shape[0], dataset.shape[0] - task.origin[0])
             read_task.itemsize = dataset.filter_params[0] if is_shuffled else 1
             read_task.stride = task.stored_size / read_task.itemsize
+            read_task.indices_itemsize = \
+                dataset.itemsize if dataset.shrink_indices else 0
             if not (is_shuffled or read_tasks.empty()):
                 last_task = &read_tasks.back()
                 if last_task.itemsize == 1 and read_task.file_offset == \
                         last_task.file_offset + last_task.size and \
-                        read_task.destination == \
-                        last_task.destination + last_task.size:
+                        read_task.indices_itemsize == \
+                        last_task.indices_itemsize and \
+                        read_task.destination == last_task.destination + \
+                        get_output_size(last_task[0]):
                     last_task.size += read_task.size
                     continue
             read_tasks.push_back(read_task)
@@ -1481,7 +1510,8 @@ cdef void read_datasets(
     for i in range(read_tasks.size()):
         read_task = read_tasks[i]
         size = read_task.size
-        if read_task.itemsize == 1 and size >= num_threads * piece_size:
+        if read_task.itemsize == 1 and read_task.indices_itemsize == 0 and \
+                size >= num_threads * piece_size:
             large_tasks.push_back(read_task)
             continue
         while size > 0:
@@ -1489,7 +1519,7 @@ cdef void read_datasets(
                 piece_size / read_task.itemsize, 1ULL))
             pieces.push_back(read_task)
             size -= read_task.size
-            read_task.destination += read_task.size
+            read_task.destination += get_output_size(read_task)
             read_task.file_offset += read_task.size / read_task.itemsize
 
     with SigintChecker() as checker, nogil, parallel(num_threads=num_threads):
@@ -2877,10 +2907,8 @@ cdef class HDF5Dataset:
         return 0 if self.shape is None else math.prod(self.shape)
 
     def __getitem__(self, key):
-        """
-        Read the whole dataset, then index it with `key`, except that for
-        `dataset[0]` or `dataset[0, 0]`, only read the first element.
-        """
+        # `SingleCell.ls()` shows the first element of every matrix in a file;
+        # reading the whole matrix just for that would be very slow
         cdef HDF5Dataset dataset = self
         shape = self.shape
         if shape is None:
@@ -2985,7 +3013,8 @@ cdef dict read_datasets_parallel(
         _HDF5Reader reader,
         list datasets,
         const unsigned long long num_cells,
-        const unsigned num_threads):
+        const unsigned num_threads,
+        list uint16_names=[]):
     """
     Read multiple datasets in parallel.
 
@@ -2995,6 +3024,9 @@ cdef dict read_datasets_parallel(
         num_cells: datasets with at least this many elements are allocated in
                    parallel, using all threads
         num_threads: the number of threads to use
+        uint16_names: the names of 1D integer datasets to convert to `uint16`
+                      while reading them, to avoid ever storing the whole
+                      dataset with its original data type
 
     Returns:
         A dictionary mapping each dataset's name to its contents: a String
@@ -3003,6 +3035,7 @@ cdef dict read_datasets_parallel(
     """
     cdef unsigned i, num_dimensions
     cdef unsigned long long max_read_size
+    cdef bint shrink_indices
     cdef HDF5Dataset dataset
     cdef np.ndarray array
     cdef vector[ReadTask] read_tasks
@@ -3033,9 +3066,12 @@ cdef dict read_datasets_parallel(
             # First read references to the strings, and then the strings
             shape = count if metadata['chunk_shape'] is None else shape
             dtype = np.dtype(f'V{8 + reader.offset_size}')
+        shrink_indices = dataset.name in uint16_names and len(shape) == 1 and \
+            dtype.kind in 'iu' and dtype.itemsize in (4, 8) and dtype.isnative
+        output_dtype = np.uint16 if shrink_indices else dtype
         array = numa_zeros(
-            shape, dtype, num_threads=num_threads) if count >= num_cells \
-            else np.zeros(shape, dtype)
+            shape, output_dtype, num_threads=num_threads) \
+            if count >= num_cells else np.zeros(shape, output_dtype)
         result[dataset.name] = array
         if metadata['kind'] == 'string':
             string_names.append(dataset.name)
@@ -3057,8 +3093,9 @@ cdef dict read_datasets_parallel(
         if layout == 'contiguous':
             task.destination = <char*> np.PyArray_DATA(array)
             task.file_offset = reader.base_address + address
-            task.size = array.nbytes
+            task.size = count * dtype.itemsize
             task.itemsize = 1
+            task.indices_itemsize = dtype.itemsize if shrink_indices else 0
             read_tasks.push_back(task)
             continue
 
@@ -3077,6 +3114,7 @@ cdef dict read_datasets_parallel(
         chunked_dataset.num_filters = len(filters)
         chunked_dataset.full_width = \
             chunk_shape[1:num_dimensions] == shape[1:num_dimensions]
+        chunked_dataset.shrink_indices = shrink_indices
         chunked_dataset.itemsize = dtype.itemsize
         chunked_dataset.raw_chunk_size = \
             dtype.itemsize * math.prod(chunk_shape)
@@ -3280,20 +3318,28 @@ cdef class HDF5WriterGroup:
                     name, HDF5WriterGroup(self.writer))
         return group
 
-    def create_dataset(self, str path, data):
+    def create_dataset(self, str path, data, indices_dtype=None):
         """
         Create a dataset, and any parent groups, and write `data` to it. `data`
-        must be convertible to a NumPy array, or `HDF5Empty`.
+        must be convertible to a NumPy array, or `HDF5Empty`. If it is a sparse
+        array's `indices`, convert it to `indices_dtype` while writing it, to
+        avoid ever storing all of the converted `indices`.
         """
         cdef HDF5WriterGroup group
-        cdef unsigned long long address = ~0ULL
+        cdef unsigned long long size, address = ~0ULL
+        cdef unsigned itemsize = 0, output_itemsize = 0
         parent, _, name = path.rpartition('/')
         group = self.create_group(parent)
         datatype, dataspace, contents = self.writer.encode(data)
-        if len(contents) > 0:
-            address = self.writer.write(contents)
-        dataset = HDF5WriterDataset(datatype, dataspace, address,
-                                    len(contents))
+        size = len(contents)
+        if indices_dtype is not None and data.dtype != indices_dtype:
+            datatype = _encode_datatype(indices_dtype)
+            itemsize = data.itemsize
+            output_itemsize = indices_dtype.itemsize
+            size = size / itemsize * output_itemsize
+        if size > 0:
+            address = self.writer.write(contents, itemsize, output_itemsize)
+        dataset = HDF5WriterDataset(datatype, dataspace, address, size)
         group.children[name] = dataset
         return dataset
 
@@ -3325,27 +3371,50 @@ cdef class _HDF5Writer(_ParallelFile):
         self.position = 48
         self.root = HDF5WriterGroup(self)
 
-    cdef unsigned long long write(self, object data) except 0:
+    cdef unsigned long long write(self,
+                                  object data,
+                                  unsigned itemsize=0,
+                                  unsigned output_itemsize=0) except 0:
         """
         Write `data`, aligned to 8 bytes, and return its address. Write in
         parallel if the file system supports `O_DIRECT` for unaligned data and
-        there is at least 1 MB of data per thread.
+        there is at least 1 MB of data per thread. If `itemsize > 0`, convert
+        `data` from integers of `itemsize` bytes to `output_itemsize` bytes.
         """
         cdef int fd
         cdef unsigned thread_index
-        cdef unsigned long long start, end, max_write_size, \
-            size = len(data), address = (self.position + 7) & ~7ULL
+        cdef unsigned long long start, end, max_write_size, element, offset, \
+            write_size, size = len(data), \
+            address = (self.position + 7) & ~7ULL, chunk_size = 1 << 20
         cdef long long bytes_written
+        cdef const unsigned char* source
         cdef const unsigned char[::1] contents
+        cdef uninitialized_vector[unsigned char] buffer
+        cdef vector[uninitialized_vector[unsigned char]] buffers
         cdef SigintChecker checker
         cdef atomic_int error
-        if self.num_threads == 1 or size < self.num_threads * 1_048_576ULL:
+        if itemsize > 0:
+            contents = data
+            size = size / itemsize * output_itemsize
+        if self.num_threads == 1 or size < self.num_threads * chunk_size:
             self.file.write(bytes(address - self.position))
-            self.file.write(data)
+            if itemsize == 0:
+                self.file.write(data)
+            else:
+                buffer.resize(min(size, chunk_size))
+                for start in range(0, size, chunk_size):
+                    write_size = min(size - start, chunk_size)
+                    copy_cast_to(
+                        <char*> buffer.data(), c'u', output_itemsize,
+                        <const char*>
+                        &contents[start / output_itemsize * itemsize], c'u',
+                        itemsize, write_size / output_itemsize, 0)
+                    self.file.write(<unsigned char[:write_size]> buffer.data())
             self.position = address + size
             return address
 
         contents = data
+        buffers.resize(self.num_threads)
         error.store(0)
         self.file.flush()
         max_write_size = self.open_direct(self.num_threads)
@@ -3355,10 +3424,26 @@ cdef class _HDF5Writer(_ParallelFile):
             fd = self.direct_fds[thread_index % self.direct_fds.size()]
             start = thread_index * size / self.num_threads
             end = (thread_index + 1) * size / self.num_threads
+            if itemsize > 0 and not buffers[thread_index].try_resize(
+                    min(end - start, max_write_size) + 2 * output_itemsize):
+                error.exchange(-5)
             while start < end and not (error.load() or checker.interrupted()):
-                bytes_written = pwrite(fd, &contents[start],
-                                       min(end - start, max_write_size),
-                                       address + start)
+                write_size = min(end - start, max_write_size)
+                if itemsize == 0:
+                    source = &contents[start]
+                else:
+                    # `start` may be in the middle of an element
+                    element = start / output_itemsize
+                    offset = start % output_itemsize
+                    copy_cast_to(
+                        <char*> buffers[thread_index].data(), c'u',
+                        output_itemsize,
+                        <const char*> &contents[element * itemsize], c'u',
+                        itemsize,
+                        (offset + write_size + output_itemsize - 1) /
+                        output_itemsize, 0)
+                    source = buffers[thread_index].data() + offset
+                bytes_written = pwrite(fd, source, write_size, address + start)
                 if bytes_written >= 0:
                     start = start + bytes_written
                 elif errno != EINTR:
@@ -3504,10 +3589,11 @@ cdef class HDF5File:
             dataset_names,
             *,
             const unsigned long long num_cells,
-            const unsigned num_threads):
+            const unsigned num_threads,
+            list uint16_names=[]):
         return read_datasets_parallel(
             self.reader, [self[name] for name in dataset_names], num_cells,
-            num_threads)
+            num_threads, uint16_names)
 
     def close(self):
         (self.reader or self.writer).close()
