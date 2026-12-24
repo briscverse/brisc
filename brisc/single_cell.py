@@ -2384,10 +2384,10 @@ class SingleCell:
             for (column, _), series in zip(deferred_enum_casts, converted):
                 data[column] = series
 
-        data = pl.DataFrame(data)
-        if pl.Binary in data.dtypes:
-            data = data.with_columns(pl.col(pl.Binary).cast(pl.String))
-        return data
+        # Do not check `data.dtypes` for Binary columns first, since this makes
+        # polars re-check that each Enum's categories are unique, which is slow
+        return pl.DataFrame(data)\
+            .with_columns(pl.col(pl.Binary).cast(pl.String))
 
     @staticmethod
     def _tabulate_h5Seurat_dataframe(group: HDF5Group,
