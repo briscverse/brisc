@@ -8,9 +8,10 @@ import re
 import shutil
 import sys
 import warnings
+from collections import deque
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from itertools import chain, islice
 from pathlib import Path
 from textwrap import fill
@@ -1275,7 +1276,43 @@ class SingleCell:
                                            'scipy'):
                     import scipy.sparse  # needed by ryp's `to_py()`
                     from ryp import r, to_py
-                r(f'.SingleCell.object = readRDS({source!r})')
+                with open(source, 'rb') as f:
+                    is_gzipped = f.read(2) == b'\x1f\x8b'
+                if not is_gzipped or num_threads == 1 or os.name == 'nt':
+                    r(f'.SingleCell.object = readRDS({source!r})')
+                else:
+                    # Most of `readRDS()`'s runtime is decompression, so
+                    # decompress in another thread while R reads the result
+                    # from a pipe
+                    import gzip
+                    read_fd, write_fd = os.pipe()
+                    if sys.platform == 'linux':
+                        # By default, pipes only hold 64 KiB, which leaves each
+                        # thread waiting for the other. Not all systems allow
+                        # increasing this.
+                        import fcntl
+                        with suppress(OSError):
+                            fcntl.fcntl(write_fd, fcntl.F_SETPIPE_SZ, 1 << 20)
+
+                    def decompress() -> None:
+                        # The pipe breaks if R stops early due to an error,
+                        # which will be raised by `r()`
+                        with suppress(BrokenPipeError), \
+                                open(write_fd, 'wb') as pipe, \
+                                gzip.open(source) as f:
+                            shutil.copyfileobj(f, pipe, 1 << 18)
+
+                    with ThreadPoolExecutor(
+                            max_workers=1,
+                            initializer=use_all_cores) as executor:
+                        future = executor.submit(decompress)
+                        try:
+                            r(f'.SingleCell.object = (function(pipe) {{ '
+                              f'on.exit(close(pipe)); readRDS(pipe) }})('
+                              f'file("/dev/fd/{read_fd}", "rb", raw=TRUE))')
+                        finally:
+                            os.close(read_fd)
+                            future.result()
                 try:
                     if X_key is None:
                         X_key = 'counts'
@@ -4513,7 +4550,46 @@ class SingleCell:
                 sc.to_seurat('.SingleCell.object', assay=assay, layer=X_key,
                              empty_X=empty_X, v3=v3)
             try:
-                r(f'saveRDS(.SingleCell.object, {filename_expanduser!r})')
+                if os.name == 'nt':
+                    r(f'saveRDS(.SingleCell.object, {filename_expanduser!r})')
+                else:
+                    # Almost all of `saveRDS()`'s runtime is single-threaded
+                    # gzip compression, so have it write uncompressed data to a
+                    # pipe instead, and compress blocks of it in parallel. The
+                    # blocks have a fixed size so that the file is always the
+                    # same regardless of the number of threads. Bioconductor
+                    # overrides `saveRDS()` with a version that warns when
+                    # saving to a pipe, so use base R's.
+                    import zlib
+                    read_fd, write_fd = os.pipe()
+
+                    def compress() -> None:
+                        # Closing the pipe on error makes `saveRDS()` stop
+                        with open(read_fd, 'rb') as pipe, \
+                                open(filename_expanduser, 'wb') as f:
+                            blocks = deque()
+                            while block := pipe.read(1 << 20):
+                                blocks.append(executor.submit(
+                                    zlib.compress, block, 6, 31))
+                                # Limit how many blocks are in memory at once
+                                if len(blocks) > 2 * num_threads:
+                                    f.write(blocks.popleft().result())
+                            for block in blocks:
+                                f.write(block.result())
+
+                    # `compress()` itself needs an extra thread, but is mostly
+                    # idle
+                    with ThreadPoolExecutor(
+                            max_workers=num_threads + 1,
+                            initializer=use_all_cores) as executor:
+                        future = executor.submit(compress)
+                        try:
+                            r(f'(function(pipe) {{ on.exit(close(pipe)); '
+                              f'base::saveRDS(.SingleCell.object, pipe) }})('
+                              f'file("/dev/fd/{write_fd}", "wb", raw=TRUE))')
+                        finally:
+                            os.close(write_fd)
+                            future.result()
             except:
                 if os.path.exists(filename_expanduser):
                     os.unlink(filename_expanduser)
