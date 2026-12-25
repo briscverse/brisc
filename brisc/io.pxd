@@ -5,6 +5,7 @@ from cython.parallel cimport prange
 from libc.string cimport memcpy, memset
 from libcpp.vector cimport vector
 from .cyutils cimport SigintChecker
+from .numa cimport uninitialized_vector
 
 
 cdef extern from * nogil:
@@ -99,6 +100,7 @@ cdef extern from "<errno.h>" nogil:
     int EINTR
     int EAGAIN
     int EIO
+    int EINVAL
 
 
 cdef extern from "<atomic>" namespace "std" nogil:
@@ -179,15 +181,17 @@ cdef inline unsigned long long open_direct(
         const NFSLimits& nfs_limits,
         const unsigned num_threads,
         int& flags,
-        vector[int]& fds) except 0:
+        vector[int]& fds,
+        unsigned& alignment) except 0:
     """
     Open one file descriptor per thread for reading or writing data, with
-    `O_DIRECT` if the file system supports it for unaligned data, and otherwise
-    with buffered I/O. Threads only share descriptors if the process runs out
-    of them: Linux's NFS client updates the open file's reference counts for
-    every page read or written with `O_DIRECT`, a severe bottleneck when many
-    threads share a descriptor. May be called again with the same `flags` and
-    `fds` to open descriptors for more threads.
+    `O_DIRECT` if the file system supports it (preferring unaligned, falling
+    back to page-aligned for reads), and otherwise with buffered I/O. Threads
+    only share descriptors if the process runs out of them: Linux's NFS client
+    updates the open file's reference counts for every page read or written
+    with `O_DIRECT`, a severe bottleneck when many threads share a descriptor.
+    May be called again with the same `flags`, `fds`, and `alignment` to open
+    descriptors for more threads.
 
     Returns:
         The maximum number of bytes each thread should read or write at a
@@ -197,9 +201,11 @@ cdef inline unsigned long long open_direct(
     import os
     import sys
     cdef int fd
-    cdef unsigned num_open, i
+    cdef unsigned num_open, i, page_size = mmap.PAGESIZE
+    cdef unsigned long long max_size
     if fds.empty():
         flags = access_mode | getattr(os, 'O_BINARY', 0)
+        alignment = 1
         if hasattr(os, 'O_DIRECT'):
             try:
                 fd = os.open(filename, access_mode | os.O_DIRECT)
@@ -207,16 +213,23 @@ cdef inline unsigned long long open_direct(
                 pass
             else:
                 try:
-                    with mmap.mmap(-1, 4096) as buffer, \
-                            memoryview(buffer) as view, \
-                            view[1:2] as unaligned:
-                        if access_mode == os.O_RDONLY:
-                            os.preadv(fd, [unaligned], 1)
-                        else:  # the header is not written yet
-                            os.pwritev(fd, [unaligned], 1)
-                    flags = access_mode | os.O_DIRECT
-                except OSError:
-                    pass
+                    with mmap.mmap(-1, page_size) as buffer, \
+                            memoryview(buffer) as view:
+                        try:
+                            with view[1:2] as unaligned:
+                                if access_mode == os.O_RDONLY:
+                                    os.preadv(fd, [unaligned], 1)
+                                else:  # the header is not written yet
+                                    os.pwritev(fd, [unaligned], 1)
+                            flags = access_mode | os.O_DIRECT
+                        except OSError:
+                            if access_mode == os.O_RDONLY:
+                                try:
+                                    os.preadv(fd, [view], 0)
+                                    flags = access_mode | os.O_DIRECT
+                                    alignment = page_size
+                                except OSError:
+                                    pass
                 finally:
                     os.close(fd)
     num_open = fds.size()
@@ -248,9 +261,14 @@ cdef inline unsigned long long open_direct(
             if hasattr(os, 'posix_fadvise'):
                 os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
     if nfs_limits.num_slots == 0:
-        return 33_554_432
-    return min(max((nfs_limits.num_slots - 1) / num_threads, 1ULL) *
-               nfs_limits.request_size, 33_554_432ULL)
+        max_size = 33_554_432
+    else:
+        max_size = min(max((nfs_limits.num_slots - 1) / num_threads, 1ULL) *
+                       nfs_limits.request_size, 33_554_432ULL)
+    if alignment > 1:
+        max_size = max(max_size & ~(<unsigned long long> alignment - 1),
+                       <unsigned long long> alignment)
+    return max_size
 
 
 cdef inline bint pread_all(
@@ -260,17 +278,22 @@ cdef inline bint pread_all(
         const unsigned long long offset,
         const unsigned long long max_read_size,
         atomic_int& error,
-        SigintChecker checker) noexcept nogil:
-    # Reads at most `max_read_size` bytes at a time, to allow interrupt checks.
-    # Returns whether to keep going, i.e. False if this or any other thread
+        SigintChecker checker,
+        unsigned long long request_size = 0) noexcept nogil:
+    # Reads at least `size` bytes (requesting up to `request_size` if nonzero,
+    # for aligned `O_DIRECT` reads that may extend past EOF), at most
+    # `max_read_size` bytes at a time to allow interrupt checks. Returns
+    # whether to keep going, i.e. False if this or any other thread
     # encountered an error or was interrupted
     cdef unsigned eagain_retries = 0, eio_retries = 0
-    cdef unsigned long long total = 0
+    cdef unsigned long long total = 0, \
+        target_size = request_size if request_size > size else size
     cdef long long bytes_read
 
     while total < size:
         bytes_read = pread(fd, buffer + total,
-                           min(size - total, max_read_size), offset + total)
+                           min(target_size - total, max_read_size),
+                           offset + total)
         if bytes_read < 0:
             if errno == EINTR:
                 # Interrupted by signal. No delay, instant retry.
@@ -286,6 +309,10 @@ cdef inline bint pread_all(
                 eio_retries += 1
                 sleep_ms(10 * (1 << eio_retries))  # 20ms, 40ms, 80ms, 160ms...
                 continue
+            elif errno == EINVAL and total > 0 and request_size > size:
+                # Previous aligned `O_DIRECT` read hit an unaligned EOF
+                error.exchange(-1)
+                return False
             # Fatal OS/alignment/memory error (EBADF, EFAULT, EINVAL, etc.)
             error.exchange(errno)
             return False
@@ -297,6 +324,99 @@ cdef inline bint pread_all(
         if checker.interrupted():
             return False
     return not error.load()
+
+
+cdef inline bint pread_buffer(
+        const int fd,
+        uninitialized_vector[unsigned char]& buffer,
+        const unsigned char*& data,
+        const unsigned long long size,
+        const unsigned long long offset,
+        const unsigned long long max_read_size,
+        const unsigned alignment,
+        atomic_int& error,
+        SigintChecker checker) noexcept nogil:
+    # Read `size` bytes at `offset` into `buffer` and set `data` to their
+    # start, using an aligned slice of `buffer` when `alignment > 1`
+    cdef unsigned long long mask, offset_align, pad, aligned_offset, need, \
+        aligned_size, address, aligned_address
+    if alignment <= 1:
+        if buffer.size() < size and not buffer.try_resize(size):
+            error.exchange(-5)
+            return False
+        data = buffer.data()
+        return pread_all(fd, <char*> data, size, offset, max_read_size, error,
+                         checker)
+    mask = <unsigned long long> alignment - 1
+    # Align large reads to 256 KB so Linux's 1 MB `O_DIRECT` bios do not split
+    # across NVMe `chunk_sectors` boundaries
+    offset_align = 262_144 if size >= 4_194_304 and alignment < 262_144 \
+        else alignment
+    pad = offset & (offset_align - 1)
+    aligned_offset = offset - pad
+    need = pad + size
+    aligned_size = (need + mask) & ~mask
+    if buffer.size() < aligned_size + alignment and \
+            not buffer.try_resize(aligned_size + alignment):
+        error.exchange(-5)
+        return False
+    address = <unsigned long long> buffer.data()
+    aligned_address = (address + mask) & ~mask
+    data = <unsigned char*> aligned_address + pad
+    return pread_all(fd, <char*> aligned_address, need, aligned_offset,
+                     max_read_size, error, checker, aligned_size)
+
+
+cdef inline bint pread_aligned(
+        const int fd,
+        char* destination,
+        unsigned long long size,
+        unsigned long long offset,
+        const unsigned long long max_read_size,
+        const unsigned alignment,
+        uninitialized_vector[unsigned char]& scratch,
+        atomic_int& error,
+        SigintChecker checker) noexcept nogil:
+    # Read `size` bytes at `offset` into `destination`, using `scratch` as an
+    # aligned 1 MB bounce buffer when `alignment > 1`
+    cdef unsigned long long mask, bounce_size, address, aligned_address, pad, \
+        chunk, end_misalign, aligned_size
+    cdef unsigned char* aligned_ptr
+    if alignment <= 1 or size == 0:
+        return pread_all(fd, destination, size, offset, max_read_size, error,
+                         checker)
+    mask = <unsigned long long> alignment - 1
+    if ((<unsigned long long> destination | offset | size) & mask) == 0 and \
+            (size < 1_048_576 or (offset & 1_048_575) == 0):
+        return pread_all(fd, destination, size, offset, max_read_size, error,
+                         checker)
+    bounce_size = min(max_read_size, 1_048_576ULL)
+    bounce_size = max(bounce_size & ~mask, <unsigned long long> alignment)
+    if scratch.size() < bounce_size + alignment and \
+            not scratch.try_resize(bounce_size + alignment):
+        error.exchange(-5)
+        return False
+    address = <unsigned long long> scratch.data()
+    aligned_address = (address + mask) & ~mask
+    aligned_ptr = <unsigned char*> aligned_address
+    while size > 0:
+        pad = offset & mask
+        chunk = min(size, bounce_size - pad)
+        # End the first read on a 1 MB boundary so subsequent `O_DIRECT` reads
+        # stay aligned to NVMe/RAID stripe sizes without extra bytes read
+        if chunk < size and bounce_size >= 1_048_576:
+            end_misalign = (offset + chunk) & 1_048_575
+            if end_misalign < chunk:
+                chunk -= end_misalign
+        aligned_size = (pad + chunk + mask) & ~mask
+        if not pread_all(fd, <char*> aligned_ptr, pad + chunk, offset - pad,
+                         max_read_size, error, checker, aligned_size):
+            return False
+        memcpy(destination, aligned_ptr + pad, chunk)
+        destination += chunk
+        offset += chunk
+        size -= chunk
+    return True
 
 
 cdef inline unsigned long long read_uint(

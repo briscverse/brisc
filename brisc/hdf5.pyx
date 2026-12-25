@@ -13,7 +13,8 @@ from .cyutils cimport SigintChecker, copy_cast_to, noinline_void, sort
 from .io cimport EINTR, NFSLimits, atomic_int, atomic_ull, \
     build_huffman_table, close_direct, copy_match, decode_symbol, errno, \
     find_nfs_limits, make_huffman_entry, open_direct, prefetch, pread, \
-    pread_all, pwrite, read_uint, refill_bits, refill_bits_fast, take_bits
+    pread_aligned, pread_all, pread_buffer, pwrite, read_uint, refill_bits, \
+    refill_bits_fast, take_bits
 from .numa cimport uninitialized_vector
 from .types cimport unsigned_code, unsigned_integer
 
@@ -1035,8 +1036,21 @@ cdef void copy_chunk(
     # bounds, one row (i.e. slice along the last dimension) at a time
     cdef unsigned dimension, last = dataset.ndim - 1
     cdef unsigned long long row, remainder, coordinate, chunk_offset, \
-        dataset_offset, chunk_stride, dataset_stride, num_rows = 1
+        dataset_offset, chunk_stride, dataset_stride, row_bytes, num_rows = 1
+    cdef unsigned char* target
     cdef unsigned long long[8] num_valid
+    if dataset.ndim == 2:
+        num_rows = min(dataset.chunk_shape[0], dataset.shape[0] - origin[0])
+        row_bytes = min(dataset.chunk_shape[1],
+                        dataset.shape[1] - origin[1]) * dataset.itemsize
+        chunk_stride = dataset.chunk_shape[1] * dataset.itemsize
+        dataset_stride = dataset.shape[1] * dataset.itemsize
+        target = dataset.destination + (
+            origin[0] * dataset.shape[1] + origin[1]) * dataset.itemsize
+        for row in range(num_rows):
+            memcpy(target + row * dataset_stride,
+                   chunk + row * chunk_stride, row_bytes)
+        return
     for dimension in range(dataset.ndim):
         num_valid[dimension] = \
             min(dataset.chunk_shape[dimension],
@@ -1068,7 +1082,9 @@ cdef void read_piece(
         const int fd,
         const ReadTask& task,
         uninitialized_vector[unsigned char]& buffer,
+        uninitialized_vector[unsigned char]& scratch,
         const unsigned long long max_read_size,
+        const unsigned alignment,
         atomic_int& error,
         SigintChecker checker) noexcept nogil:
     # Read part of an uncompressed dataset, unshuffling it and/or converting it
@@ -1077,23 +1093,30 @@ cdef void read_piece(
         if task.itemsize > 1 and task.indices_itemsize > 0 else task.itemsize
     cdef unsigned long long num_elements = task.size / task.itemsize, \
         size = num_elements * num_bytes
-    cdef char* target = task.destination
-    if num_bytes > 1 or task.indices_itemsize > 0:
-        if buffer.size() < size and not buffer.try_resize(size):
-            error.exchange(-5)
+    cdef const unsigned char* source_data = NULL
+    if num_bytes == 1 and task.indices_itemsize == 0:
+        pread_aligned(fd, task.destination, num_elements, task.file_offset,
+                      max_read_size, alignment, scratch, error, checker)
+        return
+    if num_bytes == 1:
+        if not pread_buffer(fd, buffer, source_data, num_elements,
+                            task.file_offset, max_read_size, alignment, error,
+                            checker):
             return
-        target = <char*> buffer.data()
-    for byte_index in range(num_bytes):
-        if not pread_all(fd, target + byte_index * num_elements, num_elements,
-                         task.file_offset + byte_index * task.stride,
-                         max_read_size, error, checker):
-            return
-    if num_bytes > 1:
-        unshuffle_items(buffer.data(), <unsigned char*> task.destination,
-                        num_elements, num_bytes)
-    elif task.indices_itemsize > 0:
-        copy_cast_to(task.destination, c'u', 2, <char*> buffer.data(), c'u',
+        copy_cast_to(task.destination, c'u', 2, <char*> source_data, c'u',
                      task.indices_itemsize, size / task.indices_itemsize, 0)
+        return
+    if buffer.size() < size and not buffer.try_resize(size):
+        error.exchange(-5)
+        return
+    for byte_index in range(num_bytes):
+        if not pread_aligned(
+                fd, <char*> buffer.data() + byte_index * num_elements,
+                num_elements, task.file_offset + byte_index * task.stride,
+                max_read_size, alignment, scratch, error, checker):
+            return
+    unshuffle_items(buffer.data(), <unsigned char*> task.destination,
+                    num_elements, num_bytes)
 
 
 cdef void read_chunk_run(
@@ -1106,20 +1129,19 @@ cdef void read_chunk_run(
         uninitialized_vector[unsigned char]& chunk_buffer,
         uninitialized_vector[unsigned char]& filter_buffer,
         const unsigned long long max_read_size,
+        const unsigned alignment,
         atomic_int& error,
         SigintChecker checker) noexcept nogil:
     # Read a run of nearby chunks with a single `pread()`, then decompress them
     cdef unsigned i
     cdef bint is_contiguous
     cdef unsigned char* output
+    cdef const unsigned char* run_data = NULL
     cdef const ChunkTask* task
     cdef const ChunkedDataset* dataset
 
-    if buffer.size() < run.size and not buffer.try_resize(run.size):
-        error.exchange(-5)
-        return
-    if not pread_all(fd, <char*> buffer.data(), run.size, run.file_offset,
-                     max_read_size, error, checker):
+    if not pread_buffer(fd, buffer, run_data, run.size, run.file_offset,
+                        max_read_size, alignment, error, checker):
         return
     for i in range(run.first_chunk, run.last_chunk):
         task = &chunk_tasks[chunk_order[i]]
@@ -1139,7 +1161,7 @@ cdef void read_chunk_run(
                 return
             output = chunk_buffer.data()
         if not apply_filters(
-                buffer.data() + (task.file_offset - run.file_offset),
+                run_data + (task.file_offset - run.file_offset),
                 task.stored_size, output, dataset.raw_chunk_size,
                 filter_buffer, dataset.num_filters, dataset.filter_ids,
                 dataset.filter_params, task.filter_mask):
@@ -1179,6 +1201,7 @@ cdef void read_datasets(
         const vector[ChunkTask]& chunk_tasks,
         const unsigned long long file_size,
         const unsigned long long max_read_size,
+        const unsigned alignment,
         const unsigned num_threads) except *:
     """
     Read contiguous datasets (`read_tasks`) and chunked ones in parallel. Split
@@ -1200,8 +1223,8 @@ cdef void read_datasets(
     cdef vector[unsigned] chunk_order, runs_order
     cdef vector[unsigned long long] chunk_offsets
     cdef vector[ChunkRun] runs
-    cdef vector[uninitialized_vector[unsigned char]] buffers, chunk_buffers, \
-        filter_buffers
+    cdef vector[uninitialized_vector[unsigned char]] buffers, \
+        scratch_buffers, chunk_buffers, filter_buffers
     cdef SigintChecker checker
     cdef atomic_int error
     cdef atomic_ull next_piece, next_run
@@ -1210,6 +1233,7 @@ cdef void read_datasets(
     next_piece.store(0)
     next_run.store(0)
     buffers.resize(num_threads)
+    scratch_buffers.resize(num_threads)
     chunk_buffers.resize(num_threads)
     filter_buffers.resize(num_threads)
 
@@ -1298,6 +1322,16 @@ cdef void read_datasets(
         while size > 0:
             read_task.size = min(size, read_task.itemsize * max(
                 piece_size / read_task.itemsize, 1ULL))
+            # Align piece splits to 1 MB boundaries for aligned `O_DIRECT` so
+            # subsequent pieces do not split across NVMe/RAID stripes
+            if alignment > 1 and read_task.itemsize == 1 and \
+                    read_task.size < size and read_task.size >= 1_048_576:
+                end = (read_task.file_offset + read_task.size) & 1_048_575
+                if read_task.indices_itemsize > 0:
+                    end = end / read_task.indices_itemsize * \
+                        read_task.indices_itemsize
+                if end < read_task.size:
+                    read_task.size -= end
             pieces.push_back(read_task)
             size -= read_task.size
             read_task.destination += get_output_size(read_task)
@@ -1309,9 +1343,10 @@ cdef void read_datasets(
         for i in range(large_tasks.size()):
             start = thread_index * large_tasks[i].size / num_threads
             end = (thread_index + 1) * large_tasks[i].size / num_threads
-            if not pread_all(fd, large_tasks[i].destination + start,
-                             end - start, large_tasks[i].file_offset + start,
-                             max_read_size, error, checker):
+            if not pread_aligned(
+                    fd, large_tasks[i].destination + start, end - start,
+                    large_tasks[i].file_offset + start, max_read_size,
+                    alignment, scratch_buffers[thread_index], error, checker):
                 break
 
         while not (error.load() or checker.interrupted()):
@@ -1319,7 +1354,8 @@ cdef void read_datasets(
             if task_index >= pieces.size():
                 break
             read_piece(fd, pieces[task_index], buffers[thread_index],
-                       max_read_size, error, checker)
+                       scratch_buffers[thread_index], max_read_size, alignment,
+                       error, checker)
 
         while not (error.load() or checker.interrupted()):
             task_index = next_run.fetch_add(1)
@@ -1328,8 +1364,8 @@ cdef void read_datasets(
             read_chunk_run(fd, runs[task_index], chunked_datasets,
                            chunk_tasks, runs_order, buffers[thread_index],
                            chunk_buffers[thread_index],
-                           filter_buffers[thread_index], max_read_size, error,
-                           checker)
+                           filter_buffers[thread_index], max_read_size,
+                           alignment, error, checker)
 
     if error.load():
         _raise_error(error.load())
@@ -1382,6 +1418,7 @@ cdef void read_heap_collections(
         const unsigned length_size,
         const unsigned long long file_size,
         const unsigned long long max_read_size,
+        const unsigned alignment,
         atomic_int& error,
         SigintChecker checker) noexcept nogil:
     # Read the global heap collections from `collection_index` up to
@@ -1411,12 +1448,9 @@ cdef void read_heap_collections(
         end = min(max(start + collection_size,
                       collection_offsets[last_collection - 1] + 65_536),
                   file_size)
-        if not buffers[collection_index].try_resize(end - start):
-            error.exchange(-5)
-            return
-        collection = buffers[collection_index].data()
-        if not pread_all(fd, <char*> collection, end - start, start,
-                         max_read_size, error, checker):
+        if not pread_buffer(fd, buffers[collection_index], collection,
+                            end - start, start, max_read_size, alignment,
+                            error, checker):
             return
 
         while collection_index < last_collection and \
@@ -1477,6 +1511,7 @@ cdef list read_strings(
         const unsigned long long base_address,
         const unsigned long long file_size,
         const unsigned long long max_read_size,
+        const unsigned alignment,
         const unsigned num_threads):
     """
     Read datasets of variable-length strings, given each dataset's references
@@ -1574,7 +1609,7 @@ cdef list read_strings(
                 fd, collection_offsets, collection_runs, run_order, runs,
                 references, offsets, strings, buffers, pieces[start],
                 pieces[start + 1], offset_size, length_size, file_size,
-                max_read_size, error, checker)
+                max_read_size, alignment, error, checker)
     if error.load():
         _raise_error(error.load())
 
@@ -1793,7 +1828,7 @@ cdef class _HDF5Reader:
     cdef int fd, direct_flags
     cdef vector[int] direct_fds
     cdef NFSLimits nfs_limits
-    cdef unsigned offset_size, length_size
+    cdef unsigned offset_size, length_size, direct_alignment
     cdef unsigned long long file_size, base_address, root_address, \
         undefined_address
     cdef dict header_cache, link_cache, attribute_cache, dataset_cache, \
@@ -2956,14 +2991,15 @@ cdef dict read_datasets_parallel(
     chunk_tasks.resize(num_kept)
     max_read_size = open_direct(
         reader.filename, os.O_RDONLY, reader.nfs_limits, num_threads,
-        reader.direct_flags, reader.direct_fds)
+        reader.direct_flags, reader.direct_fds, reader.direct_alignment)
     read_datasets(reader.direct_fds, read_tasks, chunked_datasets, chunk_tasks,
-                  reader.file_size, max_read_size, num_threads)
+                  reader.file_size, max_read_size, reader.direct_alignment,
+                  num_threads)
     if string_references:
         result.update(zip(string_names, read_strings(
             reader.direct_fds, string_references, reader.offset_size,
             reader.length_size, reader.base_address, reader.file_size,
-            max_read_size, num_threads)))
+            max_read_size, reader.direct_alignment, num_threads)))
     for name in space_padded_names:
         result[name] = np.char.rstrip(result[name], b' ')
     return result
@@ -3176,7 +3212,7 @@ cdef class _HDF5Writer:
     cdef int direct_flags
     cdef vector[int] direct_fds
     cdef NFSLimits nfs_limits
-    cdef unsigned num_threads
+    cdef unsigned num_threads, direct_alignment
     cdef unsigned long long position
     cdef HDF5WriterGroup root
 
@@ -3189,7 +3225,8 @@ cdef class _HDF5Writer:
             # Linux only lets one thread at a time make buffered writes to a
             # file, so using multiple threads is only faster with `O_DIRECT`
             open_direct(filename, os.O_WRONLY, self.nfs_limits, 1,
-                        self.direct_flags, self.direct_fds)
+                        self.direct_flags, self.direct_fds,
+                        self.direct_alignment)
             if not self.direct_flags & getattr(os, 'O_DIRECT', 0):
                 self.num_threads = 1
         # Leave space for the superblock
@@ -3245,7 +3282,7 @@ cdef class _HDF5Writer:
         self.file.flush()
         max_write_size = open_direct(
             self.filename, os.O_WRONLY, self.nfs_limits, self.num_threads,
-            self.direct_flags, self.direct_fds)
+            self.direct_flags, self.direct_fds, self.direct_alignment)
         with SigintChecker() as checker, nogil, \
                 parallel(num_threads=self.num_threads):
             thread_index = threadid()

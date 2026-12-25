@@ -10,8 +10,8 @@ from .cyutils cimport CPU_PAUSE, SigintChecker, THREAD_STRIDE, copy_cast_to, \
     count_trailing_zeros, noinline_void, thread_yield, upper_bound
 from .io cimport EINTR, NFSLimits, atomic_int, atomic_ull, \
     build_huffman_table, close_direct, copy_match, decode_symbol, errno, \
-    find_nfs_limits, open_direct, pread_all, pwrite, read_uint, refill_bits, \
-    refill_bits_fast, sleep_ms, take_bits
+    find_nfs_limits, open_direct, pread_aligned, pwrite, read_uint, \
+    refill_bits, refill_bits_fast, sleep_ms, take_bits
 from .numa cimport uninitialized_vector
 from .types cimport integer_or_floating, long_long_, unsigned_, \
     unsigned_gene, unsigned_or_double
@@ -72,9 +72,10 @@ cdef enum:
 
 
 cdef struct HuffmanTables:
-    # Each table has room for a full-size subtable for every two symbols
-    unsigned[2048 + 143 * 16] length_table
+    # Each table has room for a full-size subtable for every two symbols. Put
+    # `combined_table` first so its base address needs no offset in the loop.
     unsigned[2048] combined_table
+    unsigned[2048 + 143 * 16] length_table
     unsigned[256 + 15 * 128] distance_table
 
 
@@ -91,7 +92,8 @@ cdef noinline_void read_huffman_tables(
     # `status` to 0, or -1 if the codes are invalid.
     cdef unsigned i, j, entry, length, count, value, num_lengths, \
         num_distances, num_code_lengths, bits, next_entry, is_literal, \
-        has_length, num_literal_bits, num_code_bits, num_extra_bits
+        next_is_literal, has_length, has_two_literals, literal_0, \
+        num_literal_bits, num_code_bits, num_extra_bits
     cdef const unsigned char* code_length_order = \
         b'\x10\x11\x12\x00\x08\x07\x09\x06\x0a\x05\x0b\x04\x0c\x03\x0d\x02' \
         b'\x0e\x01\x0f'
@@ -152,14 +154,16 @@ cdef noinline_void read_huffman_tables(
                                     tables.distance_table):
         return
 
-    # Build a second table for the fast loop, where each entry combines an
-    # optional literal with the match length after it, if they fit in 11 bits
-    # including the length's extra bits:
+    # Build a second table for the fast loop, where each entry combines up to
+    # two literals, or an optional literal with the match length after it, if
+    # they fit in 11 bits including the length's extra bits:
     # - bits 0-5: the number of bits to consume
     # - bit 6: does the entry need to be looked up in `length_table`?
-    # - bits 8-15: the literal, if any
-    # - bits 16-24: the match length, or 0 if none
-    # - bit 31: is there a literal?
+    # - bit 7: is there a match length?
+    # - bits 8-15: the first literal, if any
+    # - bits 16-24: the match length (if bit 7 is set), or the second literal
+    #   in bits 16-23 (if there are two literals)
+    # - bits 30-31: the number of literals (0, 1, or 2)
     # Build 32 entries at a time in a local array, then copy them to `tables`:
     # the loop can only be vectorized if the compiler knows that it does not
     # modify `length_table`
@@ -170,15 +174,21 @@ cdef noinline_void read_huffman_tables(
             num_literal_bits = (entry & 255) * is_literal
             bits = (i + j) >> num_literal_bits
             next_entry = tables.length_table[bits]
+            next_is_literal = next_entry >> 31
             num_extra_bits = (next_entry >> 24) & 15
             num_code_bits = (next_entry & 255) - num_extra_bits
             count = num_literal_bits + (next_entry & 255)
             length = ((next_entry >> 8) & 511) + \
                 ((bits >> num_code_bits) & ((1U << num_extra_bits) - 1))
             has_length = (next_entry - 1 < 0x1FFFFFFFU) & (count <= 11)
-            entries[j] = is_literal * (0x80000000U | (entry & 65280)) | (
-                (length << 16) | count if has_length else
-                num_literal_bits if is_literal else 64)
+            has_two_literals = is_literal & next_is_literal & (count <= 11)
+            literal_0 = (entry & 65280) * is_literal
+            entries[j] = \
+                (is_literal << 30) | (length << 16) | literal_0 | 128 | count \
+                if has_length else 0x80000000U | ((next_entry & 65280) << 8) \
+                | literal_0 | count if has_two_literals else \
+                0x40000000U | literal_0 | num_literal_bits \
+                if is_literal else 64
         memcpy(&tables.combined_table[i], entries, sizeof(entries))
 
     status = 0
@@ -197,10 +207,12 @@ cdef noinline_void decode_symbols(
     # Decode a compressed block until its end (setting `status` to 1), or until
     # reaching `fast_source_end` or `fast_output_end` (setting it to 0). Sets
     # `status` to -1 if the block is corrupted. Reads up to 16 bytes past
-    # `fast_source_end`, and writes up to 274 bytes past `fast_output_end`. Not
+    # `fast_source_end`, and writes up to 280 bytes past `fast_output_end`. Not
     # inlined, since the fast loop is measurably slower when it shares
     # registers with the code around it.
-    cdef unsigned i, entry, length, distance, num_bits = num_bits_reference
+    cdef unsigned short two_literals
+    cdef unsigned i, entry, length, distance = 0, \
+        num_bits = num_bits_reference
     cdef unsigned long long bit_buffer = bit_buffer_reference
     cdef const unsigned char* source = source_reference
     cdef unsigned char* output = output_reference
@@ -213,16 +225,19 @@ cdef noinline_void decode_symbols(
     while source < fast_source_end and output < fast_output_end:
         refill_bits_fast(source, bit_buffer, num_bits)
 
-        # Decode up to three literals, until reaching a length
+        # Decode up to three table entries (up to six literals), until reaching
+        # a length
+        length = 0
         for i in range(3):
             entry = tables.combined_table[bit_buffer & 2047]
-            length = (entry >> 16) & 511
             if entry & 64:
                 break
-            output[0] = entry >> 8
-            output += entry >> 31
+            two_literals = entry >> 8
+            memcpy(output, &two_literals, 2)
+            output += entry >> 30
             take_bits(entry & 63, bit_buffer, num_bits)
-            if length > 0:
+            if entry & 128:
+                length = (entry >> 16) & 511
                 break
         if entry & 64:
             entry = decode_symbol(
@@ -257,7 +272,7 @@ cdef noinline_void decode_symbols(
 cdef struct GzipStream:
     int fd
     unsigned long long file_offset, file_size, input_size, bit_buffer
-    unsigned num_bits, num_members, stage, stored_size
+    unsigned num_bits, num_members, stage, stored_size, alignment
     bint is_final
     unsigned char* input
     const unsigned char* source
@@ -434,10 +449,11 @@ cdef bint decompress_gzip(
         unsigned char*& output,
         const unsigned char* output_target,
         uninitialized_vector[GzipPiece]& pieces,
+        uninitialized_vector[unsigned char]& scratch,
         atomic_int& error,
         SigintChecker checker) noexcept nogil:
     # Decompress more of a gzip file until reaching `output_target`, or up to
-    # 274 bytes past it, or the end of the file. Matches may refer as far back
+    # 280 bytes past it, or the end of the file. Matches may refer as far back
     # as `output_start`. Returns False on error.
     cdef int status
     cdef unsigned block_type
@@ -461,8 +477,10 @@ cdef bint decompress_gzip(
             stream.source_end = stream.input + size
             size = min(stream.input_size - size,
                        stream.file_size - stream.file_offset)
-            if not pread_all(stream.fd, <char*> stream.source_end, size,
-                             stream.file_offset, size, error, checker):
+            if not pread_aligned(
+                    stream.fd, <char*> stream.source_end, size,
+                    stream.file_offset, size, stream.alignment, scratch, error,
+                    checker):
                 return False
             stream.source_end += size
             stream.file_offset += size
@@ -741,6 +759,7 @@ cdef void read_mtx_blocks(
         const unsigned long long file_size,
         const unsigned long long header_size,
         const unsigned long long max_read_size,
+        const unsigned alignment,
         const bint major_first,
         const unsigned num_major,
         const unsigned num_minor,
@@ -749,6 +768,7 @@ cdef void read_mtx_blocks(
         unsigned char[::1] history,
         MtxProgress& progress,
         uninitialized_vector[unsigned char]& text_buffer,
+        uninitialized_vector[unsigned char]& scratch,
         uninitialized_vector[MtxRun]& runs,
         uninitialized_vector[MtxBlock]& blocks,
         uninitialized_vector[GzipPiece]& pieces,
@@ -793,9 +813,10 @@ cdef void read_mtx_blocks(
                 text_end = text_start
                 size = 0
             else:
-                if not pread_all(
+                if not pread_aligned(
                         fd, <char*> text_start - size, end - start + size,
-                        start - size, max_read_size, error, checker):
+                        start - size, max_read_size, alignment, scratch, error,
+                        checker):
                     return
                 text_end = text_start + (end - start)
                 if end == file_size and (text_end - 1)[0] != 10:
@@ -814,7 +835,8 @@ cdef void read_mtx_blocks(
             if not is_finished:
                 if not decompress_gzip(
                         stream, text_start - size, text_end,
-                        text_start + block_size, pieces, error, checker):
+                        text_start + block_size, pieces, scratch, error,
+                        checker):
                     return
                 progress.is_finished = stream.stage == 5
                 size = min(size + (text_end - text_start),
@@ -903,7 +925,7 @@ def read_mtx_header(str filename):
         ordered by row instead of by column, and the size of the header.
     """
     cdef unsigned long long text_size = 1 << 17
-    cdef uninitialized_vector[unsigned char] input_buffer, text_buffer
+    cdef uninitialized_vector[unsigned char] input_buffer, text_buffer, scratch
     cdef uninitialized_vector[GzipPiece] pieces
     cdef unsigned char* text_end
     cdef GzipStream stream
@@ -926,8 +948,8 @@ def read_mtx_header(str filename):
             text_end = text_buffer.data()
             with SigintChecker() as checker, nogil:
                 decompress_gzip(stream, text_buffer.data(), text_end,
-                                text_buffer.data() + text_size, pieces, error,
-                                checker)
+                                text_buffer.data() + text_size, pieces,
+                                scratch, error, checker)
             if error.load():
                 _raise_error(error.load())
             text = text_buffer.data()[:text_end - text_buffer.data()]
@@ -992,12 +1014,13 @@ def read_mtx_body(
     """
     cdef bint is_ordered = True, is_sorted = True
     cdef unsigned thread_index, i, num_major = indptr.shape[0] - 1, \
-        checksum = 0, member_size = 0
+        alignment = 1, checksum = 0, member_size = 0
     cdef unsigned long long j, max_read_size, num_blocks = 0, num_runs = 0, \
         next_major = 0, history_size = HISTORY_SIZE
     cdef uninitialized_vector[unsigned char] input_buffer
     cdef vector[unsigned] crc32_table
-    cdef vector[uninitialized_vector[unsigned char]] text_buffers
+    cdef vector[uninitialized_vector[unsigned char]] text_buffers, \
+        scratch_buffers
     cdef vector[uninitialized_vector[MtxRun]] runs
     cdef vector[uninitialized_vector[MtxBlock]] thread_blocks
     cdef vector[uninitialized_vector[GzipPiece]] pieces
@@ -1024,6 +1047,7 @@ def read_mtx_body(
     crc32_table.resize(2048)
     build_crc32_table(crc32_table)
     text_buffers.resize(num_threads)
+    scratch_buffers.resize(num_threads)
     runs.resize(num_threads)
     thread_blocks.resize(num_threads)
     pieces.resize(num_threads)
@@ -1038,9 +1062,10 @@ def read_mtx_body(
         if is_gzipped:
             # Only one thread at a time decompresses
             max_read_size = open_direct(
-                filename, os.O_RDONLY, nfs_limits, 1, flags, fds)
+                filename, os.O_RDONLY, nfs_limits, 1, flags, fds, alignment)
             memset(&stream, 0, sizeof(stream))
             stream.fd = fds[0]
+            stream.alignment = alignment
             stream.file_size = file_size
             stream.input_size = 1 << 23
             input_buffer.resize(stream.input_size + 64)
@@ -1049,17 +1074,18 @@ def read_mtx_body(
             stream.source = stream.source_end = stream.input + 8
         else:
             max_read_size = open_direct(
-                filename, os.O_RDONLY, nfs_limits, num_threads, flags, fds)
+                filename, os.O_RDONLY, nfs_limits, num_threads, flags, fds,
+                alignment)
         j = file_size
         with SigintChecker() as checker, nogil, \
                 parallel(num_threads=num_threads):
             thread_index = threadid()
             read_mtx_blocks(
                 fds[thread_index % fds.size()], j, header_size, max_read_size,
-                major_first, num_major, num_minor, crc32_table, stream,
-                history, progress, text_buffers[thread_index],
-                runs[thread_index], thread_blocks[thread_index],
-                pieces[thread_index],
+                alignment, major_first, num_major, num_minor, crc32_table,
+                stream, history, progress, text_buffers[thread_index],
+                scratch_buffers[thread_index], runs[thread_index],
+                thread_blocks[thread_index], pieces[thread_index],
                 all_sorted[thread_index * THREAD_STRIDE], indices, data,
                 next_block, turn, error, checker)
     finally:
@@ -1326,7 +1352,7 @@ def write_mtx(
         num_threads: the number of threads to use
     """
     cdef unsigned thread_index, i, indices_size = indices.itemsize, \
-        data_size = data.itemsize
+        data_size = data.itemsize, alignment = 1
     cdef unsigned long long max_write_size, position
     cdef char indices_kind = ord(indices.dtype.kind), \
         data_kind = ord(data.dtype.kind)
@@ -1371,7 +1397,8 @@ def write_mtx(
     find_nfs_limits(filename, nfs_limits)
     try:
         max_write_size = open_direct(
-            filename, os.O_WRONLY, nfs_limits, num_threads, flags, fds)
+            filename, os.O_WRONLY, nfs_limits, num_threads, flags, fds,
+            alignment)
         # `open_direct()` may overwrite the start of the file, so write the
         # header afterwards
         with open(filename, 'r+b') as f:

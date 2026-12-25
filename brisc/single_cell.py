@@ -537,15 +537,10 @@ class SingleCell:
                         unique=True)
 
                 # Loading happens in three stages:
-                # 1. Tabulate which HDF5 datasets we need to load (except uns)
-                # 2. Load datasets in parallel using threads + our custom
-                #    Cython HDF5 reader (supporting contiguous, chunked, and
-                #    compressed datasets). Store the preloaded datasets in a
-                #    cache.
-                # 3. Assemble the SingleCell dataset, loading from the
-                #    cache if the dataset is there, and otherwise loading
-                #    it single-threaded. uns is always loaded single-threaded.
-                # When loading single-threaded, skip steps 1 and 2.
+                # 1. Tabulate which HDF5 datasets we need to load.
+                # 2. Load them in parallel using our custom Cython HDF5 reader
+                #    (supporting contiguous, chunked, and compressed datasets).
+                # 3. Assemble the SingleCell dataset from the loaded arrays.
 
                 with HDF5File(source) as h5ad_file:
                     # Determine which `X` and `var` keys to load
@@ -690,6 +685,11 @@ class SingleCell:
                                     SingleCell._fits_uint16(value):
                                 uint16_names.append(value['indices'].name)
 
+                    # `uns`
+                    if uns is None and 'uns' in h5ad_file:
+                        SingleCell._tabulate_uns(
+                            h5ad_file['uns'], datasets_to_load)
+
                     # 2. Load datasets in parallel
                     loaded_datasets = \
                         h5ad_file.read_datasets_parallel(
@@ -699,10 +699,7 @@ class SingleCell:
                             num_threads=num_threads,
                             uint16_names=uint16_names)
 
-                    # 3. Assemble the SingleCell dataset, loading from the
-                    #    cache if the dataset is there, and otherwise loading
-                    #    it single-threaded. Always load `uns` single-threaded
-                    #    for simplicity, since it's rarely that large.
+                    # 3. Assemble the SingleCell dataset
 
                     # Load `X`
                     if not load_X:
@@ -813,7 +810,8 @@ class SingleCell:
 
                     # Load `uns`
                     if uns is None and 'uns' in h5ad_file:
-                        self.uns = SingleCell._read_uns(h5ad_file['uns'])
+                        self.uns = SingleCell._read_uns(
+                            h5ad_file['uns'], loaded_datasets)
                     else:
                         self.uns = {}
             elif source.endswith('.h5Seurat') or \
@@ -939,6 +937,11 @@ class SingleCell:
                                     SingleCell._fits_uint16(value):
                                 uint16_names.append(value['indices'].name)
 
+                    # `uns`
+                    if uns is None:
+                        SingleCell._tabulate_uns(
+                            h5Seurat_file['misc'], datasets_to_load)
+
                     # 2. Load datasets in parallel
                     meta_data = h5Seurat_file['meta.data']
                     index_name = meta_data.attrs['_index']
@@ -1022,7 +1025,7 @@ class SingleCell:
                     # Load `uns`
                     if uns is None:
                         self.uns = SingleCell._read_h5Seurat_uns(
-                            h5Seurat_file['misc'])
+                            h5Seurat_file['misc'], loaded_datasets)
                     else:
                         self.uns = {}
 
@@ -1648,32 +1651,94 @@ class SingleCell:
         self._uns = Uns(uns)
 
     @staticmethod
-    def _read_uns(uns_group: HDF5Group) -> UnsDict:
+    def _tabulate_uns(uns_group: HDF5Group,
+                      datasets_to_load: set[str]) -> None:
+        """
+        Recursively add all non-empty datasets in `uns` (or `misc` in an
+        `.h5Seurat` file) to `datasets_to_load`.
+        """
+        for value in uns_group.values():
+            if isinstance(value, HDF5Group):
+                SingleCell._tabulate_uns(value, datasets_to_load)
+            elif value.shape is not None:
+                datasets_to_load.add(value.name)
+
+    @staticmethod
+    def _read_uns(
+            uns_group: HDF5Group,
+            loaded_datasets: dict[str, np.ndarray] | None = None) -> UnsDict:
         """
         Recursively load `uns` from an `.h5ad` file.
 
         Args:
             uns_group: `uns` as an `HDF5Group`
+            loaded_datasets: optional dictionary of preloaded datasets
 
         Returns:
             The loaded `uns`.
         """
-        return {key: SingleCell._read_uns(value)
-                     if isinstance(value, HDF5Group) else
-                     None if value.shape is None else
-                     ((pl.Series(value[:]).cast(pl.String).to_numpy()
-                       if value.ndim == 1 else
-                       pl.Series(value[:].ravel()).cast(pl.String)
-                         .to_numpy().reshape(value.shape))
-                      if value.shape else value[()].decode('utf-8'))
-                     if value.dtype == object else
-                     (value[:] if value.shape else value[()].item())
-                for key, value in uns_group.items()}
+        result: UnsDict = {}
+        for key, value in uns_group.items():
+            if isinstance(value, HDF5Group):
+                result[key] = SingleCell._read_uns(value, loaded_datasets)
+            elif value.shape is None:
+                result[key] = None
+            elif loaded_datasets is not None and \
+                    value.name in loaded_datasets:
+                raw = loaded_datasets.pop(value.name)
+                if value.dtype == object:
+                    if not value.shape:
+                        elem = raw[0]
+                        result[key] = elem.decode('utf-8') \
+                            if isinstance(elem, bytes) else elem
+                    elif isinstance(raw, pl.Series):
+                        result[key] = raw.to_numpy() if value.ndim == 1 else \
+                            raw.to_numpy().reshape(value.shape)
+                    else:
+                        result[key] = (
+                            pl.Series(raw).cast(pl.String).to_numpy()
+                            if value.ndim == 1 else
+                            pl.Series(raw.ravel()).cast(pl.String)
+                            .to_numpy().reshape(value.shape))
+                elif not value.shape:
+                    result[key] = raw.item()
+                else:
+                    result[key] = raw
+            elif value.dtype == object:
+                result[key] = (
+                    (pl.Series(value[:]).cast(pl.String).to_numpy()
+                     if value.ndim == 1 else
+                     pl.Series(value[:].ravel()).cast(pl.String)
+                     .to_numpy().reshape(value.shape))
+                    if value.shape else value[()].decode('utf-8'))
+            else:
+                result[key] = value[:] if value.shape else value[()].item()
+        return result
 
     @staticmethod
-    def _read_h5Seurat_uns_value(value: HDF5Dataset) -> UnsItem:
+    def _read_h5Seurat_uns_value(
+            value: HDF5Dataset,
+            loaded_datasets: dict[str, np.ndarray] | None = None) -> UnsItem:
         if value.shape is None:
             return None
+        if loaded_datasets is not None and value.name in loaded_datasets:
+            raw = loaded_datasets.pop(value.name)
+            if value.dtype == object:
+                if not value.shape or (value.ndim == 1 and
+                                       value.shape[0] == 1):
+                    elem = raw[0]
+                    return elem.decode('utf-8') \
+                        if isinstance(elem, bytes) else elem
+                if isinstance(raw, pl.Series):
+                    return raw.to_numpy() if value.ndim == 1 else \
+                        raw.to_numpy().reshape(value.shape)
+                return pl.Series(raw).cast(pl.String).to_numpy() \
+                    if value.ndim == 1 else \
+                    pl.Series(raw.ravel()).cast(pl.String)\
+                    .to_numpy().reshape(value.shape)
+            if not value.shape or (value.ndim == 1 and value.shape[0] == 1):
+                return raw.item()
+            return raw
         if value.dtype == object:
             if not value.shape:
                 raw = value[()]
@@ -1693,19 +1758,23 @@ class SingleCell:
         return value[:]
 
     @staticmethod
-    def _read_h5Seurat_uns(uns_group: HDF5Group) -> UnsDict:
+    def _read_h5Seurat_uns(
+            uns_group: HDF5Group,
+            loaded_datasets: dict[str, np.ndarray] | None = None) -> UnsDict:
         """
         Recursively load `uns` (i.e. `misc`) from an `.h5Seurat` file.
 
         Args:
             uns_group: `uns` as an `HDF5Group`
+            loaded_datasets: optional dictionary of preloaded datasets
 
         Returns:
             The loaded `uns`.
         """
-        return {key: SingleCell._read_h5Seurat_uns(value)
+        return {key: SingleCell._read_h5Seurat_uns(value, loaded_datasets)
                      if isinstance(value, HDF5Group) else
-                     SingleCell._read_h5Seurat_uns_value(value)
+                     SingleCell._read_h5Seurat_uns_value(
+                         value, loaded_datasets)
                 for key, value in uns_group.items()}
 
     @staticmethod
@@ -2404,7 +2473,10 @@ class SingleCell:
                 elif category_encoding_type == 'string-array' or (
                         isinstance(category_object, HDF5Dataset) and
                         category_object.dtype == object):
-                    cat_series = pl.Series(categories).cast(pl.String)
+                    cat_series = categories \
+                        if isinstance(categories, pl.Series) and \
+                        categories.dtype == pl.String else \
+                        pl.Series(categories).cast(pl.String)
                     enum_type = pl.Enum(cat_series)
                     num_categories = len(cat_series)
                     if codes.dtype not in (np.int8, np.int16, np.int32,
@@ -2584,8 +2656,11 @@ class SingleCell:
         # Get the list of which columns are Boolean
         Boolean_columns = group.attrs.get('logicals', ())
 
-        # Create the DataFrame
+        # Create the DataFrame, deferring column conversions so polars can
+        # run them in parallel
         data = {}
+        expressions = [pl.col(pl.Binary).replace({b'NA': None})
+                       .cast(pl.String)]
         for column in chain(group.attrs['_index'], columns):
             value = group[column]
             if isinstance(value, HDF5Group):
@@ -2607,28 +2682,30 @@ class SingleCell:
                     raise ValueError(error_message)
                 values = SingleCell._read_dataset(
                     value['values'], loaded_datasets)
-                levels = pl.Enum(pl.Series(value['levels'][:]).cast(pl.String))
-                codes = pl.Series(values).replace({-2147483648: None}) - 1
-                data[column] = codes\
-                    .cast(pl.Series(dtype=levels).to_physical().dtype)\
-                    .cat.to(levels)
+                levels_raw = SingleCell._read_dataset(
+                    value['levels'], loaded_datasets)
+                levels_series = levels_raw \
+                    if isinstance(levels_raw, pl.Series) and \
+                    levels_raw.dtype == pl.String else \
+                    pl.Series(levels_raw).cast(pl.String)
+                levels = pl.Enum(levels_series)
+                num_levels = len(levels_series)
+                physical_dtype = pl.UInt8 if num_levels <= 256 else \
+                    pl.UInt16 if num_levels <= 65536 else pl.UInt32
+                data[column] = pl.Series(values)
+                expressions.append(
+                    (pl.col(column).replace({-2147483648: None}) - 1)
+                    .cast(physical_dtype).cat.to(levels))
             else:
                 data[column] = pl.Series(SingleCell._read_dataset(
                     value, loaded_datasets), nan_to_null=True)
                 if column in Boolean_columns:
-                    data[column] = data[column]\
-                        .replace({2: None})\
-                        .cast(pl.Boolean)
+                    expressions.append(
+                        pl.col(column).replace({2: None}).cast(pl.Boolean))
                 elif data[column].dtype == pl.Int32:
-                    data[column] = data[column].replace({-2147483648: None})
-        data = pl.DataFrame(data)
-
-        # NumPy doesn't support encoding object-dtyped string arrays as UTF-8,
-        # so do the conversion in polars instead. Also convert `b'NA'`
-        # (h5Seurat's missing value indicator) to `null`.
-        data = data.with_columns(pl.col(pl.Binary).replace({b'NA': None})
-                                 .cast(pl.String))
-        return data
+                    expressions.append(
+                        pl.col(column).replace({-2147483648: None}))
+        return pl.DataFrame(data).with_columns(expressions)
 
     @staticmethod
     def read_obs(h5ad_file: str | Path,
@@ -3149,7 +3226,12 @@ class SingleCell:
             raise FileNotFoundError(error_message)
         with HDF5File(filename) as f:
             if 'uns' in f:
-                return SingleCell._read_uns(f['uns'])
+                datasets_to_load: set[str] = set()
+                SingleCell._tabulate_uns(f['uns'], datasets_to_load)
+                loaded_datasets = f.read_datasets_parallel(
+                    datasets_to_load, num_cells=0,
+                    num_threads=os.cpu_count() or 1)
+                return SingleCell._read_uns(f['uns'], loaded_datasets)
             else:
                 return {}
 
