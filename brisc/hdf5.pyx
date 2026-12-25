@@ -5,19 +5,21 @@ cimport numpy as np
 np.import_array()
 from cpython.bytes cimport PyBytes_FromStringAndSize
 from cpython.ref cimport PyObject, Py_INCREF, Py_XDECREF
-from cython.parallel cimport parallel, prange, threadid
+from cython.parallel cimport parallel, threadid
 from libc.stdlib cimport calloc, free
 from libc.string cimport memcmp, memcpy, memset
 from libcpp.vector cimport vector
-from .cyutils cimport SigintChecker, copy_cast_to, sort
+from .cyutils cimport SigintChecker, copy_cast_to, noinline_void, sort
+from .io cimport EINTR, NFSLimits, atomic_int, atomic_ull, \
+    build_huffman_table, close_direct, copy_match, decode_symbol, errno, \
+    find_nfs_limits, make_huffman_entry, open_direct, prefetch, pread, \
+    pread_all, pwrite, read_uint, refill_bits, refill_bits_fast, take_bits
 from .numa cimport uninitialized_vector
 from .types cimport unsigned_code, unsigned_integer
 
 import math
-import mmap
 import os
 import struct
-import sys
 import numpy as np
 import polars as pl
 from brisc.utils import numa_zeros
@@ -28,112 +30,6 @@ cdef extern from "Python.h":
     object PyCapsule_New(void* pointer, const char* name,
                          PyCapsule_Destructor destructor)
     void* PyCapsule_GetPointer(PyObject* capsule, const char* name) noexcept
-
-
-cdef extern from * nogil:
-    """
-    #if defined(_WIN32)
-        #ifndef WIN32_LEAN_AND_MEAN
-        #define WIN32_LEAN_AND_MEAN
-        #endif
-        #ifndef NOMINMAX
-        #define NOMINMAX
-        #endif
-        #include <windows.h>
-        #include <io.h>
-
-        // Thread-safe pread equivalent for Windows using native Win32 API
-        static inline long long cython_pread(int fd, void *buf, size_t count,
-                                             long long offset) {
-            HANDLE h = (HANDLE)_get_osfhandle(fd);
-            if (h == INVALID_HANDLE_VALUE) {
-                errno = EBADF;
-                return -1;
-            }
-
-            OVERLAPPED o = {0};
-            o.Offset = (DWORD)(offset & 0xFFFFFFFF);
-            o.OffsetHigh = (DWORD)(offset >> 32);
-
-            DWORD bytesRead = 0;
-            if (!ReadFile(h, buf, (DWORD)count, &bytesRead, &o)) {
-                if (GetLastError() == ERROR_HANDLE_EOF) {
-                    return 0; // End of file reached gracefully
-                }
-                return -1; // Actual read error
-            }
-            return (long long)bytesRead;
-        }
-        #define CYTHON_PREAD cython_pread
-
-        // Thread-safe pwrite equivalent for Windows using native Win32 API
-        static inline long long cython_pwrite(int fd, const void *buf,
-                                              size_t count, long long offset) {
-            OVERLAPPED o = {0};
-            o.Offset = (DWORD)(offset & 0xFFFFFFFF);
-            o.OffsetHigh = (DWORD)(offset >> 32);
-
-            DWORD bytesWritten = 0;
-            if (!WriteFile((HANDLE)_get_osfhandle(fd), buf, (DWORD)count,
-                           &bytesWritten, &o)) {
-                errno = GetLastError() == ERROR_DISK_FULL ? ENOSPC : EIO;
-                return -1;
-            }
-            return (long long)bytesWritten;
-        }
-        #define CYTHON_PWRITE cython_pwrite
-        static inline void prefetch(int, long long, long long) {}
-        static inline void sleep_ms(int ms) {
-            Sleep(ms);
-        }
-    #else
-        #include <unistd.h>
-        #include <time.h>
-        #include <fcntl.h>
-
-        #define CYTHON_PREAD pread
-        #define CYTHON_PWRITE pwrite
-
-        // Start reading part of a file into the page cache, without waiting
-        static inline void prefetch(int fd, long long offset, long long size) {
-            #ifdef __APPLE__
-                struct radvisory advice = {offset, (int) size};
-                fcntl(fd, F_RDADVISE, &advice);
-            #else
-                posix_fadvise(fd, offset, size, POSIX_FADV_WILLNEED);
-            #endif
-        }
-        static inline void sleep_ms(int ms) {
-            usleep(ms * 1000);
-        }
-
-    #endif
-    """
-    long long pread "CYTHON_PREAD"(int fd, void *buf, size_t count,
-                                   long long offset) noexcept
-    long long pwrite "CYTHON_PWRITE"(int fd, const void *buf, size_t count,
-                                     long long offset) noexcept
-    void sleep_ms(int ms) noexcept nogil
-    void prefetch(int fd, long long offset, long long size) noexcept
-
-
-cdef extern from "<errno.h>" nogil:
-    int errno
-    int EINTR
-    int EAGAIN
-    int EIO
-
-
-cdef extern from "<atomic>" namespace "std" nogil:
-    cdef cppclass atomic_int "std::atomic<int>":
-        atomic_int()
-        void store(int)
-        int load()
-        int exchange(int)
-    cdef cppclass atomic_ull "std::atomic<unsigned long long>":
-        atomic_ull()
-        void store(unsigned long long)
-        unsigned long long fetch_add(unsigned long long)
 
 
 cdef extern from * nogil:
@@ -363,52 +259,6 @@ def make_nullable_series(values, np.ndarray mask):
 # File I/O
 ###############################################################################
 
-cdef inline bint pread_all(
-        const int fd,
-        char* buffer,
-        const unsigned long long size,
-        const unsigned long long offset,
-        const unsigned long long max_read_size,
-        atomic_int& error,
-        SigintChecker checker) noexcept nogil:
-    # Reads at most `max_read_size` bytes at a time, to allow interrupt checks.
-    # Returns whether to keep going, i.e. False if this or any other thread
-    # encountered an error or was interrupted
-    cdef unsigned eagain_retries = 0, eio_retries = 0
-    cdef unsigned long long total = 0
-    cdef long long bytes_read
-
-    while total < size:
-        bytes_read = pread(fd, buffer + total,
-                           min(size - total, max_read_size), offset + total)
-        if bytes_read < 0:
-            if errno == EINTR:
-                # Interrupted by signal. No delay, instant retry.
-                continue
-            elif errno == EAGAIN and eagain_retries < 50:
-                # Network queue full. Small backoff, many retries.
-                eagain_retries += 1
-                sleep_ms(1 + eagain_retries)  # 2ms, 3ms, 4ms...
-                continue
-            elif errno == EIO and eio_retries < 6:
-                # Transient Lustre OST disconnect or lock revocation.
-                # Heavier exponential backoff, fewer retries.
-                eio_retries += 1
-                sleep_ms(10 * (1 << eio_retries))  # 20ms, 40ms, 80ms, 160ms...
-                continue
-            # Fatal OS/alignment/memory error (EBADF, EFAULT, EINVAL, etc.)
-            error.exchange(errno)
-            return False
-        elif bytes_read == 0:
-            # Reached true EOF before expected size (truncated/corrupted file)
-            error.exchange(-1)
-            return False
-        total += bytes_read
-        if checker.interrupted():
-            return False
-    return not error.load()
-
-
 cdef void _raise_error(const int error_code) except *:
     if error_code == -1:
         error_message = 'unexpected end of HDF5 file; the file is truncated'
@@ -430,339 +280,216 @@ cdef void _raise_error(const int error_code) except *:
         raise OSError(error_code, error_message)
 
 
-cdef class _ParallelFile:
-    """A file that can be read or written with one descriptor per thread."""
-    cdef str filename
-    cdef int access_mode, direct_flags
-    cdef vector[int] direct_fds
-    cdef unsigned max_requests
-    cdef unsigned long long nfs_num_slots, nfs_request_size
+cdef noinline_void adler32(
+        const unsigned char* data,
+        const unsigned long long size,
+        unsigned& checksum_1,
+        unsigned& checksum_2) noexcept nogil:
+    # Compute the Adler-32 checksum of `data[:size]` in 5552-byte blocks (the
+    # most bytes that can be summed without 32-bit overflow). Accumulate 32
+    # columns of 16-bit sums over 22-row chunks (255 * 22 * 21 / 2 = 58,905 <
+    # 65,536) so the inner loop auto-vectorizes without widening or spilling
+    # across AVX-512, AVX2, SSE, and NEON.
+    cdef unsigned i, j, row, block_size, num_rows, rows_left, processed, \
+        sum_values, sum_previous, sum_weighted
+    cdef unsigned long long position = 0
+    cdef const unsigned char* row_data
+    cdef unsigned short[32] total_sums, local_sums, local_previous
+    cdef unsigned[32] total_previous
+    while position < size:
+        block_size = min(size - position, 5552ULL)
+        num_rows = block_size >> 5
+        if num_rows > 0:
+            memset(total_sums, 0, sizeof(total_sums))
+            memset(total_previous, 0, sizeof(total_previous))
+            row_data = data + position
+            rows_left = num_rows
+            while rows_left >= 22:
+                memset(local_sums, 0, sizeof(local_sums))
+                memset(local_previous, 0, sizeof(local_previous))
+                for row in range(22):
+                    for j in range(32):
+                        local_previous[j] += local_sums[j]
+                        local_sums[j] += row_data[j]
+                    row_data += 32
+                for j in range(32):
+                    total_previous[j] += \
+                        local_previous[j] + 22U * total_sums[j]
+                    total_sums[j] += local_sums[j]
+                rows_left -= 22
+            if rows_left > 0:
+                memset(local_sums, 0, sizeof(local_sums))
+                memset(local_previous, 0, sizeof(local_previous))
+                for row in range(rows_left):
+                    for j in range(32):
+                        local_previous[j] += local_sums[j]
+                        local_sums[j] += row_data[j]
+                    row_data += 32
+                for j in range(32):
+                    total_previous[j] += \
+                        local_previous[j] + rows_left * total_sums[j]
+                    total_sums[j] += local_sums[j]
+            processed = num_rows << 5
+            sum_values = 0
+            sum_previous = 0
+            sum_weighted = 0
+            for j in range(32):
+                sum_values += total_sums[j]
+                sum_previous += total_previous[j]
+                sum_weighted += (32 - j) * total_sums[j]
+            checksum_2 += \
+                checksum_1 * processed + 32 * sum_previous + sum_weighted
+            checksum_1 += sum_values
+            position += processed
+            block_size -= processed
+        checksum_2 += checksum_1 * block_size
+        for i in range(block_size):
+            checksum_1 += data[position + i]
+            checksum_2 += (block_size - i) * data[position + i]
+        checksum_1 %= 65521
+        checksum_2 %= 65521
+        position += block_size
 
-    cdef unsigned long long open_direct(self,
-                                        const unsigned num_threads) except 0:
-        """
-        Open one file descriptor per thread for reading or writing data, with
-        `O_DIRECT` if the file system supports it for unaligned data, and
-        otherwise with buffered I/O. Threads only share descriptors if the
-        process runs out of them: Linux's NFS client updates the open file's
-        reference counts for every page read or written with `O_DIRECT`, a
-        severe bottleneck when many threads share a descriptor.
 
-        Returns:
-            The maximum number of bytes each thread should read or write at a
-            time.
-        """
-        cdef int fd
-        cdef unsigned num_open, i
-        if self.direct_fds.empty():
-            self.direct_flags = self.access_mode | getattr(os, 'O_BINARY', 0)
-            if hasattr(os, 'O_DIRECT'):
-                try:
-                    fd = os.open(self.filename,
-                                 self.access_mode | os.O_DIRECT)
-                except OSError:
-                    pass
-                else:
-                    try:
-                        with mmap.mmap(-1, 4096) as buffer, \
-                                memoryview(buffer) as view, \
-                                view[1:2] as unaligned:
-                            if self.access_mode == os.O_RDONLY:
-                                os.preadv(fd, [unaligned], 1)
-                            else:  # the superblock is not written yet
-                                os.pwritev(fd, [unaligned], 1)
-                        self.direct_flags = self.access_mode | os.O_DIRECT
-                    except OSError:
-                        pass
-                    finally:
-                        os.close(fd)
-        num_open = self.direct_fds.size()
-        if num_open < num_threads:
-            # Open in parallel, since this is slow on network file systems
-            self.direct_fds.resize(num_threads, -1)
-            for i in prange(num_open, num_threads, nogil=True,
-                            num_threads=min(num_threads, self.max_requests)):
-                with gil:
-                    try:
-                        self.direct_fds[i] = \
-                            os.open(self.filename, self.direct_flags)
-                    except OSError:
-                        pass
-            fds = [fd for fd in self.direct_fds if fd != -1]
-            if len(fds) < num_threads:
-                # Leave some descriptors for the rest of the process
-                for fd in fds[len(fds) // 2 + 1:]:
-                    os.close(fd)
-                self.direct_fds = fds = fds[:len(fds) // 2 + 1]
-                if not fds:  # raise the error, unless it was temporary
-                    self.direct_fds.push_back(
-                        os.open(self.filename, self.direct_flags))
-            for fd in fds:
-                if sys.platform == 'darwin':
-                    import fcntl
-                    fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
-                if hasattr(os, 'posix_fadvise'):
-                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
-        if self.nfs_num_slots == 0:
-            return 33_554_432
-        return min(max((self.nfs_num_slots - 1) / num_threads, 1ULL) *
-                   self.nfs_request_size, 33_554_432ULL)
+cdef inline void _decode_symbols(
+        const unsigned char*& source_reference,
+        const unsigned char* fast_source_end,
+        unsigned char*& output_reference,
+        const unsigned char* output_start,
+        const unsigned char* fast_output_end,
+        unsigned long long& bit_buffer_reference,
+        unsigned& num_bits_reference,
+        const unsigned* length_table,
+        const unsigned* combined_table,
+        const unsigned* distance_table,
+        const unsigned element_size,
+        const unsigned match_bits,
+        const unsigned num_match_bits,
+        const unsigned match_mask,
+        int& status) noexcept nogil:
+    # Fast loop for `zlib_decompress()`, used until near the end of the input
+    # or output. Sets `status` to 1 at the end of the block, 0 if the careful
+    # loop is needed, or -1 if the stream is corrupted. Bits of `bit_buffer`
+    # past the first `num_bits` are always either zero or the stream's actual
+    # next bits, so they do not need to be masked out.
+    cdef unsigned i, entry, count, length, num_bits = num_bits_reference, \
+        distance = 0
+    cdef unsigned short two_literals
+    cdef unsigned long long element, bit_buffer = bit_buffer_reference
+    cdef const unsigned char* source = source_reference
+    cdef unsigned char* output = output_reference
 
-    cdef void find_nfs_limits(self) except *:
-        """
-        If the file is on NFS over RDMA, find the number of requests the mount
-        can have in flight at once, and the size of each. When it runs out of
-        slots for requests, Linux makes the next one sleep for 250 ms (see
-        `xprt_rdma_alloc_slot()` and `call_reserveresult()` in net/sunrpc).
-        """
-        self.nfs_num_slots = 0
-        self.max_requests = ~0U
-        if sys.platform != 'linux':
-            return
-        device = os.stat(self.filename).st_dev
-        device = f'{os.major(device)}:{os.minor(device)}'
-        try:
-            with open('/proc/self/mountinfo') as mounts:
-                for line in mounts:
-                    mount, _, file_system = line.partition(' - ')
-                    if mount.split()[2] == device:
+    status = 0
+    while source < fast_source_end and output < fast_output_end:
+        if element_size > 0 and output - output_start >= 8:
+            memcpy(&element, output - element_size, 8)
+            # Stop early enough to leave room for the rest of the fast loop's
+            # iteration
+            while source + 8 < fast_source_end and \
+                    output + 24 < fast_output_end:
+                refill_bits_fast(source, bit_buffer, num_bits)
+                # Three elements need up to 3 * (11 + 3 + 2) = 48 bits
+                for i in range(3):
+                    entry = length_table[bit_buffer & 2047]
+                    count = entry & 63
+                    if not entry & 0x80000000U or \
+                            ((bit_buffer >> count) & match_mask) != match_bits:
                         break
+                    take_bits(count + num_match_bits, bit_buffer, num_bits)
+                    element = (element & ~255ULL) | ((entry >> 8) & 255)
+                    memcpy(output, &element, 8)
+                    output += element_size
                 else:
-                    return
-            file_system_type, *_, options = file_system.split()
-            options = dict(option.partition('=')[::2]
-                           for option in options.split(','))
-            if not file_system_type.startswith('nfs') or \
-                    options.get('proto') not in ('rdma', 'rdma6'):
-                return
-            with open('/proc/sys/sunrpc/rdma_slot_table_entries') as slots:
-                # Requests other than reads or writes of data may all use one
-                # connection
-                self.max_requests = int(slots.read())
-            self.nfs_num_slots = \
-                self.max_requests * int(options.get('nconnect', 1))
-            self.nfs_request_size = \
-                min(int(options['rsize']), int(options['wsize']))
-        except OSError:
-            pass  # /proc is not available
+                    continue
+                break
+        refill_bits_fast(source, bit_buffer, num_bits)
 
-    cdef void close_direct(self) except *:
-        while not self.direct_fds.empty():
-            os.close(self.direct_fds.back())
-            self.direct_fds.pop_back()
-
-
-cdef inline unsigned long long read_uint(
-        const unsigned char* source,
-        const unsigned num_bytes) noexcept nogil:
-    # Read a `num_bytes`-byte little-endian unsigned integer
-    cdef unsigned long long value = 0
-    memcpy(&value, source, num_bytes)
-    return value
-
-
-###############################################################################
-# Decompression
-###############################################################################
-
-cdef inline unsigned make_huffman_entry(
-        const unsigned symbol,
-        const unsigned num_bits,
-        const bint is_distance) noexcept nogil:
-    # Each entry of a Huffman decoding table is a bit-packed integer:
-    # - bits 0-7: the number of bits to consume, including extra bits
-    # - bits 8-23: the literal, base length, base distance, or subtable offset
-    # - bits 24-27: the number of extra length or distance bits
-    # - bit 29: is the symbol the end of the block?
-    # - bit 30: is the entry a pointer to a subtable? If so, bits 0-7 are the
-    #   number of bits used to index the subtable.
-    # - bit 31: is the symbol a literal?
-    # Invalid codes have an entry of 0.
-    cdef unsigned base, num_extra_bits
-    if is_distance:
-        if symbol >= 30:
-            return 0
-        num_extra_bits = 0 if symbol < 4 else (symbol - 2) >> 1
-        base = symbol + 1 if symbol < 4 else \
-            ((2 + (symbol & 1)) << num_extra_bits) + 1
-    elif symbol < 256:
-        return 0x80000000U | (symbol << 8) | num_bits
-    elif symbol == 256:
-        return 0x20000000U | num_bits
-    elif symbol >= 286:
-        return 0
-    elif symbol == 285:
-        num_extra_bits = 0
-        base = 258
-    else:
-        num_extra_bits = 0 if symbol < 265 else (symbol - 261) >> 2
-        base = symbol - 254 if symbol < 265 else \
-            ((4 + ((symbol - 1) & 3)) << num_extra_bits) + 3
-    return (num_extra_bits << 24) | (base << 8) | (num_bits + num_extra_bits)
-
-
-cdef inline bint build_huffman_table(
-        const unsigned char* code_lengths,
-        const unsigned num_symbols,
-        const unsigned table_bits,
-        const bint is_distance,
-        unsigned* table) noexcept nogil:
-    # Build a table to decode Huffman codes of up to 15 bits, `table_bits` at a
-    # time. Codes longer than this are decoded via subtables, stored after the
-    # main table and indexed with the codes' remaining bits. Returns whether
-    # the code lengths are valid.
-    cdef unsigned i, bits, symbol, code, reversed_code, entry, subtable, \
-        subtable_bits, max_bits = 15, num_codes_left = 1, \
-        table_size = 1U << table_bits, next_subtable = table_size
-    cdef unsigned[16] counts
-    cdef unsigned[17] next_code
-    memset(counts, 0, sizeof(counts))
-    memset(table, 0, table_size * sizeof(unsigned))
-    for symbol in range(num_symbols):
-        counts[code_lengths[symbol]] += 1
-    counts[0] = 0
-    while max_bits > 0 and counts[max_bits] == 0:
-        max_bits -= 1
-    if max_bits == 0:
-        return True  # no codes; valid as long as the table is never used
-
-    next_code[1] = 0
-    for bits in range(1, 16):
-        num_codes_left <<= 1
-        if counts[bits] > num_codes_left:
-            return False
-        num_codes_left -= counts[bits]
-        next_code[bits + 1] = (next_code[bits] + counts[bits]) << 1
-    # Incomplete codes are only valid if there is a single one-bit code. Since
-    # the code is otherwise complete, each subtable has at least two codes.
-    if num_codes_left > 0 and (max_bits > 1 or counts[1] > 1):
-        return False
-
-    subtable_bits = max_bits - table_bits if max_bits > table_bits else 0
-    for symbol in range(num_symbols):
-        bits = code_lengths[symbol]
-        if bits == 0:
+        # Decode up to three table entries (up to six literals), until reaching
+        # a length
+        length = 0
+        for i in range(3):
+            entry = combined_table[bit_buffer & 2047]
+            if entry & 64:
+                break
+            two_literals = entry >> 8
+            memcpy(output, &two_literals, 2)
+            output += entry >> 30
+            take_bits(entry & 63, bit_buffer, num_bits)
+            if entry & 128:
+                length = (entry >> 16) & 511
+                break
+        if entry & 64:
+            entry = decode_symbol(
+                length_table, 11, bit_buffer, num_bits, length)
+            if entry & 0x80000000U:
+                output[0] = entry >> 8
+                output += 1
+                continue
+            if entry & 0x20000000U:
+                status = 1
+                break
+        elif length == 0:
             continue
-        code = next_code[bits]
-        next_code[bits] += 1
-        reversed_code = 0
-        for i in range(bits):
-            reversed_code |= ((code >> i) & 1) << (bits - 1 - i)
-        if bits <= table_bits:
-            entry = make_huffman_entry(symbol, bits, is_distance)
-            while reversed_code < table_size:
-                table[reversed_code] = entry
-                reversed_code += 1U << bits
-        else:
-            i = reversed_code & (table_size - 1)
-            if table[i] == 0:
-                table[i] = 0x40000000U | (next_subtable << 8) | subtable_bits
-                next_subtable += 1U << subtable_bits
-            subtable = (table[i] >> 8) & 65535
-            entry = make_huffman_entry(symbol, bits - table_bits, is_distance)
-            i = reversed_code >> table_bits
-            while i < 1U << subtable_bits:
-                table[subtable + i] = entry
-                i += 1U << (bits - table_bits)
-    return True
+
+        # Decode a distance, which needs up to 28 bits
+        if num_bits < 28:
+            refill_bits_fast(source, bit_buffer, num_bits)
+        decode_symbol(distance_table, 8, bit_buffer, num_bits, distance)
+        if distance == 0 or \
+                distance > <unsigned long long> (output - output_start):
+            status = -1
+            break
+
+        copy_match(output, distance, length)
+        output += length
+
+    source_reference = source
+    output_reference = output
+    bit_buffer_reference = bit_buffer
+    num_bits_reference = num_bits
 
 
-cdef inline void refill_bits(
-        const unsigned char*& source,
-        const unsigned char* source_end,
-        unsigned long long& bit_buffer,
-        unsigned& num_bits) noexcept nogil:
-    # Refill `bit_buffer` to at least 57 bits, one byte at a time. Past the end
-    # of the input, refill with zeros but keep incrementing `source`, so that
-    # the caller can check for overruns once at the end.
-    while num_bits <= 56:
-        if source < source_end:
-            bit_buffer |= <unsigned long long> source[0] << num_bits
-        source += 1
-        num_bits += 8
+cdef noinline_void decode_symbols(
+        const unsigned char*& source_reference,
+        const unsigned char* fast_source_end,
+        unsigned char*& output_reference,
+        const unsigned char* output_start,
+        const unsigned char* fast_output_end,
+        unsigned long long& bit_buffer_reference,
+        unsigned& num_bits_reference,
+        const unsigned* length_table,
+        const unsigned* combined_table,
+        const unsigned* distance_table,
+        int& status) noexcept nogil:
+    # Outlined so the fast loop does not share registers with `zlib_decompress`
+    # or the `element_size` fast path
+    _decode_symbols(
+        source_reference, fast_source_end, output_reference, output_start,
+        fast_output_end, bit_buffer_reference, num_bits_reference,
+        length_table, combined_table, distance_table, 0, 0, 0, 0, status)
 
 
-cdef inline void refill_bits_fast(
-        const unsigned char*& source,
-        unsigned long long& bit_buffer,
-        unsigned& num_bits) noexcept nogil:
-    # Refill `bit_buffer` to at least 56 bits without branching, when there are
-    # at least 8 bytes of input left
-    cdef unsigned long long word
-    memcpy(&word, source, 8)
-    bit_buffer |= word << num_bits
-    source += (63 - num_bits) >> 3
-    num_bits |= 56
-
-
-cdef inline unsigned take_bits(
-        const unsigned count,
-        unsigned long long& bit_buffer,
-        unsigned& num_bits) noexcept nogil:
-    # Consume `count` bits from `bit_buffer`
-    cdef unsigned bits = bit_buffer & ((1ULL << count) - 1)
-    bit_buffer >>= count
-    num_bits -= count
-    return bits
-
-
-cdef inline unsigned decode_symbol(
-        const unsigned* table,
-        const unsigned table_bits,
-        unsigned long long& bit_buffer,
-        unsigned& num_bits,
-        unsigned& value) noexcept nogil:
-    # Consume a Huffman code from `bit_buffer`, along with any extra bits.
-    # Return its table entry, and set `value` to the literal, length or
-    # distance it represents.
-    cdef unsigned num_extra_bits, \
-        entry = table[bit_buffer & ((1U << table_bits) - 1)]
-    cdef unsigned long long bits
-    if entry & 0x40000000U:
-        take_bits(table_bits, bit_buffer, num_bits)
-        entry = table[((entry >> 8) & 65535) +
-                      (bit_buffer & ((1U << (entry & 255)) - 1))]
-    # Consume the code and its extra bits in one step, instead of one after the
-    # other, since decoding can't go faster than the updates to `bit_buffer`
-    bits = bit_buffer
-    take_bits(entry & 63, bit_buffer, num_bits)
-    num_extra_bits = (entry >> 24) & 15
-    value = ((entry >> 8) & 65535) + (
-        (bits >> ((entry & 63) - num_extra_bits)) &
-        ((1U << num_extra_bits) - 1))
-    return entry
-
-
-cdef inline void copy_match(
-        unsigned char* output,
-        const unsigned distance,
-        const unsigned length) noexcept nogil:
-    # Copy `length` bytes from `distance` bytes before `output`, 8 or 4 at a
-    # time if this does not involve reading bytes that have not been written
-    # yet. May write up to 16 bytes too many.
-    cdef unsigned i, value
-    cdef unsigned long long pattern
-    cdef const unsigned char* match = output - distance
-    if distance >= 8:
-        memcpy(output, match, 8)
-        memcpy(output + 8, match + 8, 8)
-        for i in range(16, length, 8):
-            memcpy(output + i, match + i, 8)
-    elif distance == 4:
-        # Repeats of the same 4-byte value (e.g. a count) are very common, so
-        # write two at a time instead of reading back what was just written
-        memcpy(&value, match, 4)
-        pattern = value * 0x100000001ULL
-        for i in range(0, length, 8):
-            memcpy(output + i, &pattern, 8)
-    elif distance > 4:
-        for i in range(0, length, 4):
-            memcpy(output + i, match + i, 4)
-    elif distance == 1:
-        memset(output, match[0], length)
-    else:
-        for i in range(length):
-            output[i] = match[i]
+cdef noinline_void decode_symbols_elements(
+        const unsigned char*& source_reference,
+        const unsigned char* fast_source_end,
+        unsigned char*& output_reference,
+        const unsigned char* output_start,
+        const unsigned char* fast_output_end,
+        unsigned long long& bit_buffer_reference,
+        unsigned& num_bits_reference,
+        const unsigned* length_table,
+        const unsigned* combined_table,
+        const unsigned* distance_table,
+        const unsigned element_size,
+        const unsigned match_bits,
+        const unsigned num_match_bits,
+        const unsigned match_mask,
+        int& status) noexcept nogil:
+    _decode_symbols(
+        source_reference, fast_source_end, output_reference, output_start,
+        fast_output_end, bit_buffer_reference, num_bits_reference,
+        length_table, combined_table, distance_table, element_size,
+        match_bits, num_match_bits, match_mask, status)
 
 
 cdef long long zlib_decompress(
@@ -773,15 +500,15 @@ cdef long long zlib_decompress(
     # Decompress a zlib stream (RFC 1950/1951) into `output`. Returns the
     # decompressed size, or -1 if the stream is corrupted or longer than
     # `capacity`.
+    cdef int status = 0
     cdef unsigned i, entry, length, distance, count, value, num_lengths, \
         num_distances, num_code_lengths, block_type, bits, next_entry, \
-        is_literal, has_length, num_literal_bits, num_code_bits, \
-        num_extra_bits, element_size, match_bits, num_match_bits, \
-        match_mask, num_bits = 0, is_final = 0, checksum_1 = 1, checksum_2 = 0
-    cdef unsigned long long element, position, block_size, output_size, \
-        bit_buffer = 0
+        is_literal, next_is_literal, has_length, has_two_literals, literal_0, \
+        num_literal_bits, num_code_bits, num_extra_bits, element_size, \
+        match_bits, num_match_bits, match_mask, num_bits = 0, is_final = 0, \
+        checksum_1 = 1, checksum_2 = 0
+    cdef unsigned long long output_size, bit_buffer = 0
     cdef const unsigned char* source_end = source + source_size - 4
-    cdef const unsigned char* checksum = source_end
     cdef const unsigned char* fast_source_end = \
         source_end - 16 if source_size > 22 else source
     cdef const unsigned char* code_length_order = \
@@ -790,7 +517,7 @@ cdef long long zlib_decompress(
     cdef unsigned char* output_start = output
     cdef unsigned char* output_end = output + capacity
     cdef unsigned char* fast_output_end = \
-        output_end - 274 if capacity > 274 else output
+        output_end - 280 if capacity > 280 else output
     # Each table has room for a full-size subtable for every two symbols
     cdef unsigned[2048 + 143 * 16] length_table
     cdef unsigned[2048] combined_table
@@ -875,30 +602,37 @@ cdef long long zlib_decompress(
                                         distance_table):
             return -1
 
-        # Build a second table for the fast loop, where each entry combines an
-        # optional literal with the match length after it, if they fit in 11
-        # bits including the length's extra bits:
+        # Build a second table for the fast loop, where each entry combines up
+        # to two literals, or an optional literal with the match length after
+        # it, if they fit in 11 bits including the length's extra bits:
         # - bits 0-5: the number of bits to consume
         # - bit 6: does the entry need to be looked up in `length_table`?
-        # - bits 8-15: the literal, if any
-        # - bits 16-24: the match length, or 0 if none
-        # - bit 31: is there a literal?
+        # - bit 7: is there a match length?
+        # - bits 8-15: the first literal, if any
+        # - bits 16-24: the match length (if bit 7 is set), or the second
+        #   literal in bits 16-23 (if there are two literals)
+        # - bits 30-31: the number of literals (0, 1, or 2)
         for i in range(2048):
             entry = length_table[i]
             is_literal = entry >> 31
             num_literal_bits = (entry & 255) * is_literal
             bits = i >> num_literal_bits
             next_entry = length_table[bits]
+            next_is_literal = next_entry >> 31
             num_extra_bits = (next_entry >> 24) & 15
             num_code_bits = (next_entry & 255) - num_extra_bits
             count = num_literal_bits + (next_entry & 255)
             length = ((next_entry >> 8) & 511) + \
                 ((bits >> num_code_bits) & ((1U << num_extra_bits) - 1))
             has_length = (next_entry - 1 < 0x1FFFFFFFU) & (count <= 11)
+            has_two_literals = is_literal & next_is_literal & (count <= 11)
+            literal_0 = (entry & 65280) * is_literal
             combined_table[i] = \
-                is_literal * (0x80000000U | (entry & 65280)) | (
-                    (length << 16) | count if has_length else
-                    num_literal_bits if is_literal else 64)
+                (is_literal << 30) | (length << 16) | literal_0 | 128 | count \
+                if has_length else 0x80000000U | ((next_entry & 65280) << 8) \
+                | literal_0 | count if has_two_literals else \
+                0x40000000U | literal_0 | num_literal_bits \
+                if is_literal else 64
 
         # In sorted `indices`, usually only the lowest byte of each element
         # differs from the element before. This is encoded as a literal, then a
@@ -927,68 +661,20 @@ cdef long long zlib_decompress(
                 num_match_bits = num_code_bits + num_extra_bits + 1
                 match_mask = (1U << num_match_bits) - 1
 
-        # Fast loop, used until near the end of the input or output. Bits of
-        # `bit_buffer` past the first `num_bits` are always either zero or the
-        # stream's actual next bits, so they do not need to be masked out.
-        while source < fast_source_end and output < fast_output_end:
-            if element_size > 0 and output - output_start >= 8:
-                memcpy(&element, output - element_size, 8)
-                # Stop early enough to leave room for the rest of the fast
-                # loop's iteration
-                while source + 8 < fast_source_end and \
-                        output + 24 < fast_output_end:
-                    refill_bits_fast(source, bit_buffer, num_bits)
-                    # Three elements need up to 3 * (11 + 3 + 2) = 48 bits
-                    for i in range(3):
-                        entry = length_table[bit_buffer & 2047]
-                        count = entry & 63
-                        if not entry & 0x80000000U or \
-                                ((bit_buffer >> count) & match_mask) != \
-                                match_bits:
-                            break
-                        take_bits(count + num_match_bits, bit_buffer, num_bits)
-                        element = (element & ~255ULL) | ((entry >> 8) & 255)
-                        memcpy(output, &element, 8)
-                        output += element_size
-                    else:
-                        continue
-                    break
-            refill_bits_fast(source, bit_buffer, num_bits)
-
-            # Decode up to three literals, until reaching a length
-            for i in range(3):
-                entry = combined_table[bit_buffer & 2047]
-                length = (entry >> 16) & 511
-                if entry & 64:
-                    break
-                output[0] = entry >> 8
-                output += entry >> 31
-                take_bits(entry & 63, bit_buffer, num_bits)
-                if length > 0:
-                    break
-            if entry & 64:
-                entry = decode_symbol(
-                    length_table, 11, bit_buffer, num_bits, length)
-                if entry & 0x80000000U:
-                    output[0] = entry >> 8
-                    output += 1
-                    continue
-                if entry & 0x20000000U:
-                    break
-            elif length == 0:
-                continue
-
-            # Decode a distance, which needs up to 28 bits
-            if num_bits < 28:
-                refill_bits_fast(source, bit_buffer, num_bits)
-            decode_symbol(distance_table, 8, bit_buffer, num_bits, distance)
-            if distance == 0 or \
-                    distance > <unsigned long long> (output - output_start):
-                return -1
-
-            copy_match(output, distance, length)
-            output += length
+        if element_size == 0:
+            decode_symbols(
+                source, fast_source_end, output, output_start, fast_output_end,
+                bit_buffer, num_bits, length_table, combined_table,
+                distance_table, status)
         else:
+            decode_symbols_elements(
+                source, fast_source_end, output, output_start, fast_output_end,
+                bit_buffer, num_bits, length_table, combined_table,
+                distance_table, element_size, match_bits, num_match_bits,
+                match_mask, status)
+        if status < 0:
+            return -1
+        if status == 0:
             # Careful loop for the end of the input or output
             while True:
                 refill_bits(source, source_end, bit_buffer, num_bits)
@@ -1011,24 +697,14 @@ cdef long long zlib_decompress(
                     output[i] = output[<long long> i - distance]
                 output += length
 
-    # Verify the Adler-32 checksum. 5552 is the most bytes that can be summed
-    # without overflow. Weighting each byte by its distance to the end of the
-    # block, instead of taking a running sum, allows auto-vectorization.
+    # Verify the Adler-32 checksum, which comes right after the last block,
+    # though not necessarily at the end of the input
+    source -= num_bits >> 3
     output_size = output - output_start
-    position = 0
-    while position < output_size:
-        block_size = min(output_size - position, 5552ULL)
-        checksum_2 += checksum_1 * <unsigned> block_size
-        for i in range(<unsigned> block_size):
-            checksum_1 += output_start[position + i]
-            checksum_2 += \
-                (<unsigned> block_size - i) * output_start[position + i]
-        checksum_1 %= 65521
-        checksum_2 %= 65521
-        position += block_size
-    if source - (num_bits >> 3) > source_end or checksum_2 != (
-            (<unsigned> checksum[0] << 8) | checksum[1]) or checksum_1 != (
-            (<unsigned> checksum[2] << 8) | checksum[3]):
+    adler32(output_start, output_size, checksum_1, checksum_2)
+    if source > source_end or checksum_2 != (
+            (<unsigned> source[0] << 8) | source[1]) or checksum_1 != (
+            (<unsigned> source[2] << 8) | source[3]):
         return -1
     return output_size
 
@@ -2111,9 +1787,12 @@ cdef list _parse_filters(bytes buffer):
     return filters
 
 
-cdef class _HDF5Reader(_ParallelFile):
+cdef class _HDF5Reader:
     """Parses the metadata of an HDF5 file that is open for reading."""
-    cdef int fd
+    cdef str filename
+    cdef int fd, direct_flags
+    cdef vector[int] direct_fds
+    cdef NFSLimits nfs_limits
     cdef unsigned offset_size, length_size
     cdef unsigned long long file_size, base_address, root_address, \
         undefined_address
@@ -2128,8 +1807,7 @@ cdef class _HDF5Reader(_ParallelFile):
         # Use a buffered file descriptor for metadata, and lazily opened
         # O_DIRECT ones (if supported) for data
         self.fd = os.open(filename, os.O_RDONLY | getattr(os, 'O_BINARY', 0))
-        self.access_mode = os.O_RDONLY
-        self.find_nfs_limits()
+        find_nfs_limits(filename, self.nfs_limits)
         self.file_size = os.fstat(self.fd).st_size
         self.base_address = 0
         self.header_cache = {}
@@ -2171,7 +1849,7 @@ cdef class _HDF5Reader(_ParallelFile):
             position + (3 if version >= 2 else 5) * self.offset_size)
 
     def close(self):
-        self.close_direct()
+        close_direct(self.direct_fds)
         if self.fd != -1:
             os.close(self.fd)
             self.fd = -1
@@ -2527,7 +2205,7 @@ cdef class _HDF5Reader(_ParallelFile):
                     errors='replace')
         self.link_cache[address] = links = dict(sorted(links.items()))
         # Prefetch the header of each object in the group
-        for link in list(links.values())[:self.max_requests]:
+        for link in list(links.values())[:self.nfs_limits.max_requests]:
             if not isinstance(link, str):
                 prefetch(self.fd, self.base_address + link, 4096)
         return links
@@ -3264,7 +2942,7 @@ cdef dict read_datasets_parallel(
     if not b_tree_nodes.empty():
         read_b_trees(reader.fd, b_tree_nodes, chunked_datasets, chunk_tasks,
                      reader.offset_size, reader.base_address, reader.file_size,
-                     reader.max_requests, num_threads)
+                     reader.nfs_limits.max_requests, num_threads)
     # When reading only some of a dataset's rows, the output array starts at
     # `first_row`, so drop the chunks before it and make the remaining chunks'
     # origins relative to it. `read_datasets()` skips those after the last row.
@@ -3276,7 +2954,9 @@ cdef dict read_datasets_parallel(
             chunk_tasks[num_kept] = chunk_task
             num_kept += 1
     chunk_tasks.resize(num_kept)
-    max_read_size = reader.open_direct(num_threads)
+    max_read_size = open_direct(
+        reader.filename, os.O_RDONLY, reader.nfs_limits, num_threads,
+        reader.direct_flags, reader.direct_fds)
     read_datasets(reader.direct_fds, read_tasks, chunked_datasets, chunk_tasks,
                   reader.file_size, max_read_size, num_threads)
     if string_references:
@@ -3486,12 +3166,16 @@ cdef class HDF5WriterGroup:
         return dataset
 
 
-cdef class _HDF5Writer(_ParallelFile):
+cdef class _HDF5Writer:
     """
     Writes an HDF5 file. Datasets are written immediately, but groups and
     attributes are only written when the file is closed.
     """
+    cdef str filename
     cdef object file
+    cdef int direct_flags
+    cdef vector[int] direct_fds
+    cdef NFSLimits nfs_limits
     cdef unsigned num_threads
     cdef unsigned long long position
     cdef HDF5WriterGroup root
@@ -3499,13 +3183,13 @@ cdef class _HDF5Writer(_ParallelFile):
     def __cinit__(self, str filename, const unsigned num_threads):
         self.filename = filename
         self.file = open(filename, 'wb')
-        self.access_mode = os.O_WRONLY
-        self.find_nfs_limits()
+        find_nfs_limits(filename, self.nfs_limits)
         self.num_threads = num_threads
         if num_threads > 1:
             # Linux only lets one thread at a time make buffered writes to a
             # file, so using multiple threads is only faster with `O_DIRECT`
-            self.open_direct(1)
+            open_direct(filename, os.O_WRONLY, self.nfs_limits, 1,
+                        self.direct_flags, self.direct_fds)
             if not self.direct_flags & getattr(os, 'O_DIRECT', 0):
                 self.num_threads = 1
         # Leave space for the superblock
@@ -3559,7 +3243,9 @@ cdef class _HDF5Writer(_ParallelFile):
         buffers.resize(self.num_threads)
         error.store(0)
         self.file.flush()
-        max_write_size = self.open_direct(self.num_threads)
+        max_write_size = open_direct(
+            self.filename, os.O_WRONLY, self.nfs_limits, self.num_threads,
+            self.direct_flags, self.direct_fds)
         with SigintChecker() as checker, nogil, \
                 parallel(num_threads=self.num_threads):
             thread_index = threadid()
@@ -3662,7 +3348,7 @@ cdef class _HDF5Writer(_ParallelFile):
     def close(self):
         if self.file.closed:
             return
-        self.close_direct()
+        close_direct(self.direct_fds)
         with self.file:
             address = self.write_object(self.root)
             superblock = struct.pack(

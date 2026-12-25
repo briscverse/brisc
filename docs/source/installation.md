@@ -26,7 +26,6 @@ conda is recommended because it ensures that a fast BLAS implementation is insta
 Certain brisc operations need optional packages installed. If you do these operations without having the package, brisc will give an error telling you what to install.
 
 - **Converting to AnnData**: install `anndata`, and ideally `pyarrow` since it makes converting string columns much faster.
-- **10x `.mtx` files**: install `scipy`.
 - **Math on sparse arrays**, like `sc.X.sum()` or `sc.X + sc.X`: install `scipy`.
 - **Working with Seurat or SingleCellExperiment data (including `.rds` files)**: install `scipy`, the [`ryp`](https://github.com/Wainberg/ryp) Python-R bridge, and the `Seurat` or `SingleCellExperiment` R packages. Working with `.h5Seurat` files does not require these optional packages, however.
 

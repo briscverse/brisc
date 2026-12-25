@@ -66,6 +66,12 @@ ctypedef fused indptr_type2:
     long long
 
 
+ctypedef fused integer_or_floating:
+    long long
+    float
+    double
+
+
 ctypedef fused unsigned_code:
     unsigned char
     unsigned short
@@ -99,6 +105,11 @@ ctypedef fused unsigned_numeric:
     unsigned
     unsigned long long
     float
+    double
+
+
+ctypedef fused unsigned_or_double:
+    unsigned
     double
 
 

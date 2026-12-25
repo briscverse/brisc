@@ -47,6 +47,7 @@ import_cython({
     'kmeans': 'kmeans',
     'knn': ('knn', 'label_transfer', 'sort_clusters', 'invert_permutation'),
     'leiden': 'leiden',
+    'mtx': ('read_mtx_header', 'read_mtx_body', 'write_mtx'),
     'normalize': ('normalize_csc', 'normalize_csr'),
     'pca': 'pca',
     'pseudobulk_and_markers': (
@@ -312,9 +313,8 @@ class SingleCell:
 
         Note:
             Reading and writing `.rds` files requires the ryp Python-R bridge
-            and scipy; reading and writing `.mtx` files requires scipy.
-            To create a SingleCell dataset from an in-memory Seurat or
-            SingleCellExperiment object in the ryp R workspace, use
+            and scipy. To create a SingleCell dataset from an in-memory Seurat
+            or SingleCellExperiment object in the ryp R workspace, use
             `from_seurat()` or `from_sce()`.
 
         Note:
@@ -1219,9 +1219,6 @@ class SingleCell:
                             f'when loading a 10 .mtx or .mtx.gz file, '
                             f'{prop_name} must be None')
                         raise ValueError(error_message)
-                with optional_dependencies('loading 10x .mtx files', 'scipy'):
-                    from scipy.io import _fast_matrix_market, mmread
-
                 # Load `obs` and `var`
                 obs_df = pl.read_csv(barcode_file, has_header=False,
                                      separator='\t')
@@ -1245,17 +1242,9 @@ class SingleCell:
 
                 # Load `X`
                 if X is None:
-                    # `mmread()` uses all available cores by default
-                    original_num_threads = _fast_matrix_market.PARALLELISM
-                    try:
-                        _fast_matrix_market.PARALLELISM = num_threads
-                        # SciPy 1.18+ warns that `mmread()` will return a
-                        # `coo_array` by default
-                        with warnings.catch_warnings():
-                            warnings.simplefilter('ignore', DeprecationWarning)
-                            self.X = csr_array(mmread(source).T.tocsr())
-                    finally:
-                        _fast_matrix_market.PARALLELISM = original_num_threads
+                    self.X = SingleCell._read_mtx(
+                        source, shrink_indices=shrink_indices,
+                        num_threads=num_threads)
                 elif X is False:
                     self._X = None
                 else:
@@ -1888,6 +1877,67 @@ class SingleCell:
         matrix_class = attrs['encoding-type' if 'encoding-type' in attrs else
                              'h5sparse_format']
         return shape[int(matrix_class.startswith('csr'))] <= 65_536
+
+    @staticmethod
+    def _read_mtx(filename: str,
+                  *,
+                  shrink_indices: bool,
+                  num_threads: int) -> csr_array:
+        """
+        Read a 10x `.mtx` or `.mtx.gz` file, which has a row per gene and a
+        column per cell, as a `csr_array` with a row per cell.
+
+        Args:
+            filename: the name of the file
+            shrink_indices: whether to use `uint16` `indices` if they fit
+            num_threads: the number of threads to use
+
+        Returns:
+            The count matrix, with data type `uint32` if the file contains
+            integers and `float64` otherwise.
+        """
+        # 10x files are ordered by cell, so can be loaded directly as CSR. If
+        # the file is ordered by gene instead, load as CSC and then convert.
+        num_genes, num_cells, num_counts, is_integer, by_gene, header_size = \
+            read_mtx_header(filename)
+        num_major, num_minor = \
+            (num_genes, num_cells) if by_gene else (num_cells, num_genes)
+        array_class = csc_array if by_gene else csr_array
+        data = numa_zeros(
+            num_counts, num_threads=num_threads,
+            dtype=np.uint32 if is_integer else np.float64)
+        indices = numa_zeros(
+            num_counts, num_threads=num_threads,
+            dtype=np.uint16 if shrink_indices and num_minor <= 65_536 else
+            np.int32)
+        indptr = numa_zeros(num_major + 1, dtype=np.int64,
+                            num_threads=num_threads)
+        runs, is_sorted = read_mtx_body(
+            filename, header_size, by_gene, num_minor,
+            indices.view(f'u{indices.itemsize}'), data, indptr, num_threads)
+
+        # If the file is not ordered by either cell or gene, treat each run of
+        # lines with the same cell as a row, then put these rows in order
+        if runs is not None:
+            starts, majors = runs
+            order = np.argsort(majors, kind='stable')
+            X = csr_array((data, indices, starts),
+                          shape=(len(majors), num_minor))
+            X._num_threads = num_threads
+            X = X[order]
+            data, indices = X.data, X.indices
+            indptr = X.indptr[np.searchsorted(
+                majors[order], np.arange(num_major + 1))]
+        elif num_counts <= 2_147_483_647:
+            indptr = indptr.astype(np.int32)
+        X = array_class((data, indices, indptr), shape=(num_cells, num_genes))
+        X._num_threads = num_threads
+        if is_sorted:
+            X.has_canonical_format = True
+        else:
+            X.sort_indices()
+            X.sum_duplicates()
+        return X.tocsr()
 
     @staticmethod
     def _read_dense_X(dataset: HDF5Dataset,
@@ -4389,13 +4439,11 @@ class SingleCell:
                             f'{ancillary_filename!r} already exists; set '
                             f'overwrite=True to overwrite')
                         raise FileExistsError(error_message)
-            with optional_dependencies('saving to 10x .mtx files', 'scipy'):
-                from scipy.io import _fast_matrix_market, mmwrite
-            mtx_counts = csr_array(
-                (np.array([], dtype=np.float64),
-                 np.array([], dtype=np.int32),
-                 np.zeros(len(self._obs) + 1, dtype=np.int32)),
-                shape=(len(self._obs), len(self._var))) if empty_X else counts
+            # Always save cell by cell, like 10x, even if `X` is a `csc_array`
+            mtx_counts = csr_array((len(self._obs), len(self._var))) \
+                if empty_X else counts
+            mtx_counts._num_threads = num_threads
+            mtx_counts = mtx_counts.tocsr()
             mtx_obs = self._obs.select(self._obs.columns[0])
             if 'id' in self._var and 'name' in self._var:
                 mtx_var = self._var.select('id', 'name', 'feature_type') \
@@ -4403,30 +4451,36 @@ class SingleCell:
                     self._var.select('id', 'name')
             else:
                 mtx_var = self._var.select(self._var.columns[0])
-            # SciPy < 1.16 doesn't recognize our classes as sparse arrays
-            mtx_counts = mtx_counts.T
-            mtx_counts._num_threads = num_threads
-            mtx_counts = mtx_counts.expand_indices()._to_scipy_view()
-            # `mmwrite()` uses all available cores by default
-            original_num_threads = _fast_matrix_market.PARALLELISM
+            data_type = 'real' if mtx_counts.dtype.kind == 'f' else 'integer'
+            header = (
+                f'%%MatrixMarket matrix coordinate {data_type} general\n%\n'
+                f'{len(self._var)} {len(self._obs)} {mtx_counts.nnz}\n'
+            ).encode()
+            compression_level = 6 if is_mtx_gz else 0
             try:
-                _fast_matrix_market.PARALLELISM = num_threads
-                if is_mtx:
-                    mmwrite(filename_expanduser, mtx_counts)
-                    mtx_obs.write_csv(barcode_filename, include_header=False,
-                                      separator='\t')
-                    mtx_var.write_csv(feature_filename, include_header=False,
-                                      separator='\t')
-                else:
-                    import gzip
-                    with gzip.open(filename_expanduser, 'wb') as f:
-                        mmwrite(f, mtx_counts)
-                    with gzip.open(barcode_filename, 'wb') as f:
-                        mtx_obs.write_csv(f, include_header=False,
-                                          separator='\t')
-                    with gzip.open(feature_filename, 'wb') as f:
-                        mtx_var.write_csv(f, include_header=False,
-                                          separator='\t')
+                write_mtx(
+                    filename_expanduser, header, mtx_counts.indices,
+                    mtx_counts.data, mtx_counts.indptr.astype(np.int64),
+                    len(self._var), compression_level, num_threads)
+                for df, df_filename in (mtx_obs, barcode_filename), \
+                        (mtx_var, feature_filename):
+                    tsv = df.write_csv(include_header=False, separator='\t')\
+                        .encode()
+                    if is_mtx_gz:
+                        import gzip
+                        # Like the `.mtx.gz` file, compress fixed-size blocks
+                        # and omit the time, so that the file is always the
+                        # same regardless of the number of threads
+                        with ThreadPoolExecutor(
+                                max_workers=num_threads,
+                                initializer=use_all_cores) as executor:
+                            tsv = b''.join(executor.map(
+                                lambda start: gzip.compress(
+                                    tsv[start:start + (1 << 22)],
+                                    compression_level, mtime=0),
+                                range(0, len(tsv), 1 << 22)))
+                    with open(df_filename, 'wb') as f:
+                        f.write(tsv)
             except:
                 if os.path.exists(filename_expanduser):
                     os.unlink(filename_expanduser)
@@ -4435,8 +4489,6 @@ class SingleCell:
                 if os.path.exists(feature_filename):
                     os.unlink(feature_filename)
                 raise
-            finally:
-                _fast_matrix_market.PARALLELISM = original_num_threads
         else:
             with optional_dependencies('saving to .rds files', 'ryp', 'scipy'):
                 import scipy.sparse  # needed by ryp's `to_r()`
