@@ -234,6 +234,8 @@ try:
                 '-Wall', '-Wextra', '-Werror', '-Wno-uninitialized',
                 '-Wno-ignored-qualifiers', '-Wno-unreachable-code',
                 '-Wno-missing-field-initializers',
+                # Clang (but not GCC) warns on unused `static inline` functions
+                '-Wno-unused-function',
                 # Floating-point warnings
                 '-Wfloat-conversion', '-Wimplicit-float-conversion',
                 '-Wno-implicit-int-float-conversion']

@@ -4,8 +4,8 @@ from cython.parallel cimport parallel, prange, threadid
 from libc.math cimport M_PI
 from libc.string cimport memcpy
 from libcpp.pair cimport pair
-from .cyutils cimport abs, atomic_or, betacf, cos, dgemm, exp, lgamma, \
-    log, log1p, log2, nth_element, sort, sqrt
+from .cyutils cimport abs, align, atomic_or, betacf, cos, dgemm, exp, \
+    lgamma, log, log1p, log2, nth_element, sort, sqrt
 from .numa cimport numa_vector, uninitialized_vector
 from .types cimport floating, unsigned_, unsigned_char_, \
     unsigned_long_long_, unsigned_numeric
@@ -19,12 +19,6 @@ from .types cimport floating, unsigned_, unsigned_char_, \
 # its columns by a multiple of 8 doubles (via `pad()`). The compiler can also
 # vectorize sums differently depending on alignment, so do the same for the
 # buffers we sum over ourselves.
-
-cdef inline double* align(double* pointer) noexcept nogil:
-    # Round `pointer` up to a multiple of 64 bytes; the buffer it points to
-    # must have 8 extra elements
-    return <double*> ((<unsigned long long> pointer + 63) / 64 * 64)
-
 
 cdef inline unsigned pad(const unsigned n) noexcept nogil:
     # Round `n` up to a multiple of 8

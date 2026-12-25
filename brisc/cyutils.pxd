@@ -64,13 +64,25 @@ cdef extern from * nogil:
     """
     #define atomic_add(x, y) _Pragma("omp atomic") x += y
     #define atomic_and(x, y) _Pragma("omp atomic") x &= y
-    #define atomic_capture_add(v, x, y) \\
-        _Pragma("omp atomic capture") v = x += y
     #define atomic_or(x, y) _Pragma("omp atomic") x |= y
     #define atomic_read(v, x) _Pragma("omp atomic read") v = x
     #define atomic_write(x, y) _Pragma("omp atomic write") x = y
-    #define atomic_subtract(v, x, y) _Pragma("omp atomic capture") v = x -= y
     #define MEMORY_FENCE() _Pragma("omp flush")
+    #if defined(_MSC_VER) && defined(_M_ARM64)
+    // MSVC's OpenMP library lacks the functions that `omp atomic capture`
+    // calls on ARM
+    #include <intrin.h>
+    #define atomic_capture_add(v, x, y) \\
+        v = (unsigned) _InterlockedExchangeAdd((volatile long*) &(x), \\
+                                               (long) (y)) + (y)
+    #define atomic_subtract(v, x, y) \\
+        v = (unsigned) _InterlockedExchangeAdd((volatile long*) &(x), \\
+                                               -(long) (y)) - (y)
+    #else
+    #define atomic_capture_add(v, x, y) \\
+        _Pragma("omp atomic capture") v = x += y
+    #define atomic_subtract(v, x, y) _Pragma("omp atomic capture") v = x -= y
+    #endif
     """
     void atomic_add(unsigned &x, unsigned y)
     void atomic_add(long long &x, long long y)
@@ -143,6 +155,12 @@ cdef enum:
 cdef class SigintChecker:
     cdef bint active
     cdef bint interrupted(self) noexcept nogil
+
+
+cdef inline double* align(double* pointer) noexcept nogil:
+    # Round `pointer` up to a multiple of 64 bytes; the buffer it points to
+    # must have 8 extra elements
+    return <double*> ((<unsigned long long> pointer + 63) / 64 * 64)
 
 
 cdef inline void barrier(vector[unsigned_long_long_]& flags,
@@ -284,7 +302,7 @@ cdef int dsyevd(const char jobz,
                 const int liwork) noexcept nogil
 
 
-cdef inline (unsigned, unsigned) get_thread_offset(
+cdef inline (unsigned long long, unsigned long long) get_thread_offset(
         const indptr_type[::1] indptr,
         const unsigned thread_index,
         const unsigned num_threads) noexcept nogil:
@@ -292,6 +310,12 @@ cdef inline (unsigned, unsigned) get_thread_offset(
     # arrays. Gets the start and end row (for CSR) or column (for CSC) index
     # that each thread will work on, to ensure each thread works on about the
     # same number of sparse matrix elements.
+    #
+    # Return 64-bit integers to work around a regression in MSVC build 37032:
+    # when two 32-bit integers are returned packed into one register, it can
+    # use the whole register as `start`, without masking out `end`. This should
+    # have no performance cost on Linux and Mac, which return both 64-bit
+    # integers in registers even when the call isn't inlined.
 
     cdef unsigned start, end, num_major = indptr.shape[0] - 1
     cdef unsigned long long base = indptr[0], \
@@ -310,7 +334,7 @@ cdef inline (unsigned, unsigned) get_thread_offset(
     return start, end
 
 
-cdef inline (unsigned, unsigned) get_thread_offset_indptr(
+cdef inline (unsigned long long, unsigned long long) get_thread_offset_indptr(
         const int[::1] indptr32,
         const long long[::1] indptr64,
         const unsigned thread_index,

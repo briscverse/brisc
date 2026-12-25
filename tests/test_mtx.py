@@ -2,13 +2,18 @@
 
 import gzip
 import numpy as np
+import os
 import pytest
 from brisc import SingleCell
 
 
-def test_mtx(sc_orig, tmp_path):
+def test_mtx(sc_orig, tmp_path, monkeypatch):
     """Save `.mtx` files, and load them when compressed and ordered in various
     ways, with 1 and several threads."""
+    # Test 4 threads even on machines with fewer cores, where `num_threads`
+    # would otherwise exceed `os.cpu_count()`
+    cpu_count = os.cpu_count()
+    monkeypatch.setattr(os, 'cpu_count', lambda: max(cpu_count, 4))
     sc_csr = sc_orig[:300]
     expected = sc_csr.X.astype(np.uint32)
     contents = {}

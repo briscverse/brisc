@@ -3,7 +3,7 @@
 from cython.parallel cimport parallel, prange, threadid
 from libc.string cimport memcpy
 from libcpp.vector cimport vector
-from .cyutils cimport THREAD_STRIDE, SigintChecker, barrier, dsyevd, \
+from .cyutils cimport THREAD_STRIDE, SigintChecker, align, barrier, dsyevd, \
     get_thread_offset, get_thread_offsets, lower_bound, noinline_void, \
     random_normal, sqrt, srand
 from .cyutils import parallel_cumsum
@@ -1071,7 +1071,9 @@ cdef bint run_pca(float[::1] data,
     # for Gram-Schmidt (`coefficients`), and the Gram matrix of the residuals
     # (`residual_gram`). The subspace holds 6 times as many vectors as PCs,
     # but at least 64 more, and at most 16 more than there are genes, since
-    # the basis can't have more vectors than that.
+    # the basis can't have more vectors than that. Align the buffers passed
+    # to LAPACK, since MKL's results depend on their alignment (see
+    # limma_voom.pyx).
     basis_buffer = numa_vector[double](num_threads)
     basis_buffer.resize(<unsigned long long> num_genes * subspace_size)
     basis = <double[:num_genes:1, :subspace_size]> basis_buffer.data()
@@ -1085,11 +1087,11 @@ cdef bint run_pca(float[::1] data,
     rayleigh = <double[:subspace_size:1, :subspace_size]> \
         rayleigh_buffer.data()
     eigenvectors_buffer.resize(
-        <unsigned long long> subspace_size * subspace_size)
+        <unsigned long long> subspace_size * subspace_size + 8)
     eigenvectors = <double[:subspace_size:1, :subspace_size]> \
-        eigenvectors_buffer.data()
-    eigenvalues_buffer.resize(subspace_size)
-    eigenvalues = <double[:subspace_size]> eigenvalues_buffer.data()
+        align(eigenvectors_buffer.data())
+    eigenvalues_buffer.resize(subspace_size + 8)
+    eigenvalues = <double[:subspace_size]> align(eigenvalues_buffer.data())
     new_block_buffer.resize(num_gene_elements)
     new_block = <double[:num_genes:1, :16]> new_block_buffer.data()
     coefficients_buffer.resize(subspace_size * 16)
@@ -1118,8 +1120,8 @@ cdef bint run_pca(float[::1] data,
     eigh(eigenvectors, subspace_size, eigenvalues, work, -1, integer_work, -1)
     lwork = <int> work[0]
     liwork = <int> integer_work[0]
-    work_buffer.resize(lwork)
-    work = <double[:lwork]> work_buffer.data()
+    work_buffer.resize(lwork + 8)
+    work = <double[:lwork]> align(work_buffer.data())
     integer_work_buffer.resize(liwork)
     integer_work = <long long[:liwork]> integer_work_buffer.data()
 

@@ -67,7 +67,8 @@ cdef extern from * nogil:
 
     // Read a small system file (at most `size - 1` bytes) into `buffer`;
     // return false if it can't be read
-    inline bool numa_read_file(const char* path, char* buffer, size_t size) {
+    static inline bool numa_read_file(const char* path, char* buffer,
+                                      size_t size) {
         FILE* file = std::fopen(path, "r");
         if (!file) return false;
         size_t length = std::fread(buffer, 1, size - 1, file);
@@ -78,7 +79,7 @@ cdef extern from * nogil:
 
     // Call `f(i)` for each number in a range list like "0-47,96-143"
     template<class F>
-    inline void numa_for_each_in_list(const char* list, F f) {
+    static inline void numa_for_each_in_list(const char* list, F f) {
         char* end;
         for (;;) {
             long first = std::strtol(list, &end, 10);
@@ -90,7 +91,7 @@ cdef extern from * nogil:
         }
     }
 
-    inline numa_system_info numa_read_system_info() {
+    static inline numa_system_info numa_read_system_info() {
         numa_system_info info;
         char buffer[4096];
 
@@ -199,7 +200,7 @@ cdef extern from * nogil:
         return info;
     }
 
-    inline const numa_system_info& numa_get_system_info() {
+    static inline const numa_system_info& numa_get_system_info() {
         static const numa_system_info info = numa_read_system_info();
         return info;
     }
@@ -213,8 +214,8 @@ cdef extern from * nogil:
     // 2^1, 2^2, ... normal pages so blocks at index `order >= huge_page_order`
     // can satisfy huge-page allocations without pausing to defragment RAM.
     // Returns false if /proc/buddyinfo can't be read.
-    inline bool numa_has_free_hugepages(const numa_system_info& info,
-                                        size_t needed_pages) {
+    static inline bool numa_has_free_hugepages(const numa_system_info& info,
+                                               size_t needed_pages) {
         if (info.usable_node_mask == 0) return false;
         FILE* file = std::fopen("/proc/buddyinfo", "r");
         if (!file) return false;
@@ -256,7 +257,7 @@ cdef extern from * nogil:
     // Don't round up mappings smaller than one huge page: they can't contain
     // a huge page anyway, and rounding them up could let a single write
     // commit an entire huge page (e.g. 512 MB with 64 KB base pages).
-    inline size_t numa_mapping_length(size_t num_bytes) {
+    static inline size_t numa_mapping_length(size_t num_bytes) {
         size_t huge_page_size = numa_get_system_info().huge_page_size;
         if (num_bytes < huge_page_size) return num_bytes;
         return (num_bytes + huge_page_size - 1) / huge_page_size *
@@ -266,7 +267,7 @@ cdef extern from * nogil:
 
     // Number of physical CPU sockets usable by this process (1 on single-
     // socket machines and non-Linux platforms)
-    inline unsigned numa_num_sockets() noexcept {
+    static inline unsigned numa_num_sockets() noexcept {
     #ifdef __linux__
         return numa_get_system_info().num_sockets;
     #else
@@ -275,7 +276,7 @@ cdef extern from * nogil:
     }
 
     // Compact socket index (0 .. numa_num_sockets() - 1) of the calling thread
-    inline unsigned numa_current_socket() noexcept {
+    static inline unsigned numa_current_socket() noexcept {
     #if defined(__linux__) && defined(SYS_getcpu)
         const numa_system_info& info = numa_get_system_info();
         if (info.num_sockets <= 1) return 0;
@@ -286,8 +287,8 @@ cdef extern from * nogil:
         return 0;
     }
 
-    inline void* numa_allocate(size_t num_bytes, unsigned num_threads,
-                               int socket = -1) {
+    static inline void* numa_allocate(size_t num_bytes, unsigned num_threads,
+                                      int socket = -1) {
     #ifdef __linux__
         if (num_bytes >= NUMA_MMAP_MIN_BYTES) {
             const numa_system_info& info = numa_get_system_info();
@@ -335,7 +336,7 @@ cdef extern from * nogil:
         return pointer;
     }
 
-    inline void numa_free(void* pointer, size_t num_bytes) noexcept {
+    static inline void numa_free(void* pointer, size_t num_bytes) noexcept {
     #ifdef __linux__
         if (num_bytes >= NUMA_MMAP_MIN_BYTES) {
             munmap(pointer, numa_mapping_length(num_bytes));

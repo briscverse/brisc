@@ -106,7 +106,8 @@ class _Library:
 class _OpenBLAS(_Library):
     name = 'openblas'
     filename_prefixes = \
-        'libopenblas', 'libscipy_openblas', 'openblas', 'libblas'
+        'libopenblas', 'libscipy_openblas', 'scipy_openblas', 'openblas', \
+        'libblas'
     _affixes = list(itertools.product(('', 'scipy_'), ('', '64_', '_64')))
     check_symbols = [f'{prefix}openblas_get_num_threads{suffix}'
                for prefix, suffix in _affixes]
@@ -636,8 +637,8 @@ def _resolve_blas_and_lapack():
     if not resolved:
         fallback_prefixes = (
             'liblapack', 'lapack', 'libblas', 'blas', 'libmkl', 'mkl_rt',
-            'libopenblas', 'libscipy_openblas', 'openblas', 'libflexiblas',
-            'accelerate', 'veclib')
+            'libopenblas', 'libscipy_openblas', 'scipy_openblas', 'openblas',
+            'libflexiblas', 'accelerate', 'veclib')
         for filepath in dict.fromkeys(finder.filepaths):
             if not os.path.basename(filepath).lower().startswith(
                     fallback_prefixes):

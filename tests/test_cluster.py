@@ -1,4 +1,5 @@
 """cluster()."""
+import os
 import pytest
 
 
@@ -18,7 +19,12 @@ def test_cluster(sc_snn, sc_snn_col, golden_cluster, qc_column, num_threads):
 
 
 @pytest.mark.parametrize("num_threads", [2, 24])
-def test_cluster_multi_resolution(sc_snn, num_threads):
+def test_cluster_multi_resolution(sc_snn, num_threads, monkeypatch):
+    # Resolutions are only clustered simultaneously, by separate teams of
+    # threads, with at least 24 threads, so test 24 even on machines with fewer
+    # cores, where `num_threads` would otherwise exceed `os.cpu_count()`
+    cpu_count = os.cpu_count()
+    monkeypatch.setattr(os, "cpu_count", lambda: max(cpu_count, num_threads))
     resolutions = [0.5, 1]
     golden = sc_snn.cluster(
         resolution=resolutions, num_threads=1, match_parallel=True)

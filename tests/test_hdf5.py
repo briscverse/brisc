@@ -1,6 +1,7 @@
 """Tests for brisc's standalone HDF5 reader and writer."""
 
 import numpy as np
+import os
 import polars as pl
 import pytest
 from brisc import SingleCell
@@ -11,8 +12,12 @@ import_cython({'hdf5': 'HDF5File'})
 
 @pytest.mark.filterwarnings('ignore')
 @pytest.mark.parametrize('extension', ['h5ad', 'h5Seurat', 'h5'])
-def test_roundtrip(sc_orig, sc_orig_csc, extension, tmp_path):
+def test_roundtrip(sc_orig, sc_orig_csc, extension, tmp_path, monkeypatch):
     """Save and reload each type of HDF5 file, with 1 and several threads."""
+    # Test 4 threads even on machines with fewer cores, where `num_threads`
+    # would otherwise exceed `os.cpu_count()`
+    cpu_count = os.cpu_count()
+    monkeypatch.setattr(os, 'cpu_count', lambda: max(cpu_count, 4))
     if extension == 'h5':
         names = sc_orig.var_names
         sc_orig_csc = SingleCell(
