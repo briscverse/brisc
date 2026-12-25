@@ -3,8 +3,8 @@
 import numpy as np
 import polars as pl
 import pytest
-from scipy import sparse
 from brisc import SingleCell
+from brisc.sparse import csc_array, csr_array
 from brisc.utils import import_cython
 import_cython({'hdf5': 'HDF5File'})
 
@@ -36,6 +36,10 @@ def test_convert_indices(sc_orig, tmp_path):
     """Expand and shrink the indices of `X`, `obsp` and `varp`."""
     h5py = pytest.importorskip('h5py')
 
+    def identity(array_type, n):
+        return array_type((np.ones(n), np.arange(n, dtype=np.int32),
+                           np.arange(n + 1, dtype=np.int32)), shape=(n, n))
+
     def dtypes(sc):
         return {array.indices.dtype.name for array in (
             sc.X, sc.obsp['graph'], sc.varp['graph'])}
@@ -43,17 +47,14 @@ def test_convert_indices(sc_orig, tmp_path):
     num_cells, num_genes = sc_orig.shape
     shrunk = SingleCell(
         X=sc_orig.X, obs=sc_orig.obs, var=sc_orig.var,
-        obsp={'graph': sparse.eye_array(num_cells, format='csr')},
-        varp={'graph': sparse.eye_array(num_genes, format='csc')})\
+        obsp={'graph': identity(csr_array, num_cells)},
+        varp={'graph': identity(csc_array, num_genes)})\
         .shrink_indices()
     expanded = shrunk.expand_indices()
     assert dtypes(shrunk) == {'uint16'}
     assert dtypes(expanded) == {'int32'}
     assert dtypes(shrunk.copy(deep=True, expand_indices=True)) == {'int32'}
     assert dtypes(expanded.copy(deep=True, shrink_indices=True)) == {'uint16'}
-    with pytest.raises(TypeError, match='expand_indices'):
-        shrunk.to_scanpy()
-    assert SingleCell(expanded.to_scanpy()) == shrunk
 
     # `indices` are never saved as `uint16`. When loading with
     # `shrink_indices=False`, they are converted to the data type of `indptr`.
@@ -68,6 +69,13 @@ def test_convert_indices(sc_orig, tmp_path):
         loaded = SingleCell(path, shrink_indices=shrink_indices)
         assert dtypes(loaded) == {dtype}
         assert loaded == shrunk
+
+    # Do this last, since when anndata is not installed it skips the rest of
+    # the test
+    pytest.importorskip('anndata')
+    with pytest.raises(TypeError, match='expand_indices'):
+        shrunk.to_scanpy()
+    assert SingleCell(expanded.to_scanpy()) == shrunk
 
 
 @pytest.mark.parametrize('libver', ['earliest', 'latest'])

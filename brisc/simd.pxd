@@ -12,8 +12,8 @@ from .types cimport unsigned_
 
 
 # Minimal 16-lane SIMD primitives and a templated batch panel kernel that
-# compile cleanly across x86_64_v4 (AVX-512 VNNI), x86_64_v3 (AVX2), ARM64
-# with dotprod (Apple Silicon / SVE+dotprod), and FP32 fallback.
+# compile cleanly across x86_64_v4 (AVX-512 VNNI), x86_64_v3 (AVX2), ARM64 with
+# i8mm or dotprod (Apple Silicon / server CPUs with SVE), and FP32 fallback
 cdef extern from * nogil:
     """
     #include <cstring>
@@ -105,7 +105,7 @@ cdef extern from * nogil:
         _mm256_storeu_ps(out + 8, d.hi);
     }
 
-    #elif defined(__ARM_FEATURE_DOTPROD)
+    #elif defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_DOTPROD)
     #include <arm_neon.h>
     #define HAS_INT8_SIMD 1
     #define IS_AVX512 0
@@ -113,6 +113,7 @@ cdef extern from * nogil:
     #define SIMD_B_OFF 0
     struct vec16i { int32x4_t v[4]; };
     struct vec16f { float32x4_t v[4]; };
+    #if !defined(__ARM_FEATURE_MATMUL_INT8)
     static inline vec16i v16_zero() {
         int32x4_t z = vdupq_n_s32(0);
         return {{z, z, z, z}};
@@ -133,6 +134,7 @@ cdef extern from * nogil:
                  vdotq_s32(acc.v[2], vreinterpretq_s8_s32(bv.v[2]), qv),
                  vdotq_s32(acc.v[3], vreinterpretq_s8_s32(bv.v[3]), qv)}};
     }
+    #endif
     static inline vec16f v16_score(vec16i dots, int qsum, float qs,
                                    const float* scales, const float* norms) {
         (void)qsum;
@@ -144,15 +146,19 @@ cdef extern from * nogil:
                                vmulq_f32(vld1q_f32(scales + i * 4), qsv));
         return d;
     }
-    static inline unsigned v16_lt_mask(vec16f d, float thresh) {
-        static const unsigned bits_arr[4] = {1u, 2u, 4u, 8u};
-        uint32x4_t bits = vld1q_u32(bits_arr);
+    // Get 16 bytes, each with bit `lane % 8` set if `d[lane] < thresh`
+    static inline uint8x16_t v16_lt_bytes(vec16f d, float thresh) {
+        static const unsigned char bits[16] = {
+            1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
         float32x4_t tv = vdupq_n_f32(thresh);
-        unsigned mask = 0;
-        for (int i = 0; i < 4; ++i)
-            mask |= vaddvq_u32(
-                vandq_u32(vcltq_f32(d.v[i], tv), bits)) << (i * 4);
-        return mask;
+        uint16x8_t lt[2];
+        for (int i = 0; i < 2; ++i)
+            lt[i] = vuzp1q_u16(
+                vreinterpretq_u16_u32(vcltq_f32(d.v[i * 2], tv)),
+                vreinterpretq_u16_u32(vcltq_f32(d.v[i * 2 + 1], tv)));
+        return vandq_u8(vuzp1q_u8(vreinterpretq_u8_u16(lt[0]),
+                                  vreinterpretq_u8_u16(lt[1])),
+                        vld1q_u8(bits));
     }
     static inline void v16_store_f32(float* out, vec16f d) {
         for (int i = 0; i < 4; ++i) vst1q_f32(out + i * 4, d.v[i]);
@@ -176,19 +182,61 @@ cdef extern from * nogil:
     static inline void v16_store_f32(float*, vec16f) {}
     #endif
 
+    // The number of consecutive dimensions of each lane stored next to
+    // each other in a panel: 8 for ARM's `smmla` instruction (i8mm), else 4
+    #if defined(__ARM_FEATURE_MATMUL_INT8)
+    #define SIMD_GROUP 8
+    #else
+    #define SIMD_GROUP 4
+    #endif
+    static inline unsigned simd_panel_offset(unsigned lane, unsigned k) {
+        return k / SIMD_GROUP * SIMD_GROUP * 16 + lane * SIMD_GROUP +
+            k % SIMD_GROUP;
+    }
+    static inline unsigned simd_num_quads(unsigned num_dimensions) {
+        return (num_dimensions + SIMD_GROUP - 1) / SIMD_GROUP *
+            (SIMD_GROUP / 4);
+    }
     static inline int has_int8_simd() { return HAS_INT8_SIMD; }
     static inline int is_avx512() { return IS_AVX512; }
     static inline int simd_b_max() { return SIMD_B_MAX; }
     static inline int simd_b_off() { return SIMD_B_OFF; }
 
+    // Dot products of `B` queries with a panel's 16 lanes
     template<int B>
-    static inline unsigned v16_panel_batch(
-            const unsigned char* panel, const float* scales,
-            const float* norms, const signed char* queries,
-            unsigned padded_dims, unsigned num_quads, const int* qsums,
-            const float* qscales, const float* thresholds,
-            unsigned* masks_out, float* dists_out) {
-        vec16i acc[B];
+    static inline void v16_dots(
+            const unsigned char* panel, const signed char* queries,
+            unsigned padded_dims, unsigned num_quads, vec16i* acc) {
+    #if defined(__ARM_FEATURE_MATMUL_INT8)
+        // Each `smmla` multiplies 8 dimensions of 2 queries by 2 lanes
+        constexpr int P = (B + 1) / 2;
+        int32x4_t pairs[P][8];
+        for (int p = 0; p < P; ++p)
+            for (int i = 0; i < 8; ++i) pairs[p][i] = vdupq_n_s32(0);
+        for (unsigned q = 0; q < num_quads; q += 2) {
+            int8x16_t qv[P];
+            for (int p = 0; p < P; ++p) {
+                const signed char* query = queries +
+                    (unsigned long long)p * 2 * padded_dims +
+                    (unsigned long long)q * 4;
+                qv[p] = vcombine_s8(vld1_s8(query), vld1_s8(
+                    p * 2 + 1 < B ? query + padded_dims : query));
+            }
+            for (int i = 0; i < 8; ++i) {
+                int8x16_t bv = vld1q_s8((const signed char*)panel +
+                    (unsigned long long)q * 64 + i * 16);
+                for (int p = 0; p < P; ++p)
+                    pairs[p][i] = vmmlaq_s32(pairs[p][i], qv[p], bv);
+            }
+        }
+        for (int r = 0; r < B; ++r)
+            for (int i = 0; i < 4; ++i) {
+                int64x2_t lo = vreinterpretq_s64_s32(pairs[r / 2][i * 2]);
+                int64x2_t hi = vreinterpretq_s64_s32(pairs[r / 2][i * 2 + 1]);
+                acc[r].v[i] = vreinterpretq_s32_s64(
+                    r % 2 ? vzip2q_s64(lo, hi) : vzip1q_s64(lo, hi));
+            }
+    #else
         for (int r = 0; r < B; ++r) acc[r] = v16_zero();
         for (unsigned q = 0; q < num_quads; ++q) {
             vec16i bv = v16_load_u8(panel + (unsigned long long)q * 64);
@@ -198,14 +246,53 @@ cdef extern from * nogil:
                     queries + (unsigned long long)r * padded_dims +
                     (unsigned long long)q * 4);
         }
-        vec16f dist[B];
-        unsigned masks[B];
+    #endif
+    }
+
+    // Set bit `lane` of `masks[r]` if `dist[r][lane] < thresholds[r]`; return
+    // non-zero if any bits are set
+    template<int B>
+    static inline unsigned v16_lt_masks(
+            const vec16f* dist, const float* thresholds, unsigned* masks) {
         unsigned any_hit = 0;
+    #if defined(__ARM_FEATURE_MATMUL_INT8) || defined(__ARM_FEATURE_DOTPROD)
+        // Horizontal operations are slow, so do 4 queries at once
+        for (int start = 0; start < B; start += 4) {
+            uint8x16_t lt[4];
+            for (int r = 0; r < 4; ++r)
+                lt[r] = start + r < B ? v16_lt_bytes(
+                    dist[start + r], thresholds[start + r]) : vdupq_n_u8(0);
+            uint8x16_t packed = vpaddq_u8(vpaddq_u8(lt[0], lt[1]),
+                                          vpaddq_u8(lt[2], lt[3]));
+            unsigned long long bits = vgetq_lane_u64(
+                vreinterpretq_u64_u8(vpaddq_u8(packed, packed)), 0);
+            for (int r = start; r < B && r < start + 4; ++r)
+                masks[r] = (bits >> ((r - start) * 16)) & 0xffff;
+            any_hit |= bits != 0;
+        }
+    #else
         for (int r = 0; r < B; ++r) {
-            dist[r] = v16_score(acc[r], qsums[r], qscales[r], scales, norms);
             masks[r] = v16_lt_mask(dist[r], thresholds[r]);
             any_hit |= masks[r];
         }
+    #endif
+        return any_hit;
+    }
+
+    template<int B>
+    static inline unsigned v16_panel_batch(
+            const unsigned char* panel, const float* scales,
+            const float* norms, const signed char* queries,
+            unsigned padded_dims, unsigned num_quads, const int* qsums,
+            const float* qscales, const float* thresholds,
+            unsigned* masks_out, float* dists_out) {
+        vec16i acc[B];
+        v16_dots<B>(panel, queries, padded_dims, num_quads, acc);
+        vec16f dist[B];
+        unsigned masks[B];
+        for (int r = 0; r < B; ++r)
+            dist[r] = v16_score(acc[r], qsums[r], qscales[r], scales, norms);
+        unsigned any_hit = v16_lt_masks<B>(dist, thresholds, masks);
     #if defined(__GNUC__) || defined(__clang__)
         if (__builtin_expect(any_hit != 0, 0)) {
     #else
@@ -226,6 +313,8 @@ cdef extern from * nogil:
     int is_avx512()
     int simd_b_max()
     int simd_b_off()
+    unsigned simd_num_quads(unsigned num_dimensions)
+    unsigned simd_panel_offset(unsigned lane, unsigned k)
     unsigned v16_panel_8(const unsigned char* panel, const float* scales,
                          const float* norms, const signed char* queries,
                          unsigned padded_dims, unsigned num_quads,
@@ -291,7 +380,7 @@ cdef inline void pack_block_16(const float* data,
                 inv_scale
             value = min(max(value, -max_quantized), max_quantized)
             quantized = <int> nearbyintf(value)
-            panel_output[(k >> 2) * 64 + lane * 4 + (k & 3)] = \
+            panel_output[simd_panel_offset(lane, k)] = \
                 <unsigned char>(quantized + quantized_offset)
 
 

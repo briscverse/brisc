@@ -9,7 +9,7 @@ from .cyutils cimport min_heap_replace_top, min_heap_sort, \
     partial_distances, randint, srand
 from .numa cimport numa_vector, uninitialized_vector
 from .simd cimport counting_sort_labels, has_int8_simd, pack_block_16, \
-    quantize_query, scan_panels_topk
+    quantize_query, scan_panels_topk, simd_num_quads
 from .types cimport signed_char_, unsigned_, unsigned_char_
 
 
@@ -193,7 +193,7 @@ def kmeans(const float[:, ::1] X,
     cdef unsigned fp32_chunk_size = min(4096ULL, num_cells)
     cdef unsigned block_size = 1024
     cdef unsigned num_blocks = (num_cells + block_size - 1) / block_size
-    cdef unsigned num_quads = (num_dimensions + 3) >> 2, \
+    cdef unsigned num_quads = simd_num_quads(num_dimensions), \
         padded_dimensions = num_quads * 4
     cdef unsigned num_centroid_panels = (num_clusters + 15) >> 4
     cdef unsigned cluster_tile_size = 1, iteration, num_empty, block_index, \

@@ -9,15 +9,15 @@ from libcpp.vector cimport vector
 # and all allocations on other platforms, use `calloc()`. Either way, the
 # memory is zero-initialized.
 #
-# `num_threads` is the number of threads that will first touch the memory
-# (i.e. write to it before anything else does), each touching a contiguous
-# chunk. When it is 1, or there is only one NUMA node, the memory cannot be
-# split across NUMA nodes, so it is eligible for huge pages. Otherwise, we
-# bind the mapping to `MPOL_LOCAL` so Linux AutoNUMA won't migrate pages away
-# from their first-touch nodes, and use huge pages only if each NUMA node's
-# share is at least 4 huge pages (8 MB on x86): below that, the huge page
-# straddling each boundary between NUMA nodes is a large fraction of a node's
-# share and is placed entirely on one node, risking NUMA imbalance.
+# `num_threads` is the number of threads that will first touch the memory (i.e.
+# write to it before anything else does), each touching a contiguous chunk.
+# When it is 1, or there is only one NUMA node, the memory cannot be split
+# across NUMA nodes, so it is eligible for huge pages. Otherwise, we bind the
+# mapping to `MPOL_LOCAL` so Linux AutoNUMA won't migrate pages away from their
+# first-touch nodes, and use huge pages only if each NUMA node's share is at
+# least 4 huge pages (8 MB on x86): below that, the huge page straddling each
+# boundary between NUMA nodes is a large fraction of a node's share and is
+# placed entirely on one node, risking NUMA imbalance.
 #
 # If `socket >= 0`, the mapping is instead interleaved across the NUMA nodes of
 # that physical CPU socket (`MPOL_INTERLEAVE`), so read-only data can be
@@ -205,13 +205,14 @@ cdef extern from * nogil:
     }
 
     // Check /proc/buddyinfo to see if every usable NUMA node already has at
-    // least 2x `needed_pages` ready-to-use huge pages in RAM (the 2x margin
-    // accounts for other threads or processes grabbing memory before we touch
-    // ours). Each line in /proc/buddyinfo lists counts of free contiguous
-    // blocks of 2^0, 2^1, 2^2, ... normal pages, so blocks at index
-    // `order >= huge_page_order` can satisfy huge-page allocations without
-    // pausing to defragment RAM. Returns false if /proc/buddyinfo can't be
-    // read.
+    // least `needed_pages` ready-to-use huge pages in RAM. Don't require a
+    // margin: the page cache counts as used here, so after loading a large
+    // file, a margin would often rule out huge pages despite there being
+    // enough, and page-faulting normal pages is several times slower. Each
+    // line in /proc/buddyinfo lists counts of free contiguous blocks of 2^0,
+    // 2^1, 2^2, ... normal pages so blocks at index `order >= huge_page_order`
+    // can satisfy huge-page allocations without pausing to defragment RAM.
+    // Returns false if /proc/buddyinfo can't be read.
     inline bool numa_has_free_hugepages(const numa_system_info& info,
                                         size_t needed_pages) {
         if (info.usable_node_mask == 0) return false;
@@ -244,7 +245,7 @@ cdef extern from * nogil:
 
         for (unsigned n = 0; n < 64; ++n) {
             if ((info.usable_node_mask & (1ULL << n)) &&
-                    free_pages[n] / 2 < needed_pages)
+                    free_pages[n] < needed_pages)
                 return false;
         }
         return true;

@@ -10,7 +10,7 @@ from .cyutils cimport SigintChecker, max_heap_replace_top, max_heap_sort, \
     partial_distances, sort, upper_bound
 from .numa cimport numa_vector, uninitialized_vector
 from .simd cimport counting_sort_labels, has_int8_simd, pack_block_16, \
-    quantize_query, scan_panels_topk
+    quantize_query, scan_panels_topk, simd_num_quads
 from .types cimport signed_char_, unsigned_, unsigned_char_
 
 
@@ -208,7 +208,7 @@ cdef void search_8bit(const float[:, ::1] Q,
         next_pair_index
     cdef unsigned num_dimensions = X.shape[1], \
         num_clusters = centroids.shape[0]
-    cdef unsigned num_quads = (num_dimensions + 3) // 4, \
+    cdef unsigned num_quads = simd_num_quads(num_dimensions), \
         padded_dimensions = num_quads * 4
     cdef unsigned query_tile_size = 64
     cdef unsigned block_size = min(1024ULL, num_Q)

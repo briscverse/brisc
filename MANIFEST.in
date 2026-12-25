@@ -4,4 +4,6 @@ prune .github
 prune brisc/x86_64_v2
 prune brisc/x86_64_v3
 prune brisc/x86_64_v4
-prune brisc/sve
+prune brisc/arm_v8_2a
+prune brisc/arm_v8_2a_sve_i8mm
+prune brisc/arm_v8_6a

@@ -71,7 +71,8 @@ cdef noinline_void multiply_block(const float[::1] data,
     # Each row of `Y` is only needed while processing that cell, so it stays
     # in registers. Accumulate each row of `Y` in two halves, from alternating
     # non-zero elements, so that each fused multiply-add doesn't have to wait
-    # for the previous one.
+    # for the previous one. Update both halves in the same loop, since with a
+    # loop for each, GCC uses slow gather instructions on ARM CPUs with SVE.
 
     cdef unsigned row, col
     cdef unsigned long long i, start, end, offset, offset_2, \
@@ -99,7 +100,6 @@ cdef noinline_void multiply_block(const float[::1] data,
             offset_2 = <unsigned long long> indices[i + 1] * 16
             for col in range(16):
                 y[col] = y[col] + value * scaled_vectors[offset + col]
-            for col in range(16):
                 y_2[col] = y_2[col] + value_2 * scaled_vectors[offset_2 + col]
             i = i + 2
         if i < end:
@@ -426,7 +426,6 @@ cdef noinline_void project_block(const float[::1] data,
                         for col in range(16):
                             y[col] = y[col] + \
                                 value * projection[tile, offset + col]
-                        for col in range(16):
                             y_2[col] = y_2[col] + \
                                 value_2 * projection[tile, offset_2 + col]
                         i = i + 2
@@ -463,7 +462,6 @@ cdef noinline_void project_block(const float[::1] data,
                         for col in range(16):
                             y[col] = y[col] + \
                                 value * projection[tile, offset + col]
-                        for col in range(16):
                             y_2[col] = y_2[col] + \
                                 value_2 * projection[tile, offset_2 + col]
                         i = i + 2

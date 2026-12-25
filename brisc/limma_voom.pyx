@@ -4,21 +4,21 @@ from cython.parallel cimport parallel, prange, threadid
 from libc.math cimport M_PI
 from libc.string cimport memcpy
 from libcpp.pair cimport pair
-from .cyutils cimport abs, atomic_or, betacf, cos, dgemm, dpotrf, dsyrk, \
-    dtrsm, exp, lgamma, log, log1p, log2, nth_element, sort, sqrt
+from .cyutils cimport abs, atomic_or, betacf, cos, dgemm, exp, lgamma, \
+    log, log1p, log2, nth_element, sort, sqrt
 from .numa cimport numa_vector, uninitialized_vector
-from .types cimport floating, unsigned_, unsigned_long_long_, \
-    unsigned_numeric
+from .types cimport floating, unsigned_, unsigned_char_, \
+    unsigned_long_long_, unsigned_numeric
 
 
 # MKL's double-precision results depend on its inputs' alignment in memory: for
-# instance, its dgemm and dsyrk can both round differently depending on the
-# inputs' addresses modulo 64. So that results don't depend on where the
-# allocator happened to put each buffer, or on which thread is using which part
-# of it, start every buffer passed to BLAS or LAPACK at a multiple of 64 bytes
-# (via `align()`) and space out its columns by a multiple of 8 doubles (via
-# `pad()`). The compiler can also vectorize sums differently depending on
-# alignment, so do the same for the buffers we sum over ourselves.
+# instance, its dgemm can round differently depending on the inputs' addresses
+# modulo 64. So that results don't depend on where the allocator happened to
+# put each buffer, or on which thread is using which part of it, start every
+# buffer passed to BLAS at a multiple of 64 bytes (via `align()`) and space out
+# its columns by a multiple of 8 doubles (via `pad()`). The compiler can also
+# vectorize sums differently depending on alignment, so do the same for the
+# buffers we sum over ourselves.
 
 cdef inline double* align(double* pointer) noexcept nogil:
     # Round `pointer` up to a multiple of 64 bytes; the buffer it points to
@@ -196,143 +196,126 @@ def regress_out(const floating[:, ::1] X,
                         expression[thread_index, j, i]
 
 
-cdef bint lowess_point(const double[::1] x,
-                       const double[::1] y,
-                       const unsigned n,
-                       const unsigned i,
-                       const unsigned left,
-                       const unsigned right,
-                       const bint use_robustness_weights,
-                       const double[::1] robustness_weights,
-                       double[::1] weights,
-                       double[::1] fitted) noexcept nogil:
-    # Fit LOWESS at `x[i]`; a port of `lowest()` from R's lowess.c. Return
-    # False if all weights are zero.
+cdef double lowess_point(const double[::1] x,
+                         const double[::1] y,
+                         const unsigned n,
+                         const unsigned i,
+                         const unsigned left,
+                         const unsigned right,
+                         const bint use_robustness_weights,
+                         const double[::1] robustness_weights) noexcept nogil:
+    # Fit LOWESS at `x[i]`; a single-pass port of `lowest()` from R's lowess.c
     cdef unsigned j, start = left, end = right + 1
-    cdef double ratio, slope, total = 0, mean = 0, variance = 0, \
-        value = 0, bandwidth = max(x[i] - x[left], x[right] - x[i])
+    cdef double inv_bandwidth, dx, dy, ratio, weight, mean_dx, mean_dy, \
+        variance, covariance, total = 0, sum_dx = 0, sum_dx2 = 0, sum_dy = 0, \
+        sum_dxdy = 0, xi = x[i], yi = y[i], \
+        bandwidth = max(xi - x[left], x[right] - xi)
 
     # Find where the nonzero weights start and end; ties may extend to the
     # right of `right`
-    while x[i] - x[start] > 0.999 * bandwidth:
+    while xi - x[start] > 0.999 * bandwidth:
         start += 1
-    while end < n and x[end] - x[i] <= 0.999 * bandwidth:
+    while end < n and x[end] - xi <= 0.999 * bandwidth:
         end += 1
-    while x[end - 1] - x[i] > 0.999 * bandwidth:
+    while x[end - 1] - xi > 0.999 * bandwidth:
         end -= 1
 
-    # Calculate weights, which are exactly 1 for the closest points
-    for j in range(start, end):
-        ratio = abs(x[j] - x[i]) / bandwidth
-        ratio = 1 - ratio * ratio * ratio
-        weights[j] = ratio * ratio * ratio
-    j = i
-    while j < end and x[j] - x[i] <= 0.001 * bandwidth:
-        weights[j] = 1
-        j += 1
-    j = i
-    while j > start and x[i] - x[j - 1] <= 0.001 * bandwidth:
-        j -= 1
-        weights[j] = 1
+    if bandwidth <= 0:
+        if use_robustness_weights:
+            for j in range(start, end):
+                weight = robustness_weights[j]
+                total += weight
+                sum_dy += weight * (y[j] - yi)
+        else:
+            for j in range(start, end):
+                sum_dy += y[j] - yi
+            total = end - start
+        return yi if total <= 0 else yi + sum_dy / total
+
+    inv_bandwidth = 1 / bandwidth
     if use_robustness_weights:
         for j in range(start, end):
-            weights[j] *= robustness_weights[j]
-    for j in range(start, end):
-        total += weights[j]
+            dx = x[j] - xi
+            ratio = abs(dx) * inv_bandwidth
+            ratio = 0 if ratio <= 0.001 else ratio
+            ratio = 1 - ratio * ratio * ratio
+            weight = ratio * ratio * ratio * robustness_weights[j]
+            dy = y[j] - yi
+            total += weight
+            sum_dx += weight * dx
+            sum_dx2 += weight * dx * dx
+            sum_dy += weight * dy
+            sum_dxdy += weight * dx * dy
+    else:
+        for j in range(start, end):
+            dx = x[j] - xi
+            ratio = abs(dx) * inv_bandwidth
+            ratio = 0 if ratio <= 0.001 else ratio
+            ratio = 1 - ratio * ratio * ratio
+            weight = ratio * ratio * ratio
+            dy = y[j] - yi
+            total += weight
+            sum_dx += weight * dx
+            sum_dx2 += weight * dx * dx
+            sum_dy += weight * dy
+            sum_dxdy += weight * dx * dy
+
     if total <= 0:
-        return False
-
-    # Weighted least squares
-    for j in range(start, end):
-        weights[j] /= total
-    if bandwidth > 0:
-        for j in range(start, end):
-            mean += weights[j] * x[j]
-        for j in range(start, end):
-            variance += weights[j] * (x[j] - mean) * (x[j] - mean)
-        if sqrt(variance) > 0.001 * (x[n - 1] - x[0]):
-            # Points are spread out enough to calculate a slope
-            slope = (x[i] - mean) / variance
-            for j in range(start, end):
-                weights[j] *= slope * (x[j] - mean) + 1
-    for j in range(start, end):
-        value += weights[j] * y[j]
-    fitted[i] = value
-    return True
+        return yi
+    mean_dx = sum_dx / total
+    mean_dy = sum_dy / total
+    variance = sum_dx2 / total - mean_dx * mean_dx
+    if variance > 0 and sqrt(variance) > 0.001 * (x[n - 1] - x[0]):
+        covariance = sum_dxdy / total - mean_dx * mean_dy
+        return yi + mean_dy - (mean_dx / variance) * covariance
+    return yi + mean_dy
 
 
-cdef void lowess(const double[::1] x,
-                 const double[::1] y,
-                 const unsigned n,
-                 double[::1] robustness_weights,
-                 double[::1] residuals,
-                 double[::1] fitted) noexcept nogil:
-    # Fit LOWESS to points sorted by `x`; a port of `clowess()` from R's
-    # lowess.c, with `f=0.5` (voom's default) and R's defaults of `iter=3` and
-    # `delta=0.01 * diff(range(x))`
-    cdef unsigned i, j, left, right, iteration, last, num_iterations = 3, \
-        window = min(max(<unsigned> (0.5 * n + 1e-7), 2u), n)
-    cdef double fraction, cutoff, scale, median, ratio, \
-        delta = 0.01 * (x[n - 1] - x[0])
+cdef bint finish_lowess_iteration(const double[::1] x,
+                                  const double[::1] y,
+                                  const unsigned n,
+                                  const unsigned[::1] anchor_index,
+                                  const unsigned num_anchors,
+                                  const bint compute_weights,
+                                  double[::1] fitted,
+                                  double[::1] residuals,
+                                  double[::1] robustness_weights) \
+        noexcept nogil:
+    # Interpolate skipped points between LOWESS anchors, copy tied points, and
+    # optionally update bisquare robustness weights for the next iteration.
+    # Return True if LOWESS has converged early.
+    cdef unsigned a, i, j, last = 0
+    cdef double fraction, median, ratio, scale = 0
 
-    if n < 2:
-        fitted[0] = y[0]
-        return
-
-    for iteration in range(num_iterations + 1):
-        left = 0
-        right = window - 1
-        last = 0  # the last point fitted
-        i = 0  # the point being fitted
-        while True:
-            # Move the window to the right if doing so decreases its radius
-            while right < n - 1 and x[i] - x[left] > x[right + 1] - x[i]:
-                left += 1
-                right += 1
-            if not lowess_point(x, y, n, i, left, right, iteration > 0,
-                                robustness_weights, residuals, fitted):
-                fitted[i] = y[i]
-            # Linearly interpolate skipped points
-            for j in range(last + 1, i):
-                fraction = (x[j] - x[last]) / (x[i] - x[last])
-                fitted[j] = fraction * fitted[i] + \
-                    (1 - fraction) * fitted[last]
-            last = i
-            # Skip to the last point within `delta` of this one, and at least
-            # to the next one. Points tied with this one get the same value.
-            cutoff = x[last] + delta
-            i = last + 1
-            while i < n and x[i] <= cutoff:
-                if x[i] == x[last]:
-                    fitted[i] = fitted[last]
-                    last = i
-                i += 1
-            if last == n - 1:
-                break
-            i = max(last + 1, i - 1)
-        if iteration == num_iterations:
-            break
-
-        # Calculate robustness weights from the residuals: bisquare weights
-        # based on 6 times the median absolute residual
-        scale = 0
-        for i in range(n):
-            residuals[i] = abs(y[i] - fitted[i])
-            robustness_weights[i] = residuals[i]
-            scale += residuals[i]
-        scale /= n
-        median = calculate_median(robustness_weights, n)
-        if 6 * median < 1e-7 * scale:
-            break
-        for i in range(n):
-            ratio = residuals[i] / (6 * median)
-            if ratio <= 0.001:
-                robustness_weights[i] = 1
-            elif ratio <= 0.999:
-                ratio = 1 - ratio * ratio
-                robustness_weights[i] = ratio * ratio
-            else:
-                robustness_weights[i] = 0
+    for a in range(num_anchors):
+        i = anchor_index[a]
+        for j in range(last + 1, i):
+            fraction = (x[j] - x[last]) / (x[i] - x[last])
+            fitted[j] = fraction * fitted[i] + (1 - fraction) * fitted[last]
+        last = i
+        while last + 1 < n and x[last + 1] == x[i]:
+            last += 1
+            fitted[last] = fitted[i]
+    if not compute_weights:
+        return True
+    for i in range(n):
+        residuals[i] = abs(y[i] - fitted[i])
+        robustness_weights[i] = residuals[i]
+        scale += residuals[i]
+    scale /= n
+    median = calculate_median(robustness_weights, n)
+    if 6 * median < 1e-7 * scale:
+        return True
+    for i in range(n):
+        ratio = residuals[i] / (6 * median)
+        if ratio <= 0.001:
+            robustness_weights[i] = 1
+        elif ratio <= 0.999:
+            ratio = 1 - ratio * ratio
+            robustness_weights[i] = ratio * ratio
+        else:
+            robustness_weights[i] = 0
+    return False
 
 
 cdef inline double calculate_median(double[::1] values,
@@ -856,24 +839,26 @@ cdef void get_trend_points(const unsigned_numeric[:, ::1] X,
                 sqrt(sqrt(variance / (group_size - group_ranks[group])))
 
 
-cdef void fit_trend(const double[:, ::1] trend_x,
-                    const double[:, ::1] trend_y,
-                    const unsigned char[:, ::1] nonzero,
-                    const unsigned group,
-                    pair[double, double]* points,
-                    double[:, ::1] sorted_x,
-                    double[:, ::1] sorted_y,
-                    double[:, ::1] robustness_weights,
-                    double[:, ::1] residuals,
-                    double[:, ::1] line_x,
-                    double[:, ::1] line_y,
-                    unsigned[::1] line_lengths,
-                    unsigned[:, ::1] line_buckets,
-                    double[::1] bucket_scales,
-                    bint& zero_trend) noexcept nogil:
-    # Fit a group's mean-variance trend, excluding all-zero genes
-    cdef unsigned i, j = 0, bucket, gene, num_nonzero = 0
-    cdef double width
+cdef void prepare_trend(const double[:, ::1] trend_x,
+                        const double[:, ::1] trend_y,
+                        const unsigned char[:, ::1] nonzero,
+                        const unsigned group,
+                        pair[double, double]* points,
+                        double[:, ::1] sorted_x,
+                        double[:, ::1] sorted_y,
+                        double[:, ::1] line_x,
+                        double[:, ::1] line_y,
+                        unsigned[::1] line_lengths,
+                        unsigned[:, ::1] anchor_index,
+                        unsigned[:, ::1] anchor_left,
+                        unsigned[:, ::1] anchor_right,
+                        unsigned[::1] num_anchors,
+                        unsigned char[::1] trend_done,
+                        bint& zero_trend) noexcept nogil:
+    # Sort a group's nonzero trend points and precompute the anchor points and
+    # sliding windows used by R's `clowess()` (`f=0.5`, `delta=0.01 * range`)
+    cdef unsigned i, gene, last, left, right, window, count, num_nonzero = 0
+    cdef double cutoff, delta
 
     for gene in range(nonzero.shape[1]):
         if nonzero[group, gene]:
@@ -882,6 +867,8 @@ cdef void fit_trend(const double[:, ::1] trend_x,
             num_nonzero += 1
     line_lengths[group] = num_nonzero
     if num_nonzero == 0:
+        num_anchors[group] = 0
+        trend_done[group] = 1
         atomic_or(zero_trend, True)
         return
     sort(points, points + num_nonzero)
@@ -889,15 +876,59 @@ cdef void fit_trend(const double[:, ::1] trend_x,
         sorted_x[group, i] = points[i].first
         sorted_y[group, i] = points[i].second
         line_x[group, i] = points[i].first
-    lowess(sorted_x[group], sorted_y[group], num_nonzero,
-           robustness_weights[group], residuals[group], line_y[group])
+    if num_nonzero < 2:
+        line_y[group, 0] = sorted_y[group, 0]
+        num_anchors[group] = 0
+        trend_done[group] = 1
+        return
+    trend_done[group] = 0
+    window = min(max(<unsigned> (0.5 * num_nonzero + 1e-7), 2u), num_nonzero)
+    delta = 0.01 * (sorted_x[group, num_nonzero - 1] - sorted_x[group, 0])
+    i = 0
+    left = 0
+    right = window - 1
+    count = 0
+    while True:
+        while right < num_nonzero - 1 and \
+                sorted_x[group, i] - sorted_x[group, left] > \
+                sorted_x[group, right + 1] - sorted_x[group, i]:
+            left += 1
+            right += 1
+        anchor_index[group, count] = i
+        anchor_left[group, count] = left
+        anchor_right[group, count] = right
+        count += 1
+        last = i
+        cutoff = sorted_x[group, last] + delta
+        i = last + 1
+        while i < num_nonzero and sorted_x[group, i] <= cutoff:
+            if sorted_x[group, i] == sorted_x[group, last]:
+                last = i
+            i += 1
+        if last == num_nonzero - 1:
+            break
+        i = max(last + 1, i - 1)
+    num_anchors[group] = count
+
+
+cdef void finish_trend(const double[:, ::1] line_x,
+                       const double[:, ::1] line_y,
+                       const unsigned[::1] line_lengths,
+                       const unsigned group,
+                       unsigned[:, ::1] line_buckets,
+                       double[::1] bucket_scales,
+                       bint& zero_trend) noexcept nogil:
+    # Check for zero trend values and divide the trend's range into
+    # `4 * (num_nonzero - 1)` equal-width buckets, so that most have at most
+    # one point, finding the first point in or to the right of each
+    cdef unsigned i, bucket, j = 0, num_nonzero = line_lengths[group]
+    cdef double width
+
+    if num_nonzero == 0:
+        return
     for i in range(num_nonzero):
         if line_y[group, i] == 0:
             atomic_or(zero_trend, True)
-
-    # Divide the trend's range into `4 * (num_nonzero - 1)` equal-width
-    # buckets, so that most have at most one point, and find the first point in
-    # or to the right of each
     width = line_x[group, num_nonzero - 1] - line_x[group, 0]
     bucket_scales[group] = 4 * (num_nonzero - 1) / width if width > 0 else 0
     for i in range(num_nonzero):
@@ -913,6 +944,8 @@ cdef void fit_genes(const unsigned[::1] samples,
                     const double[:, ::1] Q,
                     const double[:, ::1] R_inverse,
                     const double[:, ::1] contrasts,
+                    const unsigned[::1] used_columns,
+                    const unsigned num_used_columns,
                     const double[:, ::1] correlation_factor,
                     const unsigned[::1] group_offsets,
                     const double[:, ::1] line_x,
@@ -948,11 +981,11 @@ cdef void fit_genes(const unsigned[::1] samples,
     # `Q.T @ W @ Q`, `z` is `inv(L) @ Q.T @ W @ r` and `s ** 2` is the residual
     # sum of squares. The coefficients are then `inv(R) @ b + S.T @ z` and
     # their covariance is `S.T @ S`, where `S = inv(L) @ inv(R).T`.
-    cdef unsigned i, j, k, l, group, gene, last, \
+    cdef unsigned i, j, k, l, m, group, gene, last, num_pivots, \
         num_samples = samples.shape[0], num_columns = Q.shape[0], \
         num_contrasts = contrasts.shape[0]
-    cdef int info
-    cdef double total, value, coefficient
+    cdef unsigned long long bits
+    cdef double total, total_2, value, inv_diagonal, coefficient
 
     # Subtract the unweighted fit
     for j in range(tile_size):
@@ -1005,31 +1038,84 @@ cdef void fit_genes(const unsigned[::1] samples,
         for i in range(num_samples):
             weighted_Q[thread_index, num_columns, i] = \
                 sqrt_weights[thread_index, i] * expression[thread_index, j, i]
-        dsyrk(b'L', b'T', num_columns + 1, num_samples, 1,
-              &weighted_Q[thread_index, 0, 0], weighted_Q.shape[2], 0,
-              &gram[thread_index, 0, 0], gram.shape[2])
-        info = dpotrf(b'L', num_columns + 1, &gram[thread_index, 0, 0],
-                      gram.shape[2])
-        if 0 < info <= <int> num_columns:
+        # These matrices are tiny, so BLAS and LAPACK's overhead would dominate
+        # (OpenBLAS even locks a mutex in every call, so threads would mostly
+        # wait for each other). Instead, calculate the lower triangle of the
+        # Gram matrix (two columns at a time to halve loads of row `k`) and its
+        # Cholesky decomposition ourselves, storing `1 / L[k, k]` on the
+        # diagonal to avoid divisions during Cholesky and forward substitution.
+        for k in range(num_columns + 1):
+            l = 0
+            while l + 1 <= k:
+                total = 0
+                total_2 = 0
+                for i in range(num_samples):
+                    value = weighted_Q[thread_index, k, i]
+                    total += value * weighted_Q[thread_index, l, i]
+                    total_2 += value * weighted_Q[thread_index, l + 1, i]
+                gram[thread_index, l, k] = total
+                gram[thread_index, l + 1, k] = total_2
+                l += 2
+            if l <= k:
+                total = 0
+                for i in range(num_samples):
+                    total += weighted_Q[thread_index, k, i] * \
+                        weighted_Q[thread_index, l, i]
+                gram[thread_index, l, k] = total
+        num_pivots = 0
+        while num_pivots < num_columns:
+            k = num_pivots
+            value = gram[thread_index, k, k]
+            # Stop unless the pivot is positive and finite; check its bits,
+            # since -ffast-math assumes there are no infinities or `NaN`s
+            memcpy(&bits, &value, sizeof(double))
+            if bits - 1 >= 0x7fefffffffffffffULL:
+                break
+            value = 1 / sqrt(value)
+            gram[thread_index, k, k] = value
+            for i in range(k + 1, num_columns + 1):
+                gram[thread_index, k, i] *= value
+            for l in range(k + 1, num_columns + 1):
+                value = gram[thread_index, k, l]
+                for i in range(l, num_columns + 1):
+                    gram[thread_index, l, i] -= \
+                        value * gram[thread_index, k, i]
+            num_pivots += 1
+        if num_pivots < num_columns:
             atomic_or(failed, True)
             continue
-        # If only the last pivot failed, the model fits perfectly
+        # If the last diagonal entry isn't positive and finite, the model fits
+        # perfectly
         value = gram[thread_index, num_columns, num_columns]
-        variances[gene] = \
-            0 if info != 0 else value * value / (num_samples - num_columns)
-        for k in range(num_columns):
-            for l in range(num_columns):
+        memcpy(&bits, &value, sizeof(double))
+        variances[gene] = 0 if bits - 1 >= 0x7fefffffffffffffULL else \
+            value / (num_samples - num_columns)
+        # Only solve columns of `S = inv(L) @ inv(R).T` referenced by at least
+        # one contrast, skipping the first `k` zero entries of each column
+        for m in range(num_used_columns):
+            k = used_columns[m]
+            for l in range(k, num_columns):
                 solution[thread_index, k, l] = R_inverse[k, l]
-        dtrsm(b'L', b'L', b'N', b'N', num_columns, num_columns, 1,
-              &gram[thread_index, 0, 0], gram.shape[2],
-              &solution[thread_index, 0, 0], solution.shape[2])
+        if num_used_columns > 0:
+            for l in range(used_columns[0], num_columns):
+                inv_diagonal = gram[thread_index, l, l]
+                for m in range(num_used_columns):
+                    k = used_columns[m]
+                    if k > l:
+                        break
+                    value = solution[thread_index, k, l] * inv_diagonal
+                    solution[thread_index, k, l] = value
+                    for i in range(l + 1, num_columns):
+                        solution[thread_index, k, i] -= \
+                            value * gram[thread_index, l, i]
 
-        # Overwrite each column of `S` with the corresponding coefficient and
-        # unscaled standard error
-        for k in range(num_columns):
+        # Overwrite each used column of `S` with the corresponding coefficient
+        # and unscaled standard error
+        for m in range(num_used_columns):
+            k = used_columns[m]
             coefficient = 0
             total = 0
-            for l in range(num_columns):
+            for l in range(k, num_columns):
                 value = solution[thread_index, k, l]
                 coefficient += \
                     R_inverse[k, l] * effects[thread_index, j, l] + \
@@ -1046,7 +1132,8 @@ cdef void fit_genes(const unsigned[::1] samples,
             coefficient = 0
             for l in range(num_columns):
                 solution[thread_index, num_columns, l] = 0
-            for k in range(num_columns):
+            for m in range(num_used_columns):
+                k = used_columns[m]
                 if contrasts[i, k] != 0:
                     coefficient += \
                         contrasts[i, k] * solution[thread_index, k, 0]
@@ -1120,18 +1207,22 @@ def limma_voom(const unsigned_numeric[:, ::1] X,
     # some genes (giving infinite weights), 2 if a weighted linear model is
     # numerically singular, or 3 if most residual variances are 0.
     cdef unsigned i, j, k, group, gene, tile, tile_start, tile_size, \
-        thread_index, start, group_size, \
+        thread_index, start, group_size, num_used_columns, iteration, \
+        anchor_task, total_anchors, anchor_group, anchor_pos, \
         num_samples = X.shape[0], num_genes = X.shape[1], \
         num_columns = full_Q.shape[0], num_groups = nonzero.shape[0], \
         num_contrasts = contrasts.shape[0], max_tile_size = 32, \
         num_tiles = (num_genes + max_tile_size - 1) / max_tile_size
     cdef unsigned long long sample_stride = pad(num_samples), \
         column_stride = pad(num_columns + 1), gene_stride = pad(num_genes)
-    cdef double total, df, median, prior_df, prior_variance, variance, \
+    cdef double total, value, df, median, prior_df, prior_variance, variance, \
         t_squared
     cdef bint infinite_df, failed = False, zero_trend = False
-    cdef uninitialized_vector[unsigned_] samples_buffer, \
-        group_offsets_buffer, group_ranks_buffer, line_lengths_buffer
+    cdef uninitialized_vector[unsigned_char_] trend_done_buffer
+    cdef uninitialized_vector[unsigned_] samples_buffer, used_columns_buffer, \
+        group_offsets_buffer, group_ranks_buffer, line_lengths_buffer, \
+        num_anchors_buffer, anchor_offsets_buffer, anchor_index_buffer, \
+        anchor_left_buffer, anchor_right_buffer
     cdef uninitialized_vector[double] log_library_size_buffer, \
         group_log_library_size_buffer, norms_buffer, tau_buffer, \
         bucket_scales_buffer, variances_buffer, scratch_buffer, \
@@ -1147,8 +1238,10 @@ def limma_voom(const unsigned_numeric[:, ::1] X,
         effects_buffer, fitted_buffer, sqrt_weights_buffer, \
         weighted_Q_buffer, gram_buffer, solution_buffer
     cdef numa_vector[pair[double, double]] points_buffer
-    cdef unsigned[::1] samples, group_offsets, group_ranks, line_lengths
-    cdef unsigned[:, ::1] line_buckets
+    cdef unsigned char[::1] trend_done
+    cdef unsigned[::1] samples, used_columns, group_offsets, group_ranks, \
+        line_lengths, num_anchors, anchor_offsets
+    cdef unsigned[:, ::1] line_buckets, anchor_index, anchor_left, anchor_right
     cdef double[::1] log_library_size, group_log_library_size, norms, tau, \
         bucket_scales, variances, scratch, prior_dfs, nodes, weights
     cdef double[:, ::1] Q, design, group_Q, group_R, reflectors, R_inverse, \
@@ -1160,12 +1253,30 @@ def limma_voom(const unsigned_numeric[:, ::1] X,
     # Allocate buffers
     samples_buffer.resize(num_samples)
     samples = <unsigned[:num_samples]> samples_buffer.data()
+    used_columns_buffer.resize(num_columns)
+    used_columns = <unsigned[:num_columns]> used_columns_buffer.data()
     group_offsets_buffer.resize(num_groups + 1)
     group_offsets = <unsigned[:num_groups + 1]> group_offsets_buffer.data()
     group_ranks_buffer.resize(num_groups)
     group_ranks = <unsigned[:num_groups]> group_ranks_buffer.data()
     line_lengths_buffer.resize(num_groups)
     line_lengths = <unsigned[:num_groups]> line_lengths_buffer.data()
+    trend_done_buffer.resize(num_groups)
+    trend_done = <unsigned char[:num_groups]> trend_done_buffer.data()
+    num_anchors_buffer.resize(num_groups)
+    num_anchors = <unsigned[:num_groups]> num_anchors_buffer.data()
+    anchor_offsets_buffer.resize(num_groups + 1)
+    anchor_offsets = \
+        <unsigned[:num_groups + 1]> anchor_offsets_buffer.data()
+    anchor_index_buffer.resize(num_groups * num_genes)
+    anchor_index = \
+        <unsigned[:num_groups, :num_genes]> anchor_index_buffer.data()
+    anchor_left_buffer.resize(num_groups * num_genes)
+    anchor_left = \
+        <unsigned[:num_groups, :num_genes]> anchor_left_buffer.data()
+    anchor_right_buffer.resize(num_groups * num_genes)
+    anchor_right = \
+        <unsigned[:num_groups, :num_genes]> anchor_right_buffer.data()
     log_library_size_buffer.resize(num_samples)
     log_library_size = <double[:num_samples]> log_library_size_buffer.data()
     group_log_library_size_buffer.resize(num_groups)
@@ -1196,8 +1307,8 @@ def limma_voom(const unsigned_numeric[:, ::1] X,
     group_Q_buffer.resize(num_columns * sample_stride + 8)
     group_Q = <double[:num_columns, :sample_stride]> \
         align(group_Q_buffer.data())
-    group_R_buffer.resize(num_columns * num_columns + 8)
-    group_R = <double[:num_columns, :num_columns]> align(group_R_buffer.data())
+    group_R_buffer.resize(num_columns * num_columns)
+    group_R = <double[:num_columns, :num_columns]> group_R_buffer.data()
     reflectors_buffer.resize(num_columns * sample_stride + 8)
     reflectors = <double[:num_columns, :sample_stride]> \
         align(reflectors_buffer.data())
@@ -1316,23 +1427,32 @@ def limma_voom(const unsigned_numeric[:, ::1] X,
                     for i in range(start, start + group_size):
                         group_Q[0, i] = 1 / sqrt(<double> group_size)
 
-        # Get the transpose of the inverse of `R`; `correlation_factor`
-        # temporarily stores `R`. Then normalize to get a matrix `factor` where
-        # `factor @ factor.T` is the correlation matrix of the coefficients
-        # without weights.
+        # Get the transpose of the inverse of `R`. Then normalize to get a
+        # matrix `factor` where `factor @ factor.T` is the correlation matrix
+        # of the coefficients without weights.
         for k in range(num_columns):
             for j in range(num_columns):
-                correlation_factor[k, j] = R[k, j]
                 R_inverse[k, j] = j == k
-        dtrsm(b'L', b'U', b'T', b'N', num_columns, num_columns, 1,
-              &correlation_factor[0, 0], column_stride, &R_inverse[0, 0],
-              column_stride)
+            for j in range(k, num_columns):
+                value = R_inverse[k, j] / R[j, j]
+                R_inverse[k, j] = value
+                for i in range(j + 1, num_columns):
+                    R_inverse[k, i] -= value * R[i, j]
         for k in range(num_columns):
             total = 0
             for j in range(num_columns):
                 total += R_inverse[k, j] * R_inverse[k, j]
             for j in range(num_columns):
                 correlation_factor[k, j] = R_inverse[k, j] / sqrt(total)
+
+        # Record which design columns appear in at least one contrast
+        num_used_columns = 0
+        for k in range(num_columns):
+            for i in range(num_contrasts):
+                if contrasts[i, k] != 0:
+                    used_columns[num_used_columns] = k
+                    num_used_columns += 1
+                    break
 
         # Always use all `num_threads` threads, even if there are fewer tiles,
         # groups or genes. Changing the number of threads from one parallel
@@ -1354,13 +1474,45 @@ def limma_voom(const unsigned_numeric[:, ::1] X,
                                  tile_size, thread_index, expression, fitted,
                                  trend_x, trend_y, nonzero)
 
-            # Fit each group's mean-variance trend
+            # Fit each group's mean-variance trend, parallelizing LOWESS across
+            # all anchor points of all groups
             for group in prange(num_groups):
-                fit_trend(trend_x, trend_y, nonzero, group,
-                          points_buffer.data() + group * gene_stride,
-                          sorted_x, sorted_y, robustness_weights, residuals,
-                          line_x, line_y, line_lengths, line_buckets,
-                          bucket_scales, zero_trend)
+                prepare_trend(trend_x, trend_y, nonzero, group,
+                              points_buffer.data() + group * gene_stride,
+                              sorted_x, sorted_y, line_x, line_y, line_lengths,
+                              anchor_index, anchor_left, anchor_right,
+                              num_anchors, trend_done, zero_trend)
+            for iteration in range(4):
+                for group in prange(1):
+                    anchor_offsets[0] = 0
+                    for i in range(num_groups):
+                        anchor_offsets[i + 1] = anchor_offsets[i] + \
+                            (0 if trend_done[i] else num_anchors[i])
+                total_anchors = anchor_offsets[num_groups]
+                for anchor_task in prange(total_anchors):
+                    anchor_group = 0
+                    while anchor_offsets[anchor_group + 1] <= anchor_task:
+                        anchor_group = anchor_group + 1
+                    anchor_pos = anchor_task - anchor_offsets[anchor_group]
+                    line_y[anchor_group,
+                           anchor_index[anchor_group, anchor_pos]] = \
+                        lowess_point(
+                            sorted_x[anchor_group], sorted_y[anchor_group],
+                            line_lengths[anchor_group],
+                            anchor_index[anchor_group, anchor_pos],
+                            anchor_left[anchor_group, anchor_pos],
+                            anchor_right[anchor_group, anchor_pos],
+                            iteration > 0, robustness_weights[anchor_group])
+                for group in prange(num_groups):
+                    if not trend_done[group]:
+                        trend_done[group] = finish_lowess_iteration(
+                            sorted_x[group], sorted_y[group],
+                            line_lengths[group], anchor_index[group],
+                            num_anchors[group], iteration < 3, line_y[group],
+                            residuals[group], robustness_weights[group])
+            for group in prange(num_groups):
+                finish_trend(line_x, line_y, line_lengths, group, line_buckets,
+                             bucket_scales, zero_trend)
 
             # Calculate voom weights and fit each gene's weighted linear model
             if not zero_trend:
@@ -1372,7 +1524,8 @@ def limma_voom(const unsigned_numeric[:, ::1] X,
                                tile_size, thread_index, expression, effects,
                                fitted)
                     fit_genes(samples, log_library_size, Q, R_inverse,
-                              contrasts, correlation_factor, group_offsets,
+                              contrasts, used_columns, num_used_columns,
+                              correlation_factor, group_offsets,
                               line_x, line_y, line_lengths, line_buckets,
                               bucket_scales, tile_start, tile_size,
                               thread_index, expression, effects, fitted,

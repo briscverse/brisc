@@ -140,7 +140,11 @@ if windows:
                     ('x86_64_v3', ('/arch:AVX2',)),
                     ('x86_64_v4', ('/arch:AVX512', '/D__AVX512VNNI__'))]
     elif win_target == 'arm64':
-        variants = [('', ())]
+        # MSVC doesn't define ARM feature macros so need to explicitly specify
+        # /D__ARM_FEATURE_MATMUL_INT8
+        variants = [('arm_v8_2a', ('/arch:armv8.2',)),
+                    ('arm_v8_6a', ('/arch:armv8.6',
+                                   '/D__ARM_FEATURE_MATMUL_INT8'))]
     else:
         raise RuntimeError(f'unsupported architecture {win_target!r}')
 elif mac:
@@ -150,15 +154,16 @@ elif mac:
                     ('x86_64_v3', ('-march=x86-64-v3',)),
                     ('x86_64_v4', ('-march=x86-64-v4', '-mavx512vnni'))]
     else:
-        variants = [('', ())]
+        # The baseline is M1; M2 and later are ARMv8.6-A
+        variants = [('', ()), ('arm_v8_6a', ('-march=armv8.6-a',))]
 elif linux:
     if machine in ['x86_64', 'amd64']:
         variants = [('x86_64_v2', ('-march=x86-64-v2',)),
                     ('x86_64_v3', ('-march=x86-64-v3',)),
                     ('x86_64_v4', ('-march=x86-64-v4', '-mavx512vnni'))]
     elif machine == 'aarch64':
-        variants = [('', ('-march=armv8.2-a',)),
-                    ('sve', ('-march=armv8.2-a+sve+dotprod',))]
+        variants = [('arm_v8_2a', ('-march=armv8.2-a',)),
+                    ('arm_v8_2a_sve_i8mm', ('-march=armv8.2-a+sve+i8mm',))]
     else:
         raise RuntimeError(f'unsupported architecture {machine!r}')
 else:
@@ -201,12 +206,14 @@ try:
                 '/wd4245',  # signed/unsigned mismatch
                 '/wd4267',  # conversion from size_t to int
                 '/wd4310',  # cast truncates constant value
+                '/wd4319',  # zero-extending the result of ~
                 '/wd4389',  # signed/unsigned mismatch
                 '/wd4456',  # declaration hides previous local declaration
                 '/wd4551',  # function call missing argument list
                 '/wd4701',  # potentially uninitialized local variable used
                 '/wd4702',  # unreachable code
-                '/wd4703']  # potentially uninitialized local pointer used
+                '/wd4703',  # potentially uninitialized local pointer used
+                '/wd4723']  # potential divide by 0
             linker_flags = ['/OPT:REF', '/OPT:ICF']
         elif mac:
             omp_base = os.environ.get('PREFIX')  # set by conda-build

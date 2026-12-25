@@ -598,8 +598,7 @@ def _resolve_blas_and_lapack():
     """
     # Ensure NumPy's BLAS and LAPACK libraries are loaded
     import numpy.linalg._umath_linalg
-    results = dict.fromkeys(
-        ('sgemm', 'dgemm', 'dpotrf', 'dsyevd', 'dsyrk', 'dtrsm'))
+    results = dict.fromkeys(('sgemm', 'dgemm', 'dsyevd'))
     finder = _LibraryFinder()
     blas = [library for library in finder.lib_controllers
             if library.user_api == 'blas']

@@ -37,6 +37,9 @@ CASTABLE_DTYPES = X_DTYPES | frozenset(map(np.dtype, (
     np.bool_, np.int8, np.uint8)))
 
 
+_CYTHON_PREFIX: str | None = None
+
+
 def import_cython(imports: dict[str, Union[str, Sequence[str]]]) -> None:
     """
     Dynamically import Cython functions into the caller's namespace based on
@@ -46,21 +49,57 @@ def import_cython(imports: dict[str, Union[str, Sequence[str]]]) -> None:
         imports: a dictionary mapping module names to a function name or
                  sequence of function names to import
     """
-    variant_name = ''
-    machine = platform.machine().lower()
-    if machine in ('x86_64', 'amd64'):
-        from numpy._core._multiarray_umath import __cpu_features__ as cpu
-        variant_name = 'x86_64_v4' \
-            if (cpu.get('AVX512_SKX') and cpu.get('AVX512VNNI')) else \
-            'x86_64_v3' if cpu.get('AVX2') else 'x86_64_v2'
-    elif machine == 'aarch64':
-        from numpy._core._multiarray_umath import __cpu_features__ as cpu
-        if cpu.get('SVE') and cpu.get('ASIMDDP'):
-            variant_name = 'sve'
+    global _CYTHON_PREFIX
+    if _CYTHON_PREFIX is None:
+        variant_name = ''
+        machine = platform.machine().lower()
+        if machine in ('x86_64', 'amd64'):
+            from numpy._core._multiarray_umath import __cpu_features__ as cpu
+            variant_name = 'x86_64_v4' \
+                if (cpu.get('AVX512_SKX') and cpu.get('AVX512VNNI')) else \
+                'x86_64_v3' if cpu.get('AVX2') else 'x86_64_v2'
+        elif machine in ('aarch64', 'arm64'):
+            if sys.platform == 'linux':
+                variant_name = 'arm_v8_2a'
+                # Query the kernel directly for SVE (AT_HWCAP bit 22) and i8mm
+                # (AT_HWCAP2 bit 13), since NumPy doesn't report i8mm
+                getauxval = ctypes.CDLL(None).getauxval
+                getauxval.argtypes = (ctypes.c_ulong,)
+                getauxval.restype = ctypes.c_ulong
+                if (getauxval(16) & (1 << 22)) and \
+                        (getauxval(26) & (1 << 13)):
+                    variant_name = 'arm_v8_2a_sve_i8mm'
+            elif sys.platform == 'darwin':
+                # M2 and later are ARMv8.6-A, which macOS doesn't report
+                # directly, so check for a feature ARMv8.6-A requires and M1
+                # lacks; NumPy doesn't do runtime ARM detection on macOS
+                is_v8_6a = ctypes.c_int(0)
+                sysctlbyname = ctypes.CDLL(None).sysctlbyname
+                sysctlbyname.argtypes = (
+                    ctypes.c_char_p, ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p,
+                    ctypes.c_size_t)
+                sysctlbyname.restype = ctypes.c_int
+                if sysctlbyname(
+                        b'hw.optional.arm.FEAT_I8MM', ctypes.byref(is_v8_6a),
+                        ctypes.byref(ctypes.c_size_t(ctypes.sizeof(is_v8_6a))),
+                        None, 0) == 0 and is_v8_6a.value:
+                    variant_name = 'arm_v8_6a'
+            elif sys.platform == 'win32':
+                variant_name = 'arm_v8_2a'
+                # As on macOS, check for i8mm, i.e.
+                # `PF_ARM_V82_I8MM_INSTRUCTIONS_AVAILABLE` (66); versions of
+                # Windows before 11 24H2 always report `False`
+                is_feature_present = \
+                    ctypes.WinDLL('kernel32').IsProcessorFeaturePresent
+                is_feature_present.argtypes = (ctypes.c_uint32,)
+                is_feature_present.restype = ctypes.c_int
+                if is_feature_present(66):
+                    variant_name = 'arm_v8_6a'
+        _CYTHON_PREFIX = f'brisc.{variant_name}' if variant_name else 'brisc'
     caller_globals = sys._getframe(1).f_globals
-    prefix = f'brisc.{variant_name}' if variant_name else 'brisc'
     for module_name, function_names in imports.items():
-        module = importlib.import_module(f'{prefix}.{module_name}')
+        module = importlib.import_module(f'{_CYTHON_PREFIX}.{module_name}')
         if isinstance(function_names, str):
             caller_globals[function_names] = getattr(module, function_names)
         else:
