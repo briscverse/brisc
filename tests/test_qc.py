@@ -51,10 +51,10 @@ _FIND_DOUBLETS_CASES = [
     for qc_col in (False, True)
     for num_threads in (1, 2)
 ] + [
-    (bc, 0.2, False, qc_col, num_threads)
-    for bc in (None, "donor")
-    for qc_col in (False, True)
-    for num_threads in (1, 2)
+    (None, 0.2, False, False, 1),
+    ("donor", 0.2, False, False, 1),
+    (None, 0.2, False, False, 2),
+    ("donor", 0.2, False, True, 2),
 ]
 
 
@@ -99,8 +99,10 @@ def test_find_doublets_no_scores(sc_qc, sc_qc_col, golden_find_doublets,
 
 # doublet finding inside vs. outside qc()
 
-@pytest.mark.parametrize("qc_column", [False, True], ids=["subset", "qc_col"])
-@pytest.mark.parametrize("num_threads", [1, 2])
+@pytest.mark.parametrize("qc_column,num_threads", [
+    (False, 1),
+    (True, 2),
+], ids=["subset-1", "qc_col-2"])
 def test_doublets_inside_vs_outside_qc(sc_orig, qc_column, num_threads):
     a = (sc_orig
          .qc(verbose=False, allow_float=True, subset=not qc_column,

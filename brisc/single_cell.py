@@ -24,7 +24,7 @@ from .type_aliases import Color, Indexer, Scalar, UnsDict, UnsItem, \
 from .utils import array_equal, bincount, cast_to_Enum, check_bounds, \
     check_dtype, check_R_variable_name, check_seed, check_type, check_types, \
     check_unique_names, concatenate, filter_columns, generate_palette, \
-    get_count_at_least_threshold, getnnz, getnnz_at_least_threshold, \
+    get_count_at_least_threshold, getnnz_at_least_threshold, \
     ignore_sigint, import_cython, is_in, ix_symmetric, \
     optional_dependencies, parallel_backproject_2d, parallel_copy, \
     parallel_split_2d, parallel_subset_1d, parallel_subset_2d, plural, \
@@ -36,9 +36,7 @@ from .validated_dict import Obsm, Obsp, Uns, Varm, Varp
 import_cython({
     'cyutils': ('cast', 'check_finite', 'concatenate_dense', 'numa_zeros',
                 'split_by_group'),
-    'doublets': ('call_doublets', 'compute_cxds', 'compute_obs', 'compute_S',
-                 'get_hvgs', 'get_simulated_doublets_max_nnz',
-                 'simulate_doublets'),
+    'doublets': ('find_doublets', 'group_cells'),
     'pacmap': ('localmap', 'pacmap'),
     'umap': ('umap', 'umap_curve_fit'),
     'harmonize': ('harmony', 'normalize_rows'),
@@ -10740,175 +10738,44 @@ class SingleCell:
             raise ValueError(error_message)
         num_genes = min(num_genes, num_total_genes)
 
-        # If `batch_column` was specified, get the row indices of each batch,
-        # ignoring cells failing QC when `QC_column` is present in `obs`. If
-        # no batches were specified but `QC_column` is present, use `QC_column`
-        # as the batch labels.
-        if QC_column is not None and batch_column is None:
-            batch_column = QC_column
+        # Group QC-passing cells by batch in parallel into contiguous index
+        # ranges (`cells` and `batch_offsets`)
+        QC_mask = None if QC_column is None else \
+            QC_column.to_numpy().view(np.uint8)
         if batch_column is not None:
-            batches = (batch_column
-                       .to_frame('_SingleCell_batch')
-                       .lazy()
-                       .with_columns(_SingleCell_batch_indices=pl.int_range(
-                           pl.len(), dtype=pl.UInt32))
-                       if QC_column is None else
-                       batch_column
-                       .to_frame('_SingleCell_batch')
-                       .lazy()
-                       .with_columns(
-                           _SingleCell_batch_indices=pl.int_range(
-                               pl.len(), dtype=pl.UInt32))
-                       .filter(QC_column))\
-                .group_by('_SingleCell_batch', maintain_order=True)\
-                .agg('_SingleCell_batch_indices')\
-                .select('_SingleCell_batch_indices')\
-                .collect()\
-                .to_series()
+            codes, num_codes, _ = SingleCell._encode_group_column(batch_column)
         else:
-            # If neither `batch_column` nor `QC_column` were specified, use a
-            # single dummy batch
-            batches = pl.Series([], dtype=pl.UInt32),
+            codes = None
+            num_codes = 1
+        cells = numa_zeros(X.shape[0], dtype=np.uint32,
+                           num_threads=num_threads)
+        batch_offsets = np.empty(num_codes + 1, dtype=np.uint32)
+        num_batches = group_cells(
+            codes=codes, QC_mask=QC_mask, cells=cells,
+            batch_offsets=batch_offsets, num_threads=num_threads)
+        batch_offsets = batch_offsets[:num_batches + 1]
+        cells = cells[:batch_offsets[-1]]
 
-        # Preallocate
-        total_num_cells = X.shape[0]
-        singlets = numa_zeros(total_num_cells, dtype=bool,
-                              num_threads=num_threads)
-        if not return_scores:
-            doublet_scores = np.array([], dtype=np.float32)
-        else:
-            doublet_scores = numa_zeros(total_num_cells, dtype=np.float32,
-                                        num_threads=num_threads)
-        max_cells = batches.list.len().max() \
-            if batch_column is not None else total_num_cells
-        if doublet_fraction is not None:
-            doublet_indices = np.empty(max_cells, dtype=np.uint32)
-        else:
-            # Set `doublet_fraction` to `-1` if `None`, so it can be passed to
-            # Cython as a float
-            doublet_fraction = -1
-            doublet_indices = np.array([], dtype=np.uint32)
-        all_detection_counts = np.empty(num_total_genes, dtype=np.uint32)
-        detection_counts_buffer = np.empty(num_genes, dtype=np.uint32)
-        hvgs = np.empty(num_genes, dtype=np.uint32)
-        distances = np.empty(num_genes, dtype=np.float32)
-        obs_buffer = np.empty(num_genes * num_genes, dtype=np.uint32)
-        S_buffer = np.zeros(num_genes * num_genes, dtype=np.float32)
-        cxds_scores_buffer = np.empty(max_cells, dtype=np.float32)
-        cxds_scores_sim_buffer = np.empty(max_cells, dtype=np.float32)
-
-        original_num_threads = X._num_threads
-        try:
-            X._num_threads = num_threads
-            # For each batch...
-            for batch_index, batch_indices in enumerate(batches):
-                # Subset to cells in this batch
-                if batch_column is None:
-                    X_batch = X
-                else:
-                    if len(batch_indices) == 1:
-                        cell_index = batch_indices[0]
-                        singlets[cell_index] = True
-                        if return_scores:
-                            doublet_scores[cell_index] = 0
-                        continue
-                    X_batch = X[batch_indices]
-
-                # Get the detection count of each gene
-                getnnz(X_batch, axis=0, num_threads=num_threads,
-                       output=all_detection_counts)
-
-                # Subset to the `num_genes` genes with detection rates closest
-                # to 50%, excluding genes with detection rates of 0% or 100%
-                num_cells = X_batch.shape[0]
-                batch_num_genes = get_hvgs(
-                    all_detection_counts=all_detection_counts,
-                    detection_counts=detection_counts_buffer, hvgs=hvgs,
-                    distances=distances, num_cells=num_cells,
-                    num_total_genes=num_total_genes, num_genes=num_genes)
-                detection_counts = detection_counts_buffer[:batch_num_genes]
-                X_batch = X_batch[:, hvgs[:batch_num_genes]]
-
-                # Convert `X_batch` to CSR, if CSC
-                if not is_csr:
-                    X_batch = X_batch.tocsr()
-
-                # Sort indices, if not already sorted (necessary for
-                # `simulate_doublets`), and reject duplicate entries
-                if not X_batch.has_sorted_indices:
-                    X_batch.sort_indices()
-                if not X_batch.has_canonical_format:
-                    error_message = (
-                        'X contains duplicate entries; sum them with '
-                        'sc.X.sum_duplicates() first')
-                    raise ValueError(error_message)
-
-                # Get `obs`, where `obs[i, j]` is the number of cells that
-                # express exactly one of genes `i` and `j`. Only the upper
-                # triangle of `obs` is used; the rest is garbage.
-                obs = obs_buffer[:batch_num_genes * batch_num_genes]\
-                    .reshape((batch_num_genes, batch_num_genes))
-                X_batch_indptr = split_by_width(indptr=X_batch.indptr)
-                compute_obs(detection_counts=detection_counts,
-                            indices=X_batch.indices, **X_batch_indptr, obs=obs,
-                            num_threads=num_threads)
-
-                # Get `S`, the upper-tail log binomial p-values of `obs`. Zero
-                # `S` before each batch so stale upper-triangle entries from a
-                # larger previous batch cannot alias the diagonal when
-                # `batch_num_genes` shrinks.
-                S = S_buffer[:batch_num_genes * batch_num_genes]\
-                    .reshape((batch_num_genes, batch_num_genes))
-                S[:] = 0
-                compute_S(obs=obs, detection_counts=detection_counts,
-                          num_cells=num_cells, S=S, num_threads=num_threads)
-
-                # Calculate each cell's cxds score: the sum of `-S[i, j]`
-                # across all gene pairs `i` and `j` that are both expressed by
-                # the cell
-                cxds_scores = cxds_scores_buffer[:num_cells]
-                compute_cxds(indices=X_batch.indices, **X_batch_indptr, S=S,
-                             cxds_scores=cxds_scores, num_threads=num_threads)
-
-                # Now simulate doublets within the batch and compute their cxds
-                # scores, using the original `S` matrix derived from the real
-                # data. Conservatively allocate enough memory for `sim_indices`
-                # for the worst-case scenario where every pair of cells shares
-                # zero genes.
-                max_nnz = get_simulated_doublets_max_nnz(
-                    X_batch.indptr, num_cells, batch_index)
-                sim_indptr = np.empty(
-                    num_cells + 1, dtype=np.int64 if max_nnz > 2_147_483_647
-                    else X_batch.indptr.dtype)
-                sim_indices = np.empty(max_nnz, dtype=X_batch.indices.dtype)
-                simulate_doublets(data=unsigned_view(X_batch.data),
-                                  indices=X_batch.indices, **X_batch_indptr,
-                                  sim_indices=sim_indices,
-                                  **split_by_width(sim_indptr=sim_indptr),
-                                  num_cells=num_cells, seed=batch_index)
-                sim_indices = sim_indices[:sim_indptr[-1]]
-                cxds_scores_sim = cxds_scores_sim_buffer[:num_cells]
-                compute_cxds(indices=sim_indices,
-                             **split_by_width(indptr=sim_indptr), S=S,
-                             cxds_scores=cxds_scores_sim,
-                             num_threads=num_threads)
-
-                # Call doublets. If using multiple batches, map doublet labels
-                # (and scores, if `return_scores`) back to the full dataset.
-                call_doublets(cxds_scores=cxds_scores,
-                              median_cxds_score_sim=np.median(cxds_scores_sim)
-                                  if doublet_fraction == -1 else 0,
-                              doublet_indices=doublet_indices,
-                              batch_indices=batch_indices.to_numpy(),
-                              singlets=singlets,
-                              doublet_scores=doublet_scores,
-                              doublet_fraction=doublet_fraction,
-                              num_threads=num_threads)
-        finally:
-            X._num_threads = original_num_threads
+        # Find doublets separately for each batch. Process multiple batches at
+        # once, capping the gene-gene `S` matrix to at most ~2 GB.
+        singlets = numa_zeros(X.shape[0], dtype=bool, num_threads=num_threads)
+        doublet_scores = numa_zeros(X.shape[0], dtype=np.float32,
+                                    num_threads=num_threads) \
+            if return_scores else None
+        chunk_size = 1 << max(0, 29 - 2 * (num_genes - 1).bit_length())
+        for start in range(0, len(batch_offsets) - 1, chunk_size):
+            chunk_offsets = batch_offsets[start:start + chunk_size + 1]
+            find_doublets(
+                data=unsigned_view(X.data), indices=X.indices,
+                **split_by_width(indptr=X.indptr),
+                cells=cells[chunk_offsets[0]:chunk_offsets[-1]],
+                batch_offsets=chunk_offsets - chunk_offsets[0],
+                num_total_genes=num_total_genes, num_genes=num_genes,
+                doublet_fraction=-1 if doublet_fraction is None else
+                    doublet_fraction,
+                is_csr=is_csr, singlets=singlets,
+                doublet_scores=doublet_scores, num_threads=num_threads)
         if return_scores:
-            if batch_column is None:
-                doublet_scores = cxds_scores
             return singlets, doublet_scores
         else:
             return singlets
@@ -11319,7 +11186,7 @@ class SingleCell:
             return dataframe.unique().sort(ID_column_name)
 
         if QC_mask is None and QC_column is not None:
-            QC_mask = np.ascontiguousarray(QC_column.to_numpy()).view(np.uint8)
+            QC_mask = QC_column.to_numpy().view(np.uint8)
         if ID_codes is None or ID_first_cell is None:
             # Encode sample IDs as integers and record the first QC-passing
             # cell for each sample ID (-1 if absent) so we can check constancy
@@ -11705,7 +11572,7 @@ class SingleCell:
         # first cell index (-1 if absent) so we can look up labels and sample
         # covariates without a full-table Polars `group_by`.
         QC_mask = None if QC_column is None else \
-            np.ascontiguousarray(QC_column.to_numpy()).view(np.uint8)
+            QC_column.to_numpy().view(np.uint8)
         cell_type_codes, num_cell_type_codes, cell_type_has_null = \
             SingleCell._encode_group_column(cell_type_column)
         ID_codes, num_ID_codes, ID_has_null = \
@@ -12274,7 +12141,7 @@ class SingleCell:
                 data = data.astype(np.uint16)
 
             QC_mask = None if QC_column is None else \
-                np.ascontiguousarray(QC_column.to_numpy()).view(np.uint8)
+                QC_column.to_numpy().view(np.uint8)
 
             max_chunk_batches = max(1, 2 * 1024 ** 3 // (
                 num_dataset_genes * 36)) if is_csr else 2048
@@ -15909,7 +15776,7 @@ class SingleCell:
         # count and first QC-passing cell index (-1 if absent) so we can look
         # up active labels without scanning the full column in Polars
         QC_mask = None if QC_column is None else \
-            np.ascontiguousarray(QC_column.to_numpy()).view(np.uint8)
+            QC_column.to_numpy().view(np.uint8)
         cell_type_codes, num_cell_type_codes, _ = \
             SingleCell._encode_group_column(cell_type_column)
         cell_type_counts = np.empty(num_cell_type_codes, dtype=np.uint32)
